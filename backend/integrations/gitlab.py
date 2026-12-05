@@ -12,6 +12,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    retargeted,
     unpinned,
 )
 from backend.integrations.http import (
@@ -385,10 +386,23 @@ class GitLabAdapter(IntegrationAdapter):
         merge_request_iid: int,
         project: str | None = None,
         sha: str | None = None,
+        base_branch: str | None = None,
     ):
         project = self._project(connector, project)
         if not sha:
             return unpinned("gitlab.merge_merge_request", "head commit")
+        if not base_branch:
+            return unpinned("gitlab.merge_merge_request", "target branch")
+        # GitLab's merge call takes only the head commit, so the target
+        # branch is read again just before merging (M1-192).
+        merge_request, failure = await self._merge_request(
+            connector, auth, project, merge_request_iid
+        )
+        if failure:
+            return failure
+        moved = retargeted(merge_request["base"], base_branch)
+        if moved:
+            return moved
         # GitLab refuses the merge (409) when the source branch's head is no
         # longer this commit.
         response, failure = await self._request(
@@ -411,8 +425,22 @@ class GitLabAdapter(IntegrationAdapter):
         project: str | None = None,
         **_: Any,
     ):
-        """The merge request's head commit, read before the approval (M1-152)."""
+        """The merge request's head commit and target branch, read before
+        the approval (M1-152, M1-192), with the project it is in."""
         project = self._project(connector, project)
+        merge_request, failure = await self._merge_request(
+            connector, auth, project, merge_request_iid
+        )
+        if failure:
+            return failure
+        return IntegrationResult.success(
+            project=project,
+            sha=merge_request["head"],
+            base_branch=merge_request["base"],
+        )
+
+    async def _merge_request(self, connector, auth, project, merge_request_iid):
+        """The merge request's head commit and target branch."""
         response, failure = await self._request(
             connector,
             auth,
@@ -421,10 +449,12 @@ class GitLabAdapter(IntegrationAdapter):
             f"{int(merge_request_iid)}",
         )
         if failure:
-            return failure
-        return IntegrationResult.success(
-            sha=_required(response.json().get("sha"), "head commit")
-        )
+            return None, failure
+        body = response.json()
+        return {
+            "head": _required(body.get("sha"), "head commit"),
+            "base": _required(body.get("target_branch"), "target branch"),
+        }, None
 
     async def link_commit_to_incident(
         self,

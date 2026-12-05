@@ -63,6 +63,42 @@ _REPLACING_CONTROLLERS = frozenset(
 )
 
 
+def _replaces(owner: dict[str, Any], names: set[str]) -> bool:
+    """Whether a listed name covers an owner reference. ``Kind`` matches
+    the kind in any API group, as the setting always did; ``group/Kind``
+    (``postgresql.cnpg.io/Cluster``) matches only that kind of that group,
+    read from the owner's ``apiVersion`` (M1-192)."""
+    kind = str(owner.get("kind") or "")
+    api_version = str(owner.get("apiVersion") or "")
+    group = api_version.rpartition("/")[0].lower()  # "" for the core "v1"
+    for name in names:
+        wanted_group, _, wanted_kind = name.rpartition("/")
+        if wanted_kind != kind:
+            continue
+        if "/" not in name or wanted_group.strip().lower() == group:
+            return True
+    return False
+
+
+def _grace_period(value: Any) -> int | None:
+    """A grace period OpsMender sends, or ``None`` to leave the pod's own.
+    Zero (or less) is a force delete: the pod object is removed at once,
+    without waiting for the kubelet to stop its containers, so a
+    StatefulSet can start the replacement while the old one still writes
+    (M1-192). Refused; delete it outside OpsMender if that is intended."""
+    if value is None:
+        return None
+    seconds = int(value)
+    if seconds < 1:
+        raise ValueError(
+            f"grace_period_seconds {seconds} is a force delete, which skips "
+            "graceful termination and can corrupt a stateful workload; "
+            "OpsMender sends 1 or more, or leave it out to use the pod's own "
+            "terminationGracePeriodSeconds."
+        )
+    return seconds
+
+
 class KubernetesAdapter(IntegrationAdapter):
     kind = "kubernetes"
     argument_fallbacks = {"namespace": "default"}
@@ -76,7 +112,7 @@ class KubernetesAdapter(IntegrationAdapter):
         IntegrationCapability("get_deployment", "Read deployment status."),
         IntegrationCapability(
             "restart_deployment",
-            "Trigger a deployment rollout restart.",
+            "Trigger a deployment rollout restart. A paused deployment is refused.",
             classification="caution",
             mutating=True,
             always_requires_approval=True,
@@ -85,7 +121,7 @@ class KubernetesAdapter(IntegrationAdapter):
             "delete_pod",
             "Delete a pod so its controller replaces it. A pod that no "
             "ReplicaSet, StatefulSet, DaemonSet or ReplicationController "
-            "owns is refused.",
+            "owns is refused, and so is a grace period of 0 (a force delete).",
             classification="destructive",
             mutating=True,
             always_requires_approval=True,
@@ -299,31 +335,103 @@ class KubernetesAdapter(IntegrationAdapter):
         return failure or IntegrationResult.success(deployment=response.json())
 
     async def restart_deployment(
-        self, connector, auth, deployment: str, namespace: str | None = None
+        self,
+        connector,
+        auth,
+        deployment: str,
+        namespace: str | None = None,
+        uid: str | None = None,
     ):
+        if not uid:
+            return unpinned("kubernetes.restart_deployment", "deployment UID")
         namespace = self._namespace(connector, namespace)
-        restarted_at = datetime.now(timezone.utc).isoformat()
-        response, failure = await self._request(
-            connector,
-            auth,
-            "PATCH",
-            f"/apis/apps/v1/namespaces/{_object_name(namespace, 'namespace')}/deployments/"
-            f"{_object_name(deployment, 'deployment')}",
-            headers={"Content-Type": "application/strategic-merge-patch+json"},
-            json={
-                "spec": {
-                    "template": {
-                        "metadata": {
-                            "annotations": {"opsmender.io/restartedAt": restarted_at}
+        # Read again just before the restart: a deployment paused or
+        # recreated since the approval is not restarted (M1-192). The patch
+        # also carries the UID, which the API server is expected to refuse
+        # for another object under the name, with 409 or 422; which one is
+        # not confirmed. A 409 is not expected from a concurrent write (the
+        # server applies a patch again on its own), but if one comes the
+        # deployment is read and checked once more and the patch sent once
+        # more; a second 409 fails the call. Not caught: a pause made in the
+        # moment between the read and the patch.
+        recreated = (
+            f"The deployment '{deployment}' is now another object, not the one "
+            "approved; it was not restarted. Ask for the restart again."
+        )
+        for _ in range(2):
+            metadata, failure = await self._restartable(
+                connector, auth, deployment, namespace
+            )
+            if failure:
+                return failure
+            if metadata.get("uid") != uid:
+                return IntegrationResult.failure(
+                    f"{recreated} (UID now {str(metadata.get('uid'))[:40]})"
+                )
+            restarted_at = datetime.now(timezone.utc).isoformat()
+            response, failure = await self._request(
+                connector,
+                auth,
+                "PATCH",
+                f"/apis/apps/v1/namespaces/{_object_name(namespace, 'namespace')}/deployments/"
+                f"{_object_name(deployment, 'deployment')}",
+                headers={"Content-Type": "application/strategic-merge-patch+json"},
+                json={
+                    "metadata": {"uid": uid},
+                    "spec": {
+                        "template": {
+                            "metadata": {
+                                "annotations": {
+                                    "opsmender.io/restartedAt": restarted_at
+                                }
+                            }
                         }
-                    }
-                }
-            },
+                    },
+                },
+            )
+            if failure is None:
+                return IntegrationResult.success(
+                    deployment=response.json(), restarted_at=restarted_at
+                )
+            error = failure.error or ""
+            if error.startswith("Kubernetes HTTP 422") and "uid" in error.lower():
+                return IntegrationResult.failure(f"{recreated} ({error[:200]})")
+            if not error.startswith("Kubernetes HTTP 409"):
+                return failure
+        return IntegrationResult.failure(
+            f"The deployment '{deployment}' kept changing while OpsMender "
+            "restarted it (Kubernetes answered 409 twice); it was not "
+            "restarted. Ask for the restart again."
+        )
+
+    async def pin_restart_deployment(
+        self, connector, auth, deployment: str, namespace: str | None = None, **_: Any
+    ):
+        """The deployment's UID, read before the approval; a paused one is
+        refused, so nobody approves a restart that rolls nothing out
+        (M1-192)."""
+        namespace = self._namespace(connector, namespace)
+        metadata, failure = await self._restartable(
+            connector, auth, deployment, namespace
         )
         return failure or IntegrationResult.success(
-            deployment=response.json(),
-            restarted_at=restarted_at,
+            namespace=namespace,
+            uid=required(metadata.get("uid"), "deployment UID"),
         )
+
+    async def _restartable(self, connector, auth, deployment, namespace):
+        """The deployment's metadata, or why a restart would do nothing."""
+        found = await self.get_deployment(connector, auth, deployment, namespace)
+        if not found.ok:
+            return None, found
+        body = found.data.get("deployment") or {}
+        if (body.get("spec") or {}).get("paused") is True:
+            return None, IntegrationResult.failure(
+                f"The deployment '{deployment}' is paused (spec.paused), so a "
+                "restart would roll nothing out; it was not restarted. Resume "
+                "the rollout first."
+            )
+        return body.get("metadata") or {}, None
 
     async def delete_pod(
         self,
@@ -336,12 +444,12 @@ class KubernetesAdapter(IntegrationAdapter):
     ):
         if not uid:
             return unpinned("kubernetes.delete_pod", "pod UID")
+        if grace_period_seconds is None:
+            # A request asked before M1-192 has none: left out, the pod's own
+            # would apply, and a pod whose own is 0 would be force deleted.
+            return unpinned("kubernetes.delete_pod", "grace period")
         namespace = self._namespace(connector, namespace)
-        params = (
-            {"gracePeriodSeconds": max(int(grace_period_seconds), 0)}
-            if grace_period_seconds is not None
-            else None
-        )
+        params = {"gracePeriodSeconds": _grace_period(grace_period_seconds)}
         # The UID precondition makes the API server refuse (409) to delete
         # another pod that has since taken this name.
         response, failure = await self._request(
@@ -360,17 +468,28 @@ class KubernetesAdapter(IntegrationAdapter):
         return failure or IntegrationResult.success(deletion=response.json())
 
     async def pin_delete_pod(
-        self, connector, auth, pod: str, namespace: str | None = None, **_: Any
+        self,
+        connector,
+        auth,
+        pod: str,
+        namespace: str | None = None,
+        grace_period_seconds: int | None = None,
+        **_: Any,
     ):
         """The pod's UID, read before the approval (M1-152). A pod whose
         controller is not known to replace it is refused: a bare pod or a
         finished Job's pod is gone for good once deleted. An admin names
         other owner kinds that replace their pods (an operator's own) in
-        the connector's Owners that replace their pods setting."""
+        the connector's Owners that replace their pods setting, as ``Kind``
+        or ``group/Kind``. The approval shows the grace period the delete
+        uses: the one given, else the pod's own (M1-192)."""
+        _grace_period(grace_period_seconds)
+        namespace = self._namespace(connector, namespace)
         found = await self.get_pod(connector, auth, pod, namespace)
         if not found.ok:
             return found
-        metadata = (found.data.get("pod") or {}).get("metadata") or {}
+        body = found.data.get("pod") or {}
+        metadata = body.get("metadata") or {}
         controller = next(
             (
                 owner
@@ -380,23 +499,45 @@ class KubernetesAdapter(IntegrationAdapter):
             None,
         )
         kind = (controller or {}).get("kind")
-        replacing = _REPLACING_CONTROLLERS | listed(
-            connector.config.get("replacing_owner_kinds")
-        )
         if not kind:
             return IntegrationResult.failure(
                 f"The pod '{pod}' has no controller, so nothing will replace "
                 "it: deleting it removes it for good. Delete it outside "
                 "OpsMender if that is intended."
             )
-        if kind not in replacing:
+        replacing = _REPLACING_CONTROLLERS | listed(
+            connector.config.get("replacing_owner_kinds")
+        )
+        if not _replaces(controller, replacing):
+            group = str(controller.get("apiVersion") or "").rpartition("/")[0]
+            named = f"{group}/{kind}" if group else kind
             return IntegrationResult.failure(
                 f"The pod '{pod}' is owned by the {kind} "
                 f"'{controller.get('name')}', and OpsMender does not know "
                 f"whether a {kind} replaces a deleted pod. If it does, an admin "
-                "can add it to the connector's Owners that replace their pods."
+                f"can add {named} to the connector's Owners that replace their "
+                "pods."
             )
-        return IntegrationResult.success(uid=required(metadata.get("uid"), "pod UID"))
+        pinned: dict[str, Any] = {
+            "namespace": namespace,
+            "uid": required(metadata.get("uid"), "pod UID"),
+        }
+        own = (body.get("spec") or {}).get("terminationGracePeriodSeconds")
+        if grace_period_seconds is None:
+            if own is None:
+                return IntegrationResult.failure(
+                    f"The pod '{pod}' did not report its "
+                    "terminationGracePeriodSeconds. Give grace_period_seconds "
+                    "of 1 or more."
+                )
+            if int(own) < 1:
+                return IntegrationResult.failure(
+                    f"The pod '{pod}' has a terminationGracePeriodSeconds of "
+                    f"{int(own)}, so deleting it is a force delete. Give "
+                    "grace_period_seconds of 1 or more."
+                )
+            pinned["grace_period_seconds"] = int(own)
+        return IntegrationResult.success(**pinned)
 
 
 register_adapter(KubernetesAdapter())

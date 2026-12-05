@@ -96,6 +96,20 @@ def unpinned(label: str, what: str) -> "IntegrationResult":
     )
 
 
+def retargeted(now: Any, approved: Any) -> "IntegrationResult | None":
+    """The refusal of a merge whose pull request was moved to another base
+    branch since the approval, or ``None`` when it was not (M1-192). The
+    approver saw the base branch; merging into another is not what they
+    approved."""
+    if str(now) == str(approved):
+        return None
+    return IntegrationResult.failure(
+        f"The pull request now targets {str(now)[:80]}, not "
+        f"{str(approved)[:80]} as approved; it was not merged. Ask for the "
+        "merge again."
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class IntegrationArgument:
     """One argument of an integration action, as the model must send it.
@@ -233,6 +247,11 @@ class IntegrationAdapter(abc.ABC):
     # What an argument falls back to when neither the call nor the
     # connector's configuration names it (Kubernetes' "default" namespace).
     argument_fallbacks: typing.ClassVar[dict[str, str]] = {}
+    # Pinned arguments that only describe the target to the approver (a
+    # workspace's name, a customer-facing mark): the reader's value replaces
+    # whatever the caller gave, and ``None`` from the reader removes it, so
+    # the request never shows a value the model wrote (M1-192).
+    shown_pins: typing.ClassVar[frozenset[str]] = frozenset()
 
     @abc.abstractmethod
     async def test_connection(
@@ -424,8 +443,9 @@ class IntegrationAdapter(abc.ABC):
 
     def same_pin(self, name: str, given: Any, read: Any) -> bool:
         """Whether a value the caller gave for a pinned argument names what
-        the reader read. Exact by default."""
-        return str(given) == str(read)
+        the reader read. Exact by default, but for surrounding white space,
+        which the adapters strip from a name before using it."""
+        return str(given).strip() == str(read).strip()
 
     async def pin(
         self,

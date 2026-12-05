@@ -131,24 +131,68 @@ call. Before anyone is asked, OpsMender reads that target and adds what it
 read to the request's parameters, so the approval card shows it and the
 approved call sends exactly it:
 
-- A merge (GitHub, GitLab, Gitea, Bitbucket, Azure DevOps) carries the pull
-  request's head commit. A commit pushed after the approval stops the merge:
+- A merge (GitHub, GitLab, Gitea, Bitbucket, Azure DevOps) carries the
+  repository, the pull request's head commit and the branch it merges into
+  (`base_branch`). A commit pushed after the approval stops the merge:
   GitHub, GitLab and Gitea refuse it themselves; for Bitbucket and Azure
   DevOps the connector reads the head again just before merging, and
-  Bitbucket Data Center also receives the pull request's version.
-- `delete_pod` carries the pod's UID, and Kubernetes refuses to delete a new
-  pod that has since taken the name. A pod with no controller is not put to
-  anyone: deleting it removes it for good. A pod owned by a ReplicaSet,
-  StatefulSet, DaemonSet or ReplicationController can be deleted. For any
-  other owner, a Job (which replaces a pod only while it is still running)
-  or an operator's own kind such as a database cluster, OpsMender does not
-  know whether the owner replaces the pod, so it is refused until an admin
-  lists that kind, comma-separated, under the connector's **Owners that
-  replace their pods**. The setting matches the owner's kind name only, not
-  its API group: listing `Cluster` allows any owner kind named `Cluster`.
-- A Terraform apply carries the run's workspace. A run of a workspace outside
-  the connector's organization, or one that cannot be applied, is not put to
-  anyone, and the run is read again before the apply.
+  Bitbucket Data Center also receives the pull request's version. A pull
+  request moved to another base branch after the approval is not merged:
+  no provider's merge call takes the base, so every connector reads it
+  again just before merging (a change in the moment between that read and
+  the merge is not caught).
+- An Azure DevOps completion sends a merge strategy only when the call
+  names one (`merge_strategy`: `noFastForward`, `squash`, `rebase` or
+  `rebaseMerge`; `squash: true` still means `squash`), and the approval
+  shows it; without one Azure DevOps makes a no-fast-forward merge, its
+  documented default. Azure DevOps completes a pull request asynchronously,
+  so the result says `merged: true` only when the pull request reads
+  completed. Otherwise it returns `merged: false` with the `status` and
+  `merge_status` Azure gave, and `completion_queued: true` only when the
+  merge status is `queued`: a `succeeded` merge status is the merge
+  preview's, and a required reviewer or a policy can still hold the
+  completion. One refused for conflicts or by a policy fails with Azure's
+  reason.
+- `delete_pod` carries the pod's namespace and UID, and Kubernetes refuses
+  to delete a new pod that has since taken the name. A pod with no
+  controller is not put to anyone: deleting it removes it for good. A pod
+  owned by a ReplicaSet, StatefulSet, DaemonSet or ReplicationController can
+  be deleted. For any other owner, a Job (which replaces a pod only while it
+  is still running) or an operator's own kind such as a database cluster,
+  OpsMender does not know whether the owner replaces the pod, so it is
+  refused until an admin lists that kind, comma-separated, under the
+  connector's **Owners that replace their pods**. Write `Kind` to allow
+  that kind in any API group (`Cluster` allows every owner kind named
+  `Cluster`, as before), or `group/Kind` for one group only
+  (`postgresql.cnpg.io/Cluster`). A grace period of 0 or less is a force
+  delete, which removes the pod object without waiting for its containers to
+  stop, so a StatefulSet can start the replacement while the old pod still
+  writes: it is refused. The approval shows the grace period the delete
+  sends, the one given or else the pod's own `terminationGracePeriodSeconds`;
+  a pod whose own is 0, or that reports none, needs a
+  `grace_period_seconds` of 1 or more.
+- `restart_deployment` carries the deployment's namespace and UID. A paused
+  deployment (`spec.paused`) takes the restart and rolls nothing out, so it
+  is not put to anyone; the deployment is read again before the restart,
+  and the patch also carries the UID, which Kubernetes is expected to
+  refuse for another deployment under the name (with 409 or 422; which one
+  is not confirmed, and a 422 that names the UID is reported as a
+  recreated deployment). A 409 makes the connector read and check the
+  deployment once more and send the patch once more; a second 409 fails
+  the call, saying the restart was not made. A pause made in the moment
+  between the connector's last read and the patch is not caught.
+- A Terraform apply carries the run's workspace, by id and by name. A run of
+  a workspace outside the connector's organization, or one that cannot be
+  applied, is not put to anyone, and the run is read again before the
+  apply. The id is what is checked: a workspace renamed since does not stop
+  the apply. The name is the one Terraform gave, never one the model sent.
+- A Zendesk or Freshservice `update_ticket` that sets a status the
+  requester may be emailed about (Zendesk solved or closed, Freshservice
+  Resolved (4) or Closed (5)) carries `customer_facing: true`, so the
+  approval card and the chat list say so. The mark comes from the status
+  only: a value the model sends for it is replaced. It is a mark on the
+  request only: the action's safety class, and when an approval is asked,
+  do not change, and the ticket receives only `fields`.
 - An Ansible launch reads which fields the job template prompts for. A
   launch with a `limit`, `inventory`, `job_tags` or `extra_vars` the
   template would ignore is not put to anyone, and the check runs again
@@ -297,6 +341,11 @@ of the workspace's autonomous tier.
 
 Capabilities cover repository/file reads and pull-request create/merge. The
 Cloud edition also supports issue list/create. Merge always requires approval.
+A file read without a `ref` reads the repository's default branch (Cloud's
+main branch, Data Center's default branch), not a branch named `main`. On a
+Data Center or Server release without the `default-branch` resource it
+reads the older `branches/default`; if neither names a branch, the read
+fails and asks for the `ref`, with the cause.
 
 ### Azure DevOps
 
@@ -591,7 +640,19 @@ Telegram currently supports incident lookup, session status, and approval comman
 - `/incident <incident-id>` shows one incident.
 - `/sessions` lists the five most recent sessions.
 - `/session <session-id>` shows one session.
-- `/approvals` lists pending approval requests.
+- `/approvals` lists pending approval requests, each with what was read
+  for it: the repository, pull request, short commit and base branch of a
+  merge; the namespace and pod or deployment (and a pod's grace period);
+  a Terraform run and its workspace's name and id; `customer-facing` for a
+  ticket update that may email the requester. Only these named values are
+  shown, masked like other tool text, never a whole parameter object. They
+  are shown in a code span, with invisible characters (direction
+  overrides, isolates, joiners, controls) dropped and backticks, `<`, `>`
+  and `@` replaced by lookalike characters, so a value the model or a
+  provider wrote cannot mention a channel, form a link, read as something
+  else or change the formatting on any chat platform. The list stays under
+  1,900 UTF-16 code units, as Discord and Telegram count: the facts are
+  shortened first, then the last requests are counted as "and N more".
 - `/approve <approval-id>` approves a pending request.
 - `/reject <approval-id>` rejects a pending request.
 - `/chat <session-id> <message>` relays a message into the target session's

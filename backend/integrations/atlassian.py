@@ -14,6 +14,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    retargeted,
     unpinned,
 )
 from backend.integrations.http import (
@@ -266,10 +267,16 @@ class BitbucketAdapter(IntegrationAdapter):
         workspace: str | None = None,
         project: str | None = None,
         repo: str | None = None,
-        ref: str = "main",
+        ref: str | None = None,
     ):
         scope, repo = self._scope(connector, workspace, project, repo)
         file_path = path_value(path, "path")
+        if ref is None or not str(ref).strip():
+            # Without a ref, the repository's own default branch, not a
+            # guessed "main" (M1-192).
+            ref, failure = await self._default_branch(connector, auth, scope, repo)
+            if failure:
+                return failure
         endpoint = (
             f"/repositories/{path_segment(scope, 'workspace')}/{path_segment(repo, 'repo')}/src/{path_value(ref, 'ref')}/{file_path}"
             if self._edition(connector) == "cloud"
@@ -282,6 +289,48 @@ class BitbucketAdapter(IntegrationAdapter):
         return failure or IntegrationResult.success(
             file={"path": path, "ref": ref, "content": response.text}
         )
+
+    async def _default_branch(self, connector, auth, scope, repo):
+        """The repository's default branch: Cloud's ``mainbranch`` on the
+        repository, Data Center's ``default-branch`` resource or, on a
+        release without it (404), the older ``branches/default``."""
+        cloud = self._edition(connector) == "cloud"
+        if cloud:
+            paths = [
+                f"/repositories/{path_segment(scope, 'workspace')}/{path_segment(repo, 'repo')}"
+            ]
+        else:
+            repository = (
+                f"/projects/{path_segment(scope, 'project')}/repos/"
+                f"{path_segment(repo, 'repo')}"
+            )
+            paths = [f"{repository}/default-branch", f"{repository}/branches/default"]
+        for path in paths:
+            response, failure = await self._request(connector, auth, "GET", path)
+            missing = failure is not None and (failure.error or "").startswith(
+                "Bitbucket HTTP 404"
+            )
+            if not missing:
+                break
+        if failure and not missing:
+            return None, failure
+        if failure:
+            return None, IntegrationResult.failure(
+                f"Bitbucket could not tell the default branch of {scope}/{repo} "
+                f"({failure.error}); give the ref to read."
+            )
+        body = response.json()
+        name = (
+            (body.get("mainbranch") or {}).get("name")
+            if cloud
+            else body.get("displayId")
+        )
+        if not name:
+            return None, IntegrationResult.failure(
+                f"Bitbucket did not name a default branch for {scope}/{repo}; "
+                "give the ref to read."
+            )
+        return str(name), None
 
     async def list_issues(
         self, connector, auth, workspace: str | None = None, repo: str | None = None
@@ -403,27 +452,34 @@ class BitbucketAdapter(IntegrationAdapter):
         project: str | None = None,
         repo: str | None = None,
         source_commit: str | None = None,
+        base_branch: str | None = None,
     ):
         path = self._pull_request_path(
             connector, pull_request_id, workspace, project, repo
         )
         if not source_commit:
             return unpinned("bitbucket.merge_pull_request", "source commit")
-        # The source commit is read again just before the merge: a commit
-        # pushed after the approval stops it here. Bitbucket Cloud's merge
-        # call takes no expected commit, so a push in the moment between this
+        if not base_branch:
+            return unpinned("bitbucket.merge_pull_request", "destination branch")
+        # The source commit and the destination branch are read again just
+        # before the merge: a commit pushed, or the destination changed,
+        # after the approval stops it here. Bitbucket Cloud's merge call
+        # takes no expected commit, so a change in the moment between this
         # read and the merge is not caught there. Data Center's merge takes
         # the pull request's version from the same read and refuses (409)
         # once the pull request changed.
         current, version, failure = await self._source_commit(connector, auth, path)
         if failure:
             return failure
-        if not self.same_pin("source_commit", source_commit, current):
+        if not self.same_pin("source_commit", source_commit, current["commit"]):
             return IntegrationResult.failure(
-                f"The pull request's source commit is now {current[:40]}, not "
-                f"{source_commit[:40]} as approved; it was not merged. Ask "
-                "for the merge again."
+                f"The pull request's source commit is now "
+                f"{current['commit'][:40]}, not {source_commit[:40]} as "
+                "approved; it was not merged. Ask for the merge again."
             )
+        moved = retargeted(current["base"], base_branch)
+        if moved:
+            return moved
         params = None
         if self._edition(connector) != "cloud":
             params = {"version": version}
@@ -457,13 +513,23 @@ class BitbucketAdapter(IntegrationAdapter):
         repo: str | None = None,
         **_: Any,
     ):
-        """The pull request's source commit, read before the approval
-        (M1-152)."""
+        """The pull request's source commit and destination branch, read
+        before the approval (M1-152, M1-192), with the repository it is
+        in."""
         path = self._pull_request_path(
             connector, pull_request_id, workspace, project, repo
         )
         current, _, failure = await self._source_commit(connector, auth, path)
-        return failure or IntegrationResult.success(source_commit=current)
+        if failure:
+            return failure
+        scope, repo = self._scope(connector, workspace, project, repo)
+        place = "workspace" if self._edition(connector) == "cloud" else "project"
+        return IntegrationResult.success(
+            **{place: scope},
+            repo=repo,
+            source_commit=current["commit"],
+            base_branch=current["base"],
+        )
 
     def _pull_request_path(self, connector, pull_request_id, workspace, project, repo):
         scope, repo = self._scope(connector, workspace, project, repo)
@@ -476,20 +542,36 @@ class BitbucketAdapter(IntegrationAdapter):
         )
 
     async def _source_commit(self, connector, auth, path):
-        """The pull request's source commit and, on Data Center, its
-        version."""
+        """The pull request's source commit and destination branch and, on
+        Data Center, its version."""
         response, failure = await self._request(connector, auth, "GET", path)
         if failure:
             return None, None, failure
         body = response.json()
         if self._edition(connector) == "cloud":
             commit = ((body.get("source") or {}).get("commit") or {}).get("hash")
-            return required(commit, "source commit"), None, None
+            base = ((body.get("destination") or {}).get("branch") or {}).get("name")
+            return (
+                {
+                    "commit": required(commit, "source commit"),
+                    "base": required(base, "destination branch"),
+                },
+                None,
+                None,
+            )
         commit = (body.get("fromRef") or {}).get("latestCommit")
+        base = (body.get("toRef") or {}).get("displayId")
         version = body.get("version")
         if not isinstance(version, int) or isinstance(version, bool):
             raise ValueError("the pull request's version is required")
-        return required(commit, "source commit"), version, None
+        return (
+            {
+                "commit": required(commit, "source commit"),
+                "base": required(base, "destination branch"),
+            },
+            version,
+            None,
+        )
 
 
 _INTERNAL_COMMENT = {"key": "sd.public.comment", "value": {"internal": True}}

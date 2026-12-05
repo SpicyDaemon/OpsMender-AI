@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import Link from "next/link";
 import { AlertOctagon } from "lucide-react";
+import { isChunkLoadError, reloadOnceForChunkError } from "@/lib/chunkReload";
 import "./globals.css";
 
 export default function GlobalError({
@@ -12,8 +13,13 @@ export default function GlobalError({
   error: Error & { digest?: string };
   unstable_retry: () => void;
 }) {
+  // The app has no error.tsx, so a script of an older build that no longer
+  // exists (the app was upgraded while this page was open) lands here.
+  const updated = isChunkLoadError(error);
+
   useEffect(() => {
     console.error("[OpsMender] Unhandled application error:", error);
+    reloadOnceForChunkError(error);
   }, [error]);
 
   return (
@@ -32,8 +38,9 @@ export default function GlobalError({
               Something went wrong
             </h1>
             <p className="mt-3 text-sm text-fg-secondary">
-              The dashboard hit an unexpected error. Check the browser console or
-              the backend logs for details.
+              {updated
+                ? "OpsMender was updated while this page was open. Reload the page to load the new version."
+                : "The dashboard hit an unexpected error. Check the browser console or the backend logs for details."}
             </p>
             {error.digest && (
               <p className="mt-3 font-mono text-[11px] text-fg-muted">
@@ -42,10 +49,10 @@ export default function GlobalError({
             )}
             <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-center">
               <button
-                onClick={() => unstable_retry()}
+                onClick={() => (updated ? window.location.reload() : unstable_retry())}
                 className="inline-flex items-center justify-center rounded-md bg-accent px-4 py-2 text-sm font-medium text-accent-contrast transition-colors hover:bg-accent-hover"
               >
-                Try again
+                {updated ? "Reload page" : "Try again"}
               </button>
               <Link
                 href="/dashboard/incidents"

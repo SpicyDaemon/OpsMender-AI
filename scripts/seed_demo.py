@@ -325,25 +325,29 @@ async def main():
         )
 
         # ---- AI Agent surface ----
-        for name, provider, mid, default in [
-            ("Claude Sonnet (default)", "anthropic", "claude-sonnet-4-6", True),
-            ("GPT-4o", "openai", "gpt-4o", False),
-            ("Local Llama", "ollama", "llama3.2", False),
-        ]:
-            db.add(
-                ModelConfig(
-                    org_id=oid,
-                    name=name,
-                    provider=provider,
-                    model_id=mid,
-                    api_key_env_var=f"{provider.upper()}_API_KEY"
-                    if provider != "ollama"
-                    else None,
-                    is_default=default,
-                    max_tokens=4096,
-                    temperature=0.0,
-                )
+        model_configs = [
+            ModelConfig(
+                org_id=oid,
+                name=name,
+                provider=provider,
+                model_id=mid,
+                api_key_env_var=f"{provider.upper()}_API_KEY"
+                if provider != "ollama"
+                else None,
+                is_default=default,
+                max_tokens=4096,
+                temperature=0.0,
             )
+            for name, provider, mid, default in [
+                ("Claude Sonnet (default)", "anthropic", "claude-sonnet-4-6", True),
+                ("GPT-4o", "openai", "gpt-4o", False),
+                ("Local Llama", "ollama", "llama3.2", False),
+            ]
+        ]
+        db.add_all(model_configs)
+        await db.flush()
+        # The demo's running and awaiting-approval sessions point at this config.
+        default_model = next(c for c in model_configs if c.is_default)
 
         mcp_servers = {}
         for name, transport, cmd, args, url_, active in [
@@ -654,13 +658,21 @@ async def main():
             await db.flush()
 
             tier = int(scenario["tier"])
+            session_status = str(scenario["session_status"])
             session = SessionModel(
                 org_id=oid,
                 incident_id=incident.id,
                 tier=tier,
-                model_provider="anthropic",
-                model_id="claude-sonnet-4-6",
-                status=str(scenario["session_status"]),
+                # A live session holds a slot on the model it runs on, which
+                # the Orchestration page names and counts.
+                model_config_id=(
+                    default_model.id
+                    if session_status in ("active", "awaiting_approval")
+                    else None
+                ),
+                model_provider=default_model.provider,
+                model_id=default_model.model_id,
+                status=session_status,
                 summary=str(scenario["summary"]),
                 progress=scenario["progress"],
                 started_at=now - timedelta(minutes=max(0, offset - 1)),

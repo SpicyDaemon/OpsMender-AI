@@ -4,7 +4,7 @@
  */
 
 import React from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { OrchestrationOverview } from "@/lib/types";
@@ -128,5 +128,47 @@ describe("Session Orchestration page", () => {
     );
     expect(screen.getByText("AWS Critical outage")).toBeTruthy();
     expect(screen.getByTestId("queued-session-row")).toBeTruthy();
+  });
+
+  it("says what a missing model, priority, or queue reason means instead of None", async () => {
+    vi.mocked(getSessionOrchestration).mockResolvedValueOnce({
+      ...overview,
+      active_sessions: [
+        {
+          ...overview.active_sessions[0],
+          session_id: "s3",
+          incident_title: "Session with no saved model",
+          priority: null,
+          status: "awaiting_approval",
+          model_config_id: null,
+          model_name: null,
+        },
+      ],
+      queued_sessions: [
+        {
+          ...overview.queued_sessions[0],
+          session_id: "s4",
+          incident_title: "Queued with no reason",
+          priority: null,
+          queue_reason: null,
+        },
+      ],
+    });
+
+    render(<OrchestrationPage />);
+
+    const activeRow = await screen.findByTestId("active-session-row");
+    expect(within(activeRow).getByText("Session with no saved model")).toBeTruthy();
+    expect(within(activeRow).getByText("Not assigned")).toBeTruthy();
+    expect(within(activeRow).getByText("Not set")).toBeTruthy();
+    expect(activeRow.textContent).not.toMatch(/\bNone\b/);
+
+    const queuedRow = screen.getByTestId("queued-session-row");
+    expect(within(queuedRow).getByText("Queued with no reason")).toBeTruthy();
+    expect(within(queuedRow).getByText("Not recorded")).toBeTruthy();
+    expect(within(queuedRow).getByText("Not set")).toBeTruthy();
+    expect(queuedRow.textContent).not.toMatch(/\bNone\b/);
+
+    expect(document.body.textContent).not.toMatch(/\bNone\b/);
   });
 });

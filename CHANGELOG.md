@@ -41,6 +41,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `opsmender check` lists and probes the MCP servers registered through the
+  app. It asked the server pool for its list without naming the workspace,
+  and the pool then answered with the environment's servers only, so with
+  three active servers registered it printed "0 MCP server(s) available"
+  and exited 0 while `opsmender doctor` probed all three. `check` now looks
+  up the instance's workspace as `opsmender run` does and checks the
+  workspace's active servers; the environment's servers
+  (`OPSMENDER_MCP_SERVERS_JSON`) are checked only when the workspace has no
+  active server, or when there is no reachable database or no workspace, as
+  `run` uses them. A workspace server is opened through the pool, as a
+  session opens it, so a stored OAuth token is sent (refreshed first when it
+  is about to expire), and the outcome is recorded on the server's row as
+  its last error or last successful call. A server that is not active is
+  still not checked.
 - The sidebar's Approvals badge shows how many requests wait for an
   approver, up to 9, and 9+ above that. It said 1 whenever anything was
   pending: it asks the approvals list for one pending request and reads

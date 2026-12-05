@@ -490,13 +490,18 @@ class AsanaAdapter(IntegrationAdapter):
         def found(body):
             return isinstance(body, dict) and isinstance(body.get("data"), dict)
 
-        # The account proves the token (M1-151).
+        project = str(connector.config.get("project_id") or "").strip()
+        # The account proves the token (M1-151). An OAuth grant of task and
+        # project scopes only is refused it (403), and Asana has no anonymous
+        # access, so with a project set its read decides.
         data, failure = await probe(
-            "Asana", self._get(connector, auth, "/users/me"), expect=found
+            "Asana",
+            self._get(connector, auth, "/users/me"),
+            expect=found,
+            limited="refusal" if project else None,
         )
         if failure:
             return failure
-        project = str(connector.config.get("project_id") or "").strip()
         if project:
             # Tasks are listed and created in the default project: read it.
             _, failure = await probe(

@@ -79,6 +79,8 @@ class StatuspageAdapter(IntegrationAdapter):
             "Statuspage",
             self._request(connector, auth, "GET", "/pages"),
             expect=lambda body: isinstance(body, list),
+            # A key that may not list pages (403) is left to the page read.
+            limited="refusal",
         )
         if failure:
             return failure

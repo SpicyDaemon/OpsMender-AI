@@ -101,8 +101,8 @@ KINDS = [
         default_route="/repos/acme/service",
         named="acme/service",
         refuses_everywhere=(
-            "checked by the 2026-12-05 review: a bad token draws 401 on a "
-            "public repository too"
+            "GitHub's REST authentication docs: 'Authenticating with invalid "
+            "credentials will initially return a 401'"
         ),
     ),
     Kind(
@@ -195,9 +195,11 @@ KINDS = [
         named="service",
         public={
             "/_apis/connectionData": {
+                # A public organization's answer to an anonymous caller.
                 "authenticatedUser": {
-                    "id": "a1",
-                    "descriptor": "Microsoft.TeamFoundation.UnauthenticatedIdentity",
+                    "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                    "descriptor": "System:PublicAccess;aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                    "providerDisplayName": "Anonymous",
                 }
             }
         },
@@ -301,8 +303,8 @@ KINDS = [
         default_route="/job/folder/job/service/api/json",
         named="folder/service",
         refuses_everywhere=(
-            "checked by the 2026-12-05 review: a bad token draws 401 with "
-            "anonymous read on"
+            "from memory, not confirmed in Jenkins' docs: a bad API token "
+            "draws 401 even with anonymous read on"
         ),
     ),
     Kind(
@@ -335,9 +337,11 @@ KINDS = [
         named="Operations",
         public={
             "/_apis/connectionData": {
+                # A public organization's answer to an anonymous caller.
                 "authenticatedUser": {
-                    "id": "a1",
-                    "descriptor": "Microsoft.TeamFoundation.UnauthenticatedIdentity",
+                    "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                    "descriptor": "System:PublicAccess;aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                    "providerDisplayName": "Anonymous",
                 }
             }
         },
@@ -581,6 +585,45 @@ async def test_a_wrong_credential_fails_on_a_default_anyone_may_read(kind_id, pu
     # The credential is blamed, never the default.
     assert "credential" in result.error, result.error
     assert item.named not in result.error, result.error
+
+
+def _scope_error(status: int, message: str) -> httpx.Response:
+    return httpx.Response(status, json={"code": status, "message": message})
+
+
+# A valid credential granted only what the connector's real calls need may
+# be refused the identity route; with a default set, the default's read
+# decides. Each kind's identity route and how its provider says so.
+NARROW_IDENTITY = {
+    "gitea": ("/api/v1/user", _scope_error(403, "token does not have the user scope")),
+    "bitbucket-cloud": ("/2.0/user", _scope_error(403, "Forbidden")),
+    "bitbucket-data-center": ("/rest/api/1.0/users", _scope_error(403, "Forbidden")),
+    "azure_devops": ("/_apis/connectionData", _scope_error(401, "Unauthorized")),
+    "azure_pipelines": ("/_apis/connectionData", _scope_error(401, "Unauthorized")),
+    "jira": ("/myself", _scope_error(401, "Unauthorized; scope does not match")),
+    "confluence": (
+        "/user/current",
+        _scope_error(401, "Unauthorized; scope does not match"),
+    ),
+    "notion": ("/v1/users/me", _scope_error(403, "restricted_resource")),
+    "asana": ("/users/me", _scope_error(403, "Forbidden: missing scope users:read")),
+    "statuspage": ("/v1/pages", _scope_error(403, "Forbidden")),
+}
+
+
+@pytest.mark.parametrize("kind_id", list(NARROW_IDENTITY))
+async def test_a_credential_refused_only_its_identity_passes_on_its_default(kind_id):
+    item = BY_ID[kind_id]
+    route, refusal = NARROW_IDENTITY[kind_id]
+
+    def narrow(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(route):
+            return httpx.Response(refusal.status_code, json=refusal.json())
+        return _answer(item.routes, request) or httpx.Response(404, json={})
+
+    result, requests = await _test(item, narrow)
+    assert result.ok is True, result.error
+    assert any(item.default_route in _target(r) for r in requests)
 
 
 def test_the_walk_covers_every_kind_with_an_adapter():
@@ -834,4 +877,20 @@ async def test_a_linear_authentication_error_blames_the_key_not_the_team(status)
         f"Linear rejected the credential (Linear HTTP {status}: Authentication "
         "required, not authenticated). Check it, and the username or email "
         "where one is needed, and save it again."
+    )
+
+
+async def test_without_a_default_a_scope_mismatch_is_not_called_a_wrong_credential():
+    item = BY_ID["jira"]
+
+    def narrow(request):
+        if request.url.path.endswith("/myself"):
+            return _scope_error(401, "Unauthorized; scope does not match")
+        return httpx.Response(404, json={})
+
+    result, _ = await _test(item, narrow, with_default=False)
+    assert result.error == (
+        "Jira knows the credential, but it was not granted a scope this read "
+        "needs (Jira HTTP 401: Unauthorized; scope does not match). Grant the "
+        "scope, or set the connector's default so Test reads that instead."
     )

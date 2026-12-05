@@ -26,9 +26,16 @@ infrastructure connectors at **Admin → Integrations**.
   serve a wrong credential as an anonymous caller, who may read a public
   repository or project, so **Test** first reads a route about the caller
   (the account, the current user, Azure DevOps' connection data) and fails
-  on a refusal or an anonymous answer. GitHub, GitLab, Jenkins, Kubernetes
-  and Terraform Cloud refuse a wrong credential everywhere, so there it
-  reads only the default. When the connector has a default (repository,
+  on a refusal or an anonymous answer; ServiceNow instead fails a table
+  read that says the caller is not signed in. A credential granted only the
+  scopes the connector's calls need (for example a Confluence token with
+  page and space scopes, or an Asana grant without the user scope) may be
+  refused that route; with a default set, **Test** then passes if the
+  default's read succeeds, and with none it says the credential lacks a
+  scope rather than calling it wrong.
+  GitHub, GitLab, Jenkins, Kubernetes and Terraform Cloud refuse a wrong
+  credential everywhere, so there it reads only the default (for Jenkins
+  this is not confirmed). When the connector has a default (repository,
   project, job, team, workspace, namespace, table, page, application,
   space), **Test** reads that default, so a credential that cannot reach it
   fails with the default named; with no default it says none was checked.

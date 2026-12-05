@@ -24,11 +24,17 @@ from backend.integrations.probe import probe, rejected
 from backend.integrations.registry import register_adapter
 
 
-async def prove_identity(provider: str, request) -> IntegrationResult | None:
+async def prove_identity(
+    provider: str, request, *, limited: bool = False
+) -> IntegrationResult | None:
     """Why the connection data does not show a signed-in user, or ``None``.
 
     A public project answers an anonymous caller, so reading it proves no
-    token; the connection data names the caller (M1-151).
+    token; the connection data names the caller, and a public organization
+    names an anonymous one ("Anonymous", a "System:PublicAccess"
+    descriptor) (M1-151). Which PAT scope the connection data needs is not
+    confirmed, so with ``limited`` a refusal there (401 or 403) is left to
+    the read of the default that follows, which must then succeed.
     """
     data, failure = await probe(
         provider,
@@ -36,15 +42,18 @@ async def prove_identity(provider: str, request) -> IntegrationResult | None:
         expect=lambda body: (
             isinstance(body, dict) and isinstance(body.get("authenticatedUser"), dict)
         ),
+        limited="any" if limited else None,
     )
-    if failure:
+    if failure or data is None:
         return failure
     user = data["authenticatedUser"]
     marks = " ".join(
         str(user.get(key) or "")
         for key in ("descriptor", "subjectDescriptor", "providerDisplayName")
     ).lower()
-    if not user.get("id") or "anonymous" in marks or "unauthenticated" in marks:
+    if not user.get("id") or any(
+        mark in marks for mark in ("anonymous", "unauthenticated", "publicaccess")
+    ):
         return rejected(provider, "it answered for an anonymous user")
     return None
 
@@ -133,15 +142,16 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         # Ask for a 401 rather than the sign-in page (203) a token that is
         # not accepted would otherwise draw (M1-151).
         suppress = {"X-TFS-FedAuthRedirect": "Suppress"}
+        project = str(connector.config.get("project") or "").strip()
         failure = await prove_identity(
             "Azure DevOps",
             self._request(
                 connector, auth, "GET", "/_apis/connectionData", headers=suppress
             ),
+            limited=bool(project),
         )
         if failure:
             return failure
-        project = str(connector.config.get("project") or "").strip()
         repository = str(connector.config.get("repository") or "").strip()
         if not project:
             return IntegrationResult.success(

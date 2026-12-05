@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 
 import httpx
 
@@ -50,6 +50,31 @@ def rejected(provider: str, reason: str) -> IntegrationResult:
     )
 
 
+#: How a provider says a credential it knows was granted too narrow a scope:
+#: Atlassian's "Unauthorized; scope does not match" (401) for a scoped API
+#: token or an OAuth grant. Matched as these words only, so that a wrong
+#: credential is never taken for a limited one.
+_SCOPE_MISMATCH = ("scope does not match",)
+
+#: Which refusals of an identity read still prove a credential the provider
+#: knows (see ``probe``).
+Limited = Literal["scope", "refusal", "any"]
+
+
+def _scope_mismatch(text: str) -> bool:
+    return any(words in text.lower() for words in _SCOPE_MISMATCH)
+
+
+def _limited(failure: IntegrationResult, limited: Limited | None) -> bool:
+    status = _status(failure)
+    text = failure.error or ""
+    if limited is None or status not in (401, 403) or _RATE_LIMITED in text:
+        return False
+    if _scope_mismatch(text) or limited == "any":
+        return True
+    return limited == "refusal" and status == 403
+
+
 def _status(failure: IntegrationResult) -> int | None:
     match = _STATUS.search(failure.error or "")
     return int(match.group(1)) if match else None
@@ -66,6 +91,14 @@ def refusal(
         return IntegrationResult.failure(
             f"{provider} is rate limiting this credential ({reason}). Wait, and "
             "test again: the credential and the default were not checked."
+        )
+    if status in (401, 403) and _scope_mismatch(reason):
+        # The provider knows the credential; it was granted less than this
+        # read needs, which is no reason to call it wrong.
+        return IntegrationResult.failure(
+            f"{provider} knows the credential, but it was not granted a scope "
+            f"this read needs ({reason}). Grant the scope, or set the "
+            "connector's default so Test reads that instead."
         )
     if status == 401:
         return rejected(provider, reason)
@@ -135,7 +168,7 @@ async def probe(
     *,
     expect: Expect,
     scope: str | None = None,
-    scoped_ok: bool = False,
+    limited: Limited | None = None,
 ) -> tuple[Any, IntegrationResult | None]:
     """Await one connection-test read and judge the answer.
 
@@ -143,10 +176,16 @@ async def probe(
     ``(response, failure)`` pair most adapters return, or a body the
     adapter already parsed. ``expect`` is the key the provider's answer
     always carries, or a check of the body. ``scope`` names the configured
-    default being read, such as "repository 'acme/service'". With
-    ``scoped_ok``, a 403 is taken as a credential the provider recognized
-    but limited to less than this read (an identity route a token scoped to
-    one repository may not call), and returns neither a body nor a failure.
+    default being read, such as "repository 'acme/service'".
+
+    ``limited`` is for an identity read a valid but narrowly scoped
+    credential may be refused, followed by a read of the default that must
+    then succeed. Such a refusal returns neither a body nor a failure:
+    "scope" takes only a refusal that says the scope does not match,
+    "refusal" also any 403 (for a provider that answers a wrong credential
+    with 401, not 403), "any" also a 401 (for a provider that answers a
+    wrong credential as an anonymous caller, which the identity read then
+    shows). A rate limit is never one.
     """
     try:
         result = await request
@@ -167,7 +206,7 @@ async def probe(
     except json.JSONDecodeError:
         # An adapter that parses before returning met a page, not JSON.
         return None, _not_the_api(provider)
-    return judge(provider, result, expect=expect, scope=scope, scoped_ok=scoped_ok)
+    return judge(provider, result, expect=expect, scope=scope, limited=limited)
 
 
 def judge(
@@ -176,7 +215,7 @@ def judge(
     *,
     expect: Expect,
     scope: str | None = None,
-    scoped_ok: bool = False,
+    limited: Limited | None = None,
 ) -> tuple[Any, IntegrationResult | None]:
     """Judge an answer already in hand (see ``probe``)."""
     response, failure = result if isinstance(result, tuple) else (result, None)
@@ -193,11 +232,7 @@ def judge(
         if response.status_code >= 400:
             failure = response_error(provider, response)
     if failure is not None:
-        if (
-            scoped_ok
-            and _status(failure) == 403
-            and _RATE_LIMITED not in (failure.error or "")
-        ):
+        if _limited(failure, limited):
             return None, None
         return None, refusal(provider, failure, scope)
     if not isinstance(response, httpx.Response):

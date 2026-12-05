@@ -189,7 +189,7 @@ class BitbucketAdapter(IntegrationAdapter):
             "Bitbucket",
             identity,
             expect="uuid" if cloud else "values",
-            scoped_ok=repo_set,
+            limited="refusal" if repo_set else None,
         )
         if repo_set:
             scope, repo = self._scope(connector)
@@ -488,6 +488,9 @@ class JiraAdapter(IntegrationAdapter):
                 isinstance(body, dict)
                 and any(body.get(key) for key in ("accountId", "name", "key"))
             ),
+            # A scoped token or OAuth grant without the user scope is told
+            # "scope does not match"; the project read must then succeed.
+            limited="scope" if project else None,
         )
         if failure:
             return failure
@@ -713,6 +716,9 @@ class ConfluenceAdapter(IntegrationAdapter):
                     for key in ("type", "accountId", "username", "userKey")
                 )
             ),
+            # A token granted only page and space scopes is told "scope does
+            # not match" here; the space read must then succeed.
+            limited="scope" if space_path is not None else None,
         )
         if failure:
             return failure

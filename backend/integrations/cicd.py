@@ -389,6 +389,7 @@ class AzurePipelinesAdapter(IntegrationAdapter):
             self._request(
                 connector, auth, "GET", "/_apis/connectionData", headers=suppress
             ),
+            limited=True,
         )
         if failure:
             return failure

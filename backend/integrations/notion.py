@@ -90,6 +90,14 @@ class NotionAdapter(IntegrationAdapter):
             "Notion",
             self._request(connector, auth, "GET", "/users/me"),
             expect=lambda body: isinstance(body, dict) and body.get("object") == "user",
+            # An integration without the user capability may be refused its
+            # own user (403); a default it reads then decides.
+            limited=(
+                "refusal"
+                if connector.config.get("parent_page_id")
+                or connector.config.get("data_source_id")
+                else None
+            ),
         )
         if failure:
             return failure

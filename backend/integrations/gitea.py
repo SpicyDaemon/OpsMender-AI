@@ -107,7 +107,7 @@ class GiteaAdapter(IntegrationAdapter):
             "Gitea",
             self._request(connector, auth, "GET", "/user"),
             expect="login",
-            scoped_ok=repo_set,
+            limited="refusal" if repo_set else None,
         )
         if failure:
             return failure

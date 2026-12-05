@@ -835,6 +835,7 @@ def tls_server(monkeypatch, tmp_path):
         )
     )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain(tmp_path / "leaf.pem", tmp_path / "leaf.key")
     monkeypatch.setattr(
         "backend.integrations.http._resolve",

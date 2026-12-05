@@ -70,6 +70,12 @@ cp .env.example .env
 
 Then update `docker-compose.yml` to use `.env` instead of `.env.example`.
 
+Integration connector addresses must use https. A lab whose services
+(Jenkins, Argo CD and the like) answer on plain http needs
+`OPSMENDER_CONNECTOR_ALLOW_HTTP=true` in `.env`; without it an existing
+`http://` connector stops working after an upgrade. `opsmender doctor` lists
+the enabled connectors whose address is refused.
+
 ---
 
 ## Production-like Deployment (Single Container)

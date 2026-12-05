@@ -149,6 +149,7 @@ import { fullIntakeUrl } from "@/lib/intake";
 import { IntakeUrlHint, IntakeUrlOnceDialog } from "@/components/paging/IntakeUrl";
 import { formatDate, formatDateTime, formatWeekdayDate } from "@/lib/formatDate";
 import { alertGroupingLabel } from "@/lib/displayNames";
+import { configFlag } from "@/lib/configFlag";
 
 export type Tab =
   | "teams"
@@ -1601,7 +1602,7 @@ function ServicesPanel({
                   const kind = integrationKinds.find((k) => k.kind === c.kind);
                   const isTicketing =
                     c.kind === "jira" || c.kind === "servicenow";
-                  const syncOn = Boolean(
+                  const syncOn = configFlag(
                     (c.config as Record<string, unknown> | undefined)?.[
                       "ticket_sync_enabled"
                     ],

@@ -1499,6 +1499,9 @@ class IntegrationKindResponse(BaseModel):
     supports_base_url: bool
     base_url_helper: Optional[str] = None
     base_url_placeholder: Optional[str] = None
+    # Scheme, host and port a blank address stands for, so the form compares
+    # addresses the way the server does (M1-157).
+    default_origin: Optional[str] = None
     auth_types: list[str]
     adapter_available: bool
     capabilities: list[IntegrationCapabilityResponse]

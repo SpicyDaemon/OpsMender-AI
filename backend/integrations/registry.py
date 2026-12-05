@@ -766,10 +766,24 @@ def config_flag(config: dict[str, Any] | None, name: str, default: bool) -> bool
     return default
 
 
-def _coerce(field: IntegrationFieldSpec, value: Any) -> Any:
+# Values an adapter reads although the form does not offer them: every
+# Atlassian adapter treats any edition but "cloud" as a server edition.
+_ATLASSIAN_EDITIONS = frozenset({"cloud", "server", "data_center", "on_prem"})
+_OPTION_ALIASES = {
+    ("jira", "edition"): _ATLASSIAN_EDITIONS,
+    ("confluence", "edition"): _ATLASSIAN_EDITIONS,
+    ("bitbucket", "edition"): _ATLASSIAN_EDITIONS,
+}
+
+
+def _coerce(
+    field: IntegrationFieldSpec, value: Any, aliases: frozenset[str] = frozenset()
+) -> Any:
     if isinstance(field.default, bool):
         if isinstance(value, bool):
             return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
         text = value.strip().lower() if isinstance(value, str) else ""
         if text in _TRUE or text in _FALSE:
             return text in _TRUE
@@ -796,25 +810,31 @@ def _coerce(field: IntegrationFieldSpec, value: Any) -> Any:
     if not isinstance(value, str):
         raise ValueError(f"{field.label} must be text.")
     options = {option for option, _ in field.options}
-    if options and value not in options:
+    if options and value not in options and value not in aliases:
         allowed = ", ".join(sorted(options))
         raise ValueError(f"{field.label} must be one of: {allowed}.")
     return value
 
 
-def coerce_config(kind: str, config: dict[str, Any]) -> dict[str, Any]:
+def coerce_config(
+    kind: str, config: dict[str, Any], stored: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """A connector's settings checked and converted against its kind's
     fields, or a ValueError naming the first that does not fit.
 
     A key the kind does not define is kept as it is: the connector form
     stores extra variables that way. An empty value leaves the setting out.
+    A value equal to the ``stored`` one is kept as it is, so a row saved
+    before settings were checked can still be renamed or disabled.
     """
     fields = {field.name: field for field in config_fields(kind)}
+    stored = stored or {}
     result: dict[str, Any] = {}
     for name, value in config.items():
         field = fields.get(name)
-        if field is None:
+        if field is None or (name in stored and stored[name] == value):
             result[name] = value
         elif value is not None and value != "":
-            result[name] = _coerce(field, value)
+            aliases = _OPTION_ALIASES.get((kind, name), frozenset())
+            result[name] = _coerce(field, value, aliases)
     return result

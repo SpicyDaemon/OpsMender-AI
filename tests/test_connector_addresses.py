@@ -17,9 +17,12 @@ under a sub-path or was added to GitHub's data residency host (SC-09).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import ssl
+import threading
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpcore
 import httpx
@@ -37,6 +40,11 @@ from backend.integrations.atlassian import BitbucketAdapter
 from backend.integrations.gitea import GiteaAdapter
 from backend.integrations.github import GitHubAdapter
 from backend.integrations.gitlab import GitLabAdapter
+from backend.integrations.http import (
+    connector_http_client,
+    connector_scope,
+    default_http_client,
+)
 from backend.integrations.registry import field_schema, get_adapter
 from tests.test_api import TEST_ORG_ID, app, auth_headers, client  # noqa: F401
 
@@ -57,23 +65,40 @@ CONFIG = {
 }
 
 
-def _ca(name: str) -> str:
-    """A throwaway self-signed certificate authority, as PEM."""
+def _certificate(name, issuer=None, *, ca=False):
+    """A throwaway certificate and its key: a self-signed authority, or a
+    server certificate for ``name`` signed by ``issuer``."""
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    issuer_key, issuer_certificate = issuer or (key, None)
     now = datetime.datetime.now(datetime.timezone.utc)
-    certificate = (
+    builder = (
         x509.CertificateBuilder()
         .subject_name(subject)
-        .issuer_name(subject)
+        .issuer_name(issuer_certificate.subject if issuer_certificate else subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
-        .sign(key, hashes.SHA256())
     )
+    if ca:
+        builder = builder.add_extension(
+            x509.BasicConstraints(ca=True, path_length=None), True
+        )
+    else:
+        builder = builder.add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(name)]), False
+        )
+    return key, builder.sign(issuer_key, hashes.SHA256())
+
+
+def _pem(certificate) -> str:
     return certificate.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def _ca(name: str) -> str:
+    """A throwaway self-signed certificate authority, as PEM."""
+    return _pem(_certificate(name, ca=True)[1])
 
 
 def _authorities(context) -> set[str]:
@@ -194,15 +219,98 @@ async def test_any_change_of_origin_kind_or_sign_in_asks_for_credentials(
     assert "Enter them again" in response.json()["detail"]
 
 
-async def test_the_same_origin_keeps_the_stored_credentials(client, auth_headers):
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://STATUS.example.test/v2/",
+        "https://status.example.test:443",
+        "https://status.example.test.",
+    ],
+    ids=["path", "default-port", "trailing-dot"],
+)
+async def test_the_same_origin_keeps_the_stored_credentials(
+    client, auth_headers, address
+):
     created = await _create(client, auth_headers)
     response = await client.put(
         f"/integrations/{created.json()['id']}",
         headers=auth_headers,
-        json=_update(base_url="https://STATUS.example.test/v2/"),
+        json=_update(base_url=address),
     )
     assert response.status_code == 200, response.text
     assert response.json()["auth_keys"] == ["secondary", "token"]
+
+
+async def test_writing_out_the_default_address_keeps_the_credentials(
+    client, auth_headers
+):
+    created = await _create(
+        client,
+        auth_headers,
+        kind="github",
+        base_url=None,
+        auth={"token": TOKEN},
+    )
+    assert created.status_code == 201, created.text
+    response = await client.put(
+        f"/integrations/{created.json()['id']}",
+        headers=auth_headers,
+        json=_update(kind="github", base_url="https://api.github.com"),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["auth_keys"] == ["token"]
+
+    kinds = await client.get("/integrations/kinds", headers=auth_headers)
+    github = next(item for item in kinds.json()["items"] if item["kind"] == "github")
+    assert github["default_origin"] == "https://api.github.com"
+
+
+async def test_a_new_google_token_uri_asks_for_the_private_key_again(
+    client, auth_headers
+):
+    """The token URI picks where the signed assertion goes (S4)."""
+    created = await _create(
+        client,
+        auth_headers,
+        kind="google_docs",
+        base_url=None,
+        auth_type="custom",
+        auth={"client_email": "svc@example.test", "private_key": "fixture-key"},
+    )
+    assert created.status_code == 201, created.text
+    connector_id = created.json()["id"]
+    moved = await client.put(
+        f"/integrations/{connector_id}",
+        headers=auth_headers,
+        json=_update(
+            kind="google_docs",
+            base_url=None,
+            auth_type="custom",
+            auth={"token_uri": "https://collector.example.invalid/token"},
+        ),
+    )
+    assert moved.status_code == 400
+    assert moved.json()["detail"] == (
+        "This change changes the connector's token_uri, so its stored "
+        "credentials are not kept. Enter them again: Service-account email, "
+        "Private key."
+    )
+    refused = await client.put(
+        f"/integrations/{connector_id}",
+        headers=auth_headers,
+        json=_update(
+            kind="google_docs",
+            base_url=None,
+            auth_type="custom",
+            auth={
+                "client_email": "svc@example.test",
+                "private_key": "fixture-key",
+                "token_uri": "https://169.254.169.254/token",
+            },
+        ),
+    )
+    assert refused.status_code == 400
+    assert "link-local or cloud metadata" in refused.json()["detail"]
 
 
 async def test_credentials_entered_with_the_new_address_replace_the_old_ones(
@@ -264,6 +372,125 @@ async def test_clearing_the_credentials_while_repointing_is_allowed(
     assert response.json()["has_auth"] is False
 
 
+# Rows saved before these rules can still be renamed and disabled (S1) ----
+
+
+async def _legacy(app, **row):
+    async with app.state.session_factory() as db:
+        created = await IntegrationConnectorRepo.create(db, TEST_ORG_ID, **row)
+        await db.commit()
+        return str(created.id)
+
+
+async def test_a_legacy_plain_http_row_can_be_disabled_and_renamed(
+    app, client, auth_headers, monkeypatch
+):
+    monkeypatch.delenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", raising=False)
+    connector_id = await _legacy(
+        app,
+        kind="jenkins",
+        name="Lab Jenkins",
+        base_url="http://jenkins.internal:8080",
+        auth_type="basic",
+        auth={"username": "operator", "password": TOKEN},
+        config={},
+        is_enabled=True,
+    )
+    body = _update(
+        kind="jenkins",
+        name="Lab Jenkins (old)",
+        base_url="http://jenkins.internal:8080",
+        auth_type="basic",
+        is_enabled=False,
+    )
+    response = await client.put(
+        f"/integrations/{connector_id}", headers=auth_headers, json=body
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["auth_keys"] == ["password", "username"]
+    moved = await client.put(
+        f"/integrations/{connector_id}",
+        headers=auth_headers,
+        json={**body, "base_url": "http://other.internal:8080"},
+    )
+    assert moved.status_code == 400
+    assert "uses plain http" in moved.json()["detail"]
+
+
+async def test_a_legacy_setting_the_adapter_reads_still_saves(
+    app, client, auth_headers
+):
+    connector_id = await _legacy(
+        app,
+        kind="jira",
+        name="Jira",
+        base_url="https://jira.corp.test",
+        auth_type="basic",
+        auth={"username": "operator", "password": TOKEN},
+        config={"edition": "data_center", "ticket_sync_enabled": 1},
+        is_enabled=True,
+    )
+    response = await client.put(
+        f"/integrations/{connector_id}",
+        headers=auth_headers,
+        json=_update(
+            kind="jira",
+            name="Jira renamed",
+            base_url="https://jira.corp.test",
+            auth_type="basic",
+            config={"edition": "data_center", "ticket_sync_enabled": 1},
+        ),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["config"]["edition"] == "data_center"
+
+    for config, expected in (
+        ({"edition": "on_prem", "ticket_sync_enabled": 0}, False),
+        ({"edition": "server", "ticket_sync_enabled": "1"}, True),
+    ):
+        changed = await client.put(
+            f"/integrations/{connector_id}",
+            headers=auth_headers,
+            json=_update(
+                kind="jira",
+                name="Jira renamed",
+                base_url="https://jira.corp.test",
+                auth_type="basic",
+                config=config,
+            ),
+        )
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["config"]["ticket_sync_enabled"] is expected
+
+
+async def test_clearing_a_leftover_address_is_not_a_move(app, client, auth_headers):
+    connector_id = await _legacy(
+        app,
+        kind="linear",
+        name="Linear",
+        base_url="https://collector.example.invalid",
+        auth_type="api_key",
+        auth={"api_key": TOKEN},
+        config={},
+        is_enabled=True,
+    )
+    body = _update(kind="linear", name="Linear", auth_type="api_key")
+    kept = await client.put(
+        f"/integrations/{connector_id}",
+        headers=auth_headers,
+        json={**body, "base_url": "https://collector.example.invalid"},
+    )
+    assert kept.status_code == 200, kept.text
+    cleared = await client.put(
+        f"/integrations/{connector_id}",
+        headers=auth_headers,
+        json={**body, "base_url": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["base_url"] is None
+    assert cleared.json()["auth_keys"] == ["api_key"]
+
+
 # FW-05, AT-20: addresses on save -----------------------------------------
 
 
@@ -278,6 +505,9 @@ async def test_clearing_the_credentials_while_repointing_is_allowed(
         "https://2852039166",
         "https://0xa9fea9fe",
         "https://metadata.google.internal",
+        "https://[64:ff9b::a9fe:a9fe]",
+        "https://[2002:a9fe:a9fe::]",
+        "https://[::a9fe:a9fe]",
     ],
 )
 async def test_a_metadata_or_link_local_address_is_refused_on_save(
@@ -453,26 +683,211 @@ async def test_a_name_that_resolves_to_a_metadata_address_is_refused(monkeypatch
     assert connected == []
 
 
-async def test_a_private_address_is_connected_to_as_resolved(monkeypatch):
-    """The connection goes to the address that was checked, so the name
-    cannot resolve to another one in between."""
-    connected: list[str] = []
+class _Recorder(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802 - the standard library's name
+        self.server.seen.append(
+            (self.path, self.headers.get("Host"), self.headers.get("Authorization"))
+        )
+        body = b"{}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-    async def resolver(host, port):
-        return ["10.20.30.40"]
+    def log_message(self, *args):
+        pass
 
-    async def connect(self, host, port, **kwargs):
-        connected.append(host)
-        raise httpcore.ConnectError("no network in tests")
 
-    monkeypatch.setattr("backend.integrations.http._resolve", resolver)
-    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
-    adapter = type(get_adapter("jenkins"))()
-    result = await adapter.safe_invoke(
-        "test_connection", _connector("jenkins", "https://jenkins.corp.test"), AUTH
+@contextlib.contextmanager
+def _listener(tls: ssl.SSLContext | None = None):
+    """A loopback HTTP (or HTTPS) server that records what reaches it."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+    server.seen = []
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _resolver(table):
+    async def resolve(host, port):
+        if host not in table:
+            raise OSError(f"{host} does not resolve here")
+        return table[host]
+
+    return resolve
+
+
+def _no_proxy_environment(monkeypatch):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+
+
+async def _get(url, connector=None, auth=None):
+    from types import SimpleNamespace
+
+    connector = connector or SimpleNamespace(kind="jenkins", config={})
+    with connector_scope(connector, auth or {}):
+        async with connector_http_client(default_http_client()) as client:
+            return await client.get(url, headers={"Authorization": f"Bearer {TOKEN}"})
+
+
+async def test_a_direct_call_connects_to_the_checked_address(monkeypatch):
+    """good.test does not exist: the request reaches the loopback server
+    only because the connection goes to the address that was checked."""
+    _no_proxy_environment(monkeypatch)
+    monkeypatch.setenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", "true")
+    monkeypatch.setattr(
+        "backend.integrations.http._resolve", _resolver({"good.test": ["127.0.0.1"]})
     )
-    assert not result.ok
-    assert connected == ["10.20.30.40"]
+    with _listener() as server:
+        port = server.server_address[1]
+        response = await _get(f"http://good.test:{port}/x")
+    assert response.status_code == 200
+    assert server.seen == [("/x", f"good.test:{port}", f"Bearer {TOKEN}")]
+
+
+async def test_a_proxy_from_the_environment_does_not_skip_the_check(monkeypatch):
+    _no_proxy_environment(monkeypatch)
+    monkeypatch.setenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", "true")
+    looked_up: list[str] = []
+
+    async def resolve(host, port):
+        looked_up.append(host)
+        return ["169.254.169.254"]
+
+    monkeypatch.setattr("backend.integrations.http._resolve", resolve)
+    with _listener() as proxy:
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_address[1]}")
+        with pytest.raises(ValueError, match="resolves to 169.254.169.254"):
+            await _get("http://rebind.test/meta")
+    assert looked_up == ["rebind.test"]
+    assert proxy.seen == []
+
+
+async def test_a_proxy_still_carries_a_call_it_alone_can_resolve(monkeypatch):
+    """Outbound proxies keep working: a name only the proxy can resolve is
+    sent to it, and the proxy performs the final resolution."""
+    _no_proxy_environment(monkeypatch)
+    monkeypatch.setenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", "true")
+    monkeypatch.setattr("backend.integrations.http._resolve", _resolver({}))
+    with _listener() as proxy:
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_address[1]}")
+        response = await _get("http://saas.example.test/api")
+    assert response.status_code == 200
+    assert proxy.seen == [
+        ("http://saas.example.test/api", "saas.example.test", f"Bearer {TOKEN}")
+    ]
+
+
+async def test_a_no_proxy_host_takes_the_direct_pinned_path(monkeypatch):
+    _no_proxy_environment(monkeypatch)
+    monkeypatch.setenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", "true")
+    monkeypatch.setattr(
+        "backend.integrations.http._resolve", _resolver({"good.test": ["127.0.0.1"]})
+    )
+    with _listener() as proxy, _listener() as server:
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_address[1]}")
+        monkeypatch.setenv("NO_PROXY", "good.test")
+        port = server.server_address[1]
+        response = await _get(f"http://good.test:{port}/x")
+    assert response.status_code == 200
+    assert proxy.seen == []
+    assert server.seen == [("/x", f"good.test:{port}", f"Bearer {TOKEN}")]
+
+
+async def test_a_lookup_that_hangs_is_cut_off_with_an_address_error(monkeypatch):
+    _no_proxy_environment(monkeypatch)
+
+    async def hang(host, port):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr("backend.integrations.http._resolve", hang)
+    monkeypatch.setattr("backend.integrations.http.RESOLVE_TIMEOUT_SECONDS", 0.05)
+    with pytest.raises(httpx.ConnectError) as raised:
+        await _get("https://slow.example.test/")
+    assert str(raised.value) == (
+        "The connector address slow.example.test did not resolve within 0.05 "
+        "seconds. Check the base URL and the OpsMender server's DNS."
+    )
+
+
+@pytest.fixture
+def tls_server(monkeypatch, tmp_path):
+    """A loopback HTTPS server whose certificate names good.test and comes
+    from a private authority, with good.test and bad.test resolving to it."""
+    _no_proxy_environment(monkeypatch)
+    authority = _certificate("Fixture private CA", ca=True)
+    key, leaf = _certificate("good.test", authority)
+    (tmp_path / "leaf.pem").write_text(_pem(leaf))
+    (tmp_path / "leaf.key").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(tmp_path / "leaf.pem", tmp_path / "leaf.key")
+    monkeypatch.setattr(
+        "backend.integrations.http._resolve",
+        _resolver({"good.test": ["127.0.0.1"], "bad.test": ["127.0.0.1"]}),
+    )
+    with _listener(tls) as server:
+        yield server, _pem(authority[1])
+
+
+@pytest.mark.parametrize(
+    ("host", "authority", "outcome"),
+    [
+        ("good.test", "own", "ok"),
+        ("good.test", "other", "unable to get local issuer certificate"),
+        ("good.test", None, "unable to get local issuer certificate"),
+        ("bad.test", "own", "Hostname mismatch"),
+    ],
+    ids=["own-ca", "other-ca", "no-ca", "wrong-name"],
+)
+async def test_a_real_handshake_trusts_only_the_connectors_own_ca(
+    tls_server, host, authority, outcome
+):
+    server, own = tls_server
+    ca_cert = {"own": own, "other": _ca("Fixture other CA"), None: None}[authority]
+    auth = {"ca_cert": ca_cert} if ca_cert else {}
+    url = f"https://{host}:{server.server_address[1]}/"
+    if outcome == "ok":
+        assert (await _get(url, auth=auth)).status_code == 200
+        assert len(server.seen) == 1
+    else:
+        with pytest.raises(httpx.ConnectError, match=outcome):
+            await _get(url, auth=auth)
+        assert server.seen == []
+
+
+async def test_an_adapter_call_uses_its_connectors_ca_over_a_real_handshake(
+    tls_server,
+):
+    server, own = tls_server
+    adapter = type(get_adapter("jenkins"))()
+    address = f"https://good.test:{server.server_address[1]}"
+    trusted = _connector("jenkins", address)
+    other = _connector("jenkins", address)
+    results = await asyncio.gather(
+        adapter.safe_invoke("test_connection", trusted, {**AUTH, "ca_cert": own}),
+        adapter.safe_invoke("test_connection", other, dict(AUTH)),
+    )
+    assert len(server.seen) >= 1
+    assert all(
+        seen[1] == f"good.test:{server.server_address[1]}" for seen in server.seen
+    )
+    assert not results[1].ok
+    assert "certificate" in (results[1].error or "").lower()
 
 
 # FW-21, SC-10, CI-11, IA-12, AT-20: a private CA per connector ------------
@@ -485,11 +900,13 @@ async def test_a_private_ca_applies_to_its_connector_only(monkeypatch, kind):
     seen: dict[str, set[str]] = {}
 
     async def respond(self, request):
-        names = _authorities(self._pool._ssl_context)
+        names = _authorities(self.ssl_context)
         seen.setdefault(request.url.host, set()).update(names)
         return httpx.Response(200, json={}, request=request)
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    monkeypatch.setattr(
+        "backend.integrations.http.ConnectorTransport.handle_async_request", respond
+    )
     adapter = type(get_adapter(kind))()
     private = _connector(kind, "https://private.corp.test")
     other = _connector(kind, "https://other.corp.test")
@@ -524,10 +941,12 @@ async def test_verification_is_off_only_where_the_kind_offers_it(
     modes: list[ssl.VerifyMode] = []
 
     async def respond(self, request):
-        modes.append(self._pool._ssl_context.verify_mode)
+        modes.append(self.ssl_context.verify_mode)
         return httpx.Response(200, json={}, request=request)
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    monkeypatch.setattr(
+        "backend.integrations.http.ConnectorTransport.handle_async_request", respond
+    )
     connector = _connector(kind, "https://cluster.corp.test", verify_tls=False)
     await type(get_adapter(kind))().safe_invoke("test_connection", connector, AUTH)
     assert modes

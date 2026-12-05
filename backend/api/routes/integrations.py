@@ -29,7 +29,13 @@ from backend.db.repos import (
     IntegrationConnectorRepo,
     TicketSyncStateRepo,
 )
-from backend.integrations.addresses import address_origin, normalize_base_url
+from backend.integrations.addresses import (
+    ADDRESS_CREDENTIALS,
+    address_origin,
+    check_url,
+    effective_origin,
+    normalize_base_url,
+)
 from backend.integrations.base import IntegrationFieldSpec
 from backend.integrations.http import certificate_context
 from backend.integrations.registry import (
@@ -91,6 +97,7 @@ def _response(row: IntegrationConnector) -> IntegrationConnectorResponse:
 
 def _validate_body(
     body: IntegrationConnectorUpsert,
+    row: IntegrationConnector | None = None,
 ) -> tuple[str | None, dict]:
     definition = get_kind(body.kind)
     if definition is None:
@@ -113,13 +120,27 @@ def _validate_body(
         )
     # Checked and converted on the server, so an API client cannot store a
     # setting the form would refuse or an address a connector must not use
-    # (M1-157).
+    # (M1-157). On an update only what the request changes is checked, so a
+    # row saved before these rules can still be renamed or disabled; its
+    # address is checked again before every call.
+    same_kind = row is not None and row.kind == body.kind
+    stored = (row.config or {}) if same_kind else None
     try:
-        config = coerce_config(body.kind, body.config)
-        base_url = normalize_base_url(body.kind, body.base_url, config)
+        config = coerce_config(body.kind, body.config, stored)
+        base_url = str(body.base_url or "").strip() or None
+        unchanged = (
+            same_kind
+            and base_url == (str(row.base_url or "").strip() or None)
+            and config.get("edition") == (stored or {}).get("edition")
+        )
+        if not unchanged:
+            base_url = normalize_base_url(body.kind, base_url, config)
         ca_cert = (body.auth or {}).get("ca_cert")
         if ca_cert:
             certificate_context(ca_cert)
+        for name in ADDRESS_CREDENTIALS:
+            if (body.auth or {}).get(name):
+                check_url(str(body.auth[name]), name)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -127,13 +148,41 @@ def _validate_body(
     return base_url, config
 
 
-def _reentered_auth(
+def _move(
     row: IntegrationConnector,
     body: IntegrationConnectorUpsert,
     base_url: str | None,
-) -> dict | None:
-    """The credentials of a connector whose address origin, kind or sign-in
-    method changes: only those entered in this request.
+) -> str | None:
+    """How this update moves where the connector's credentials go, or
+    ``None`` when it does not: another origin (scheme, host, port), another
+    kind or sign-in method, or another address in a credential (Google's
+    token URI)."""
+    if row.kind != body.kind or row.auth_type != body.auth_type:
+        return "changes the connector's kind or sign-in method"
+    before = effective_origin(row.kind, row.base_url)
+    after = effective_origin(body.kind, base_url)
+    if before != after:
+        return (
+            f"moves the connector from {before or 'no address'} to "
+            f"{after or 'no address'}"
+        )
+    entered = body.auth or {}
+    if any(entered.get(name) is not None for name in ADDRESS_CREDENTIALS):
+        try:
+            stored = IntegrationConnectorRepo.decrypt_auth(row)
+        except (ValueError, TypeError):
+            stored = {}
+        for name in ADDRESS_CREDENTIALS:
+            if entered.get(name) is not None and address_origin(
+                str(entered[name])
+            ) != address_origin(str(stored.get(name) or "")):
+                return f"changes the connector's {name}"
+    return None
+
+
+def _reentered_auth(body: IntegrationConnectorUpsert, change: str) -> dict | None:
+    """The credentials of a connector whose credentials would go somewhere
+    else: only those entered in this request.
 
     Stored credentials never follow a connector to another server, or an
     admin could point it at a server of their own and press Test to
@@ -148,13 +197,6 @@ def _reentered_auth(
         if field.required and not str(entered.get(field.name) or "").strip()
     ]
     if missing:
-        before = address_origin(row.base_url) or "the provider's default address"
-        after = address_origin(base_url) or "the provider's default address"
-        change = (
-            f"moves the connector from {before} to {after}"
-            if before != after
-            else "changes the connector's kind or sign-in method"
-        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -180,6 +222,11 @@ async def list_integration_kinds(
                 supports_base_url=definition.supports_base_url,
                 base_url_helper=base_url_helper,
                 base_url_placeholder=base_url_placeholder,
+                default_origin=(
+                    effective_origin(definition.kind, None)
+                    if definition.supports_base_url
+                    else None
+                ),
                 auth_types=list(definition.auth_types),
                 adapter_available=adapter is not None,
                 capabilities=[
@@ -269,20 +316,16 @@ async def update_integration_connector(
     org_id: uuid.UUID = Depends(get_current_org),
     user: User = Depends(require_role("admin")),
 ):
-    base_url, config = _validate_body(body)
     row = await IntegrationConnectorRepo.get_by_id(db, org_id, connector_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Integration connector not found")
-    moved = (address_origin(row.base_url), row.kind, row.auth_type) != (
-        address_origin(base_url),
-        body.kind,
-        body.auth_type,
-    )
+    base_url, config = _validate_body(body, row)
+    change = _move(row, body, base_url) if row.auth_encrypted else None
     auth: dict | None | object
     if body.clear_auth:
         auth = None
-    elif moved and row.auth_encrypted:
-        auth = _reentered_auth(row, body, base_url)
+    elif change is not None:
+        auth = _reentered_auth(body, change)
     elif body.auth is not None:
         try:
             auth = IntegrationConnectorRepo.decrypt_auth(row)

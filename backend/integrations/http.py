@@ -7,6 +7,7 @@ import contextlib
 import re
 import socket
 import ssl
+import urllib.request
 from contextvars import ContextVar
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, unquote, urlparse
@@ -67,6 +68,13 @@ def connector_verify(connector: Any, auth: dict[str, Any]) -> bool | ssl.SSLCont
     return certificate_context(ca_cert) if ca_cert else True
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+# A name that does not resolve in this long is refused, so a slow resolver
+# cannot hold a call past its connect timeout.
+RESOLVE_TIMEOUT_SECONDS = 10.0
+
+
 async def _resolve(host: str, port: int) -> list[str]:
     infos = await asyncio.get_running_loop().getaddrinfo(
         host, port, type=socket.SOCK_STREAM
@@ -74,10 +82,45 @@ async def _resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
+async def _checked_addresses(
+    host: str, port: int, timeout: float | None, *, required: bool = True
+) -> list[str]:
+    """The addresses a host resolves to, refused when any is link-local or
+    a cloud metadata address.
+
+    When the lookup fails and ``required`` is false (a proxy will resolve
+    the name), nothing is refused here and an empty list is returned.
+    """
+    limit = min(timeout or RESOLVE_TIMEOUT_SECONDS, RESOLVE_TIMEOUT_SECONDS)
+    try:
+        addresses = await asyncio.wait_for(_resolve(host, port), limit)
+    except (OSError, asyncio.TimeoutError) as exc:
+        if not required:
+            return []
+        reason = (
+            f"did not resolve within {limit:g} seconds"
+            if isinstance(exc, asyncio.TimeoutError)
+            else "could not be resolved"
+        )
+        raise httpcore.ConnectError(
+            f"The connector address {host} {reason}. Check the base URL and "
+            "the OpsMender server's DNS."
+        ) from exc
+    refused = [address for address in addresses if blocked_address(address)]
+    if refused:
+        raise ValueError(
+            f"Connector address refused: {host} resolves to {refused[0]}, "
+            "a link-local or cloud metadata address. OpsMender does not "
+            "connect connectors there."
+        )
+    return addresses
+
+
 class _AddressGuard(httpcore.AsyncNetworkBackend):
     """Resolve a host once, refuse a forbidden address, and connect to the
     address that was checked, so a name cannot resolve to another address
-    between the check and the connection."""
+    between the check and the connection. TLS still checks the certificate
+    against the host name, which the connection keeps."""
 
     def __init__(self, inner: httpcore.AsyncNetworkBackend) -> None:
         self._inner = inner
@@ -90,14 +133,7 @@ class _AddressGuard(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
-        addresses = await _resolve(host, port)
-        refused = [address for address in addresses if blocked_address(address)]
-        if refused:
-            raise ValueError(
-                f"Connector address refused: {host} resolves to {refused[0]}, "
-                "a link-local or cloud metadata address. OpsMender does not "
-                "connect connectors there."
-            )
+        addresses = await _checked_addresses(host, port, timeout)
         error: Exception = httpcore.ConnectError(f"{host} has no address")
         for address in addresses:
             try:
@@ -119,27 +155,146 @@ class _AddressGuard(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
+# httpcore's errors as httpx's, so adapters and callers see the same
+# exceptions as from httpx's own transport.
+_ERRORS: tuple[tuple[type[Exception], type[httpx.HTTPError]], ...] = (
+    (httpcore.ConnectTimeout, httpx.ConnectTimeout),
+    (httpcore.ReadTimeout, httpx.ReadTimeout),
+    (httpcore.WriteTimeout, httpx.WriteTimeout),
+    (httpcore.PoolTimeout, httpx.PoolTimeout),
+    (httpcore.ConnectError, httpx.ConnectError),
+    (httpcore.ReadError, httpx.ReadError),
+    (httpcore.WriteError, httpx.WriteError),
+    (httpcore.ProxyError, httpx.ProxyError),
+    (httpcore.UnsupportedProtocol, httpx.UnsupportedProtocol),
+    (httpcore.RemoteProtocolError, httpx.RemoteProtocolError),
+    (httpcore.LocalProtocolError, httpx.LocalProtocolError),
+)
+
+
+@contextlib.contextmanager
+def _httpx_errors() -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        for source, target in _ERRORS:
+            if isinstance(exc, source):
+                raise target(str(exc)) from exc
+        raise
+
+
+class _ResponseStream(httpx.AsyncByteStream):
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    async def __aiter__(self):  # type: ignore[override]
+        with _httpx_errors():
+            async for part in self._stream:
+                yield part
+
+    async def aclose(self) -> None:
+        if hasattr(self._stream, "aclose"):
+            with _httpx_errors():
+                await self._stream.aclose()
+
+
+def _environment_proxy(url: httpx.URL) -> str | None:
+    """The proxy the environment sets for this address, if any, read as
+    httpx reads it (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``,
+    ``NO_PROXY``)."""
+    proxies = urllib.request.getproxies()
+    proxy = proxies.get(url.scheme) or proxies.get("all")
+    host = f"{url.host}:{url.port}" if url.port else url.host
+    if not proxy or urllib.request.proxy_bypass(host):
+        return None
+    return proxy if "://" in proxy else f"http://{proxy}"
+
+
+class ConnectorTransport(httpx.AsyncBaseTransport):
+    """A connector's HTTP transport (M1-157).
+
+    A direct connection goes to the address that was resolved and checked
+    (see ``_AddressGuard``), with the certificate checked against the host
+    name. Behind a proxy set in the environment the host is resolved and
+    checked here too, but the proxy performs the final resolution, so the
+    pin to the checked address applies to direct connections only. A host
+    that matches ``NO_PROXY`` takes the direct, pinned path.
+    """
+
+    def __init__(self, ssl_context: ssl.SSLContext) -> None:
+        self.ssl_context = ssl_context
+        self._direct = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            network_backend=_AddressGuard(httpcore.AnyIOBackend()),
+        )
+        self._proxied: dict[str, httpx.AsyncHTTPTransport] = {}
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        proxy = _environment_proxy(request.url)
+        if proxy is not None:
+            timeout = request.extensions.get("timeout", {}).get("connect")
+            await _checked_addresses(
+                request.url.host,
+                request.url.port or _DEFAULT_PORTS[request.url.scheme],
+                timeout,
+                required=False,
+            )
+            transport = self._proxied.get(proxy)
+            if transport is None:
+                transport = httpx.AsyncHTTPTransport(
+                    verify=self.ssl_context, proxy=proxy
+                )
+                self._proxied[proxy] = transport
+            return await transport.handle_async_request(request)
+        with _httpx_errors():
+            response = await self._direct.handle_async_request(
+                httpcore.Request(
+                    method=request.method,
+                    url=httpcore.URL(
+                        scheme=request.url.raw_scheme,
+                        host=request.url.raw_host,
+                        port=request.url.port,
+                        target=request.url.raw_path,
+                    ),
+                    headers=request.headers.raw,
+                    content=request.stream,
+                    extensions=request.extensions,
+                )
+            )
+        return httpx.Response(
+            status_code=response.status,
+            headers=response.headers,
+            stream=_ResponseStream(response.stream),
+            extensions=response.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._direct.aclose()
+        for transport in self._proxied.values():
+            await transport.aclose()
+
+
 def default_http_client(
     *, timeout: float = 20, verify: bool | ssl.SSLContext | None = None
 ) -> httpx.AsyncClient:
     """The one builder of a connector's HTTP client.
 
     Uses the certificate settings of the connector the call is made for,
-    and checks every address it connects to. A proxy set in the
-    environment still applies; past a proxy, the proxy resolves the name.
+    and checks every address it connects to (``ConnectorTransport``).
     """
     if verify is None:
         current = _CONNECTOR.get()
         verify = True if current is None else connector_verify(*current)
-    client = httpx.AsyncClient(timeout=timeout, verify=verify, follow_redirects=False)
-    pool = getattr(getattr(client, "_transport", None), "_pool", None)
-    backend = getattr(pool, "_network_backend", None)
-    if backend is None:
-        # Fail closed: an HTTP library that no longer has this shape must
-        # not quietly skip the address check.
-        raise RuntimeError("The connector address check could not be applied.")
-    pool._network_backend = _AddressGuard(backend)  # type: ignore[union-attr]
-    return client
+    context = (
+        verify
+        if isinstance(verify, ssl.SSLContext)
+        else httpx.create_ssl_context(verify=verify)
+    )
+    return httpx.AsyncClient(
+        transport=ConnectorTransport(context),
+        timeout=timeout,
+        follow_redirects=False,
+    )
 
 
 def connector_http_client(client: httpx.AsyncClient) -> httpx.AsyncClient:

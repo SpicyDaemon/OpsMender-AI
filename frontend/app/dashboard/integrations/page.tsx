@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/Button";
 import { Input, Label, Select, Textarea } from "@/components/ui/Input";
 import { IconSelect } from "@/components/ui/IconSelect";
 import { integrationKindIcon } from "@/lib/brand-icons";
+import { configFlag } from "@/lib/configFlag";
 import { formatDateTime } from "@/lib/formatDate";
 
 // Friendly Title-Case labels for authentication methods (acronyms stay upper).
@@ -57,12 +58,23 @@ function fieldValue(
     : formatFieldValue(field.default);
 }
 
-/** Scheme, host and port of an address; the rest does not move a connector. */
-function addressOrigin(value: string | null | undefined): string {
+/**
+ * Where a connector of this kind sends its credentials, compared the way
+ * the server compares it: scheme, host and port, without a default port or
+ * a trailing dot, a blank address standing for the kind's default one, and
+ * one fixed origin for a kind that always uses its provider's address.
+ */
+function effectiveOrigin(
+  definition: IntegrationKind | undefined,
+  value: string | null | undefined,
+): string {
+  if (definition && !definition.supports_base_url) return "provider";
   const text = (value ?? "").trim();
-  if (!text) return "";
+  if (!text) return definition?.default_origin ?? "";
   try {
-    return new URL(text).origin;
+    const url = new URL(text);
+    url.hostname = url.hostname.replace(/\.+$/, "");
+    return url.origin;
   } catch {
     return text;
   }
@@ -421,7 +433,7 @@ function TicketSyncPanel({
       ? (connector.config.status_map as Record<string, unknown>)
       : {};
   const [enabled, setEnabled] = useState(
-    Boolean(connector.config.ticket_sync_enabled),
+    configFlag(connector.config.ticket_sync_enabled),
   );
   const [statusMap, setStatusMap] = useState<Record<string, string>>(
     Object.fromEntries(
@@ -575,7 +587,8 @@ export default function IntegrationsPage() {
     editing &&
       editing.kind === kind &&
       editing.auth_type === authType &&
-      addressOrigin(editing.base_url) === addressOrigin(baseUrl),
+      effectiveOrigin(selectedKind, editing.base_url) ===
+        effectiveOrigin(selectedKind, baseUrl),
   );
   const savedCredentialKeys = credentialsKept ? (editing?.auth_keys ?? []) : [];
 
@@ -744,7 +757,9 @@ export default function IntegrationsPage() {
       const payload: IntegrationConnectorUpsert = {
         kind,
         name,
-        base_url: baseUrl || null,
+        // A kind that uses its provider's own address takes none; this
+        // also clears an address a row saved before that rule still holds.
+        base_url: selectedKind?.supports_base_url === false ? null : baseUrl || null,
         auth_type: authType,
         config,
         is_enabled: enabled,

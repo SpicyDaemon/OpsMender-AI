@@ -421,10 +421,13 @@ class IntegrationToolRuntime:
             raise ApprovalNotAsked(
                 f"{label}: its target could not be read ({result.error}); {not_asked}"
             )
-        if not result.data:
+        if not result.data and not adapter.shown_pins.intersection(parameters):
             return action
         for key, value in result.data.items():
             given = parameters.get(key)
+            if key in adapter.shown_pins:
+                # Set by the reader only (M1-192).
+                continue
             if given is None or (isinstance(given, str) and not given.strip()):
                 # Left out: the value read is the one asked about.
                 continue
@@ -433,7 +436,11 @@ class IntegrationToolRuntime:
                     f"{label}: the action names {key} '{str(given)[:80]}', "
                     f"but the target now reads '{str(value)[:80]}'; {not_asked}"
                 )
-        return {**action, "tool_parameters": {**parameters, **result.data}}
+        pinned = {**parameters, **result.data}
+        for key in adapter.shown_pins:
+            if result.data.get(key) is None:
+                pinned.pop(key, None)
+        return {**action, "tool_parameters": pinned}
 
     async def call_tool(
         self,

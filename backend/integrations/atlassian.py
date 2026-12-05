@@ -292,16 +292,33 @@ class BitbucketAdapter(IntegrationAdapter):
 
     async def _default_branch(self, connector, auth, scope, repo):
         """The repository's default branch: Cloud's ``mainbranch`` on the
-        repository, Data Center's ``default-branch`` resource."""
+        repository, Data Center's ``default-branch`` resource or, on a
+        release without it (404), the older ``branches/default``."""
         cloud = self._edition(connector) == "cloud"
-        path = (
-            f"/repositories/{path_segment(scope, 'workspace')}/{path_segment(repo, 'repo')}"
-            if cloud
-            else f"/projects/{path_segment(scope, 'project')}/repos/{path_segment(repo, 'repo')}/default-branch"
-        )
-        response, failure = await self._request(connector, auth, "GET", path)
-        if failure:
+        if cloud:
+            paths = [
+                f"/repositories/{path_segment(scope, 'workspace')}/{path_segment(repo, 'repo')}"
+            ]
+        else:
+            repository = (
+                f"/projects/{path_segment(scope, 'project')}/repos/"
+                f"{path_segment(repo, 'repo')}"
+            )
+            paths = [f"{repository}/default-branch", f"{repository}/branches/default"]
+        for path in paths:
+            response, failure = await self._request(connector, auth, "GET", path)
+            missing = failure is not None and (failure.error or "").startswith(
+                "Bitbucket HTTP 404"
+            )
+            if not missing:
+                break
+        if failure and not missing:
             return None, failure
+        if failure:
+            return None, IntegrationResult.failure(
+                f"Bitbucket could not tell the default branch of {scope}/{repo} "
+                f"({failure.error}); give the ref to read."
+            )
         body = response.json()
         name = (
             (body.get("mainbranch") or {}).get("name")

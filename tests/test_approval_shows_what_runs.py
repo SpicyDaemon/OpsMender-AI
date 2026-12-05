@@ -1177,7 +1177,7 @@ async def test_an_apply_runs_the_run_of_the_workspace_the_approval_named():
     adapter = _mocked("terraform_cloud", terraform.handler)
     connector = _connector("terraform_cloud", {"organization": "acme"})
     pinned = await adapter.pin("apply", connector, AUTH, {"run_id": "run-9"})
-    assert pinned.data == {"run_workspace_id": "ws-1"}
+    assert pinned.data == {"run_workspace_id": "ws-1", "run_workspace_name": None}
 
     result = await adapter.safe_invoke(
         "apply", connector, AUTH, {"run_id": "run-9", **pinned.data}
@@ -1240,7 +1240,9 @@ def _cluster(owners, uid="uid-1", config=None):
                         "name": "ratings-1",
                         "uid": state["uid"],
                         "ownerReferences": owners,
-                    }
+                    },
+                    # The API server's default; the approval shows it (M1-192).
+                    "spec": {"terminationGracePeriodSeconds": 30},
                 },
             )
         if request.method == "DELETE" and path.endswith("/pods/ratings-1"):
@@ -1263,7 +1265,11 @@ REPLICA = [{"kind": "ReplicaSet", "name": "ratings-7d9", "controller": True}]
 async def test_delete_pod_sends_the_uid_its_approval_showed(recreated):
     adapter, connector, state, deletes = _cluster(REPLICA)
     pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
-    assert pinned.data == {"namespace": "shop", "uid": "uid-1"}
+    assert pinned.data == {
+        "namespace": "shop",
+        "uid": "uid-1",
+        "grace_period_seconds": 30,
+    }
     if recreated:
         # Another pod took the name between the approval and the call.
         state["uid"] = "uid-2"
@@ -1311,7 +1317,11 @@ async def test_an_admin_names_the_owners_that_replace_their_pods():
         OPERATOR, config={"replacing_owner_kinds": "StrimziPodSet, Cluster"}
     )
     pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
-    assert pinned.ok and pinned.data == {"namespace": "shop", "uid": "uid-1"}
+    assert pinned.ok and pinned.data == {
+        "namespace": "shop",
+        "uid": "uid-1",
+        "grace_period_seconds": 30,
+    }
     result = await adapter.safe_invoke(
         "delete_pod", connector, AUTH, {"pod": "ratings-1", **pinned.data}
     )

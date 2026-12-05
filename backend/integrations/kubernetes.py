@@ -345,46 +345,55 @@ class KubernetesAdapter(IntegrationAdapter):
         if not uid:
             return unpinned("kubernetes.restart_deployment", "deployment UID")
         namespace = self._namespace(connector, namespace)
-        # Read again just before the restart: a deployment paused since the
-        # approval would take the patch and roll nothing out (M1-192).
-        metadata, failure = await self._restartable(
-            connector, auth, deployment, namespace
-        )
-        if failure:
-            return failure
-        if metadata.get("uid") != uid:
-            return IntegrationResult.failure(
-                f"The deployment '{deployment}' is now another object (UID "
-                f"{str(metadata.get('uid'))[:40]}), not the one approved; it was "
-                "not restarted. Ask for the restart again."
+        # Read again just before the restart: a deployment paused or
+        # recreated since the approval is not restarted (M1-192). The patch
+        # carries the UID, so the API server refuses (409) another object
+        # under the name. Kubernetes answers 409 to a conflicting write too:
+        # then the deployment is read and checked once more and the patch
+        # sent once more.
+        for _ in range(2):
+            metadata, failure = await self._restartable(
+                connector, auth, deployment, namespace
             )
-        restarted_at = datetime.now(timezone.utc).isoformat()
-        # The UID and the version just read make the API server refuse (409)
-        # the patch if the deployment changed since, paused included.
-        preconditions = {"uid": uid}
-        if metadata.get("resourceVersion"):
-            preconditions["resourceVersion"] = str(metadata["resourceVersion"])
-        response, failure = await self._request(
-            connector,
-            auth,
-            "PATCH",
-            f"/apis/apps/v1/namespaces/{_object_name(namespace, 'namespace')}/deployments/"
-            f"{_object_name(deployment, 'deployment')}",
-            headers={"Content-Type": "application/strategic-merge-patch+json"},
-            json={
-                "metadata": preconditions,
-                "spec": {
-                    "template": {
-                        "metadata": {
-                            "annotations": {"opsmender.io/restartedAt": restarted_at}
+            if failure:
+                return failure
+            if metadata.get("uid") != uid:
+                return IntegrationResult.failure(
+                    f"The deployment '{deployment}' is now another object (UID "
+                    f"{str(metadata.get('uid'))[:40]}), not the one approved; it "
+                    "was not restarted. Ask for the restart again."
+                )
+            restarted_at = datetime.now(timezone.utc).isoformat()
+            response, failure = await self._request(
+                connector,
+                auth,
+                "PATCH",
+                f"/apis/apps/v1/namespaces/{_object_name(namespace, 'namespace')}/deployments/"
+                f"{_object_name(deployment, 'deployment')}",
+                headers={"Content-Type": "application/strategic-merge-patch+json"},
+                json={
+                    "metadata": {"uid": uid},
+                    "spec": {
+                        "template": {
+                            "metadata": {
+                                "annotations": {
+                                    "opsmender.io/restartedAt": restarted_at
+                                }
+                            }
                         }
-                    }
+                    },
                 },
-            },
-        )
-        return failure or IntegrationResult.success(
-            deployment=response.json(),
-            restarted_at=restarted_at,
+            )
+            if failure is None:
+                return IntegrationResult.success(
+                    deployment=response.json(), restarted_at=restarted_at
+                )
+            if not (failure.error or "").startswith("Kubernetes HTTP 409"):
+                return failure
+        return IntegrationResult.failure(
+            f"The deployment '{deployment}' kept changing while OpsMender "
+            "restarted it (Kubernetes answered 409 twice); it was not "
+            "restarted. Ask for the restart again."
         )
 
     async def pin_restart_deployment(
@@ -427,9 +436,12 @@ class KubernetesAdapter(IntegrationAdapter):
     ):
         if not uid:
             return unpinned("kubernetes.delete_pod", "pod UID")
+        if grace_period_seconds is None:
+            # A request asked before M1-192 has none: left out, the pod's own
+            # would apply, and a pod whose own is 0 would be force deleted.
+            return unpinned("kubernetes.delete_pod", "grace period")
         namespace = self._namespace(connector, namespace)
-        seconds = _grace_period(grace_period_seconds)
-        params = {"gracePeriodSeconds": seconds} if seconds is not None else None
+        params = {"gracePeriodSeconds": _grace_period(grace_period_seconds)}
         # The UID precondition makes the API server refuse (409) to delete
         # another pod that has since taken this name.
         response, failure = await self._request(
@@ -503,7 +515,13 @@ class KubernetesAdapter(IntegrationAdapter):
             "uid": required(metadata.get("uid"), "pod UID"),
         }
         own = (body.get("spec") or {}).get("terminationGracePeriodSeconds")
-        if grace_period_seconds is None and own is not None:
+        if grace_period_seconds is None:
+            if own is None:
+                return IntegrationResult.failure(
+                    f"The pod '{pod}' did not report its "
+                    "terminationGracePeriodSeconds. Give grace_period_seconds "
+                    "of 1 or more."
+                )
             if int(own) < 1:
                 return IntegrationResult.failure(
                     f"The pod '{pod}' has a terminationGracePeriodSeconds of "

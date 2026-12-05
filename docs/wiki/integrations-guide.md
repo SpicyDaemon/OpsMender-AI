@@ -147,9 +147,12 @@ approved call sends exactly it:
   shows it; without one Azure DevOps makes a no-fast-forward merge, its
   documented default. Azure DevOps completes a pull request asynchronously,
   so the result says `merged: true` only when the pull request reads
-  completed. A completion Azure DevOps queued returns `merged: false` and
-  `completion_queued: true`; one refused for conflicts or by a policy fails
-  with Azure's reason.
+  completed. Otherwise it returns `merged: false` with the `status` and
+  `merge_status` Azure gave, and `completion_queued: true` only when the
+  merge status is `queued`: a `succeeded` merge status is the merge
+  preview's, and a required reviewer or a policy can still hold the
+  completion. One refused for conflicts or by a policy fails with Azure's
+  reason.
 - `delete_pod` carries the pod's namespace and UID, and Kubernetes refuses
   to delete a new pod that has since taken the name. A pod with no
   controller is not put to anyone: deleting it removes it for good. A pod
@@ -165,24 +168,28 @@ approved call sends exactly it:
   delete, which removes the pod object without waiting for its containers to
   stop, so a StatefulSet can start the replacement while the old pod still
   writes: it is refused. The approval shows the grace period the delete
-  uses, the one given or else the pod's own `terminationGracePeriodSeconds`;
-  a pod whose own is 0 needs a `grace_period_seconds` of 1 or more.
+  sends, the one given or else the pod's own `terminationGracePeriodSeconds`;
+  a pod whose own is 0, or that reports none, needs a
+  `grace_period_seconds` of 1 or more.
 - `restart_deployment` carries the deployment's namespace and UID. A paused
   deployment (`spec.paused`) takes the restart and rolls nothing out, so it
   is not put to anyone; the deployment is read again before the restart,
-  and the patch carries the UID and version read, so Kubernetes refuses it
-  if the deployment changed in between.
+  and the patch carries the UID, so Kubernetes refuses it for another
+  deployment under the name. A 409 from a write in between makes the
+  connector read and check the deployment once more and send the patch
+  once more; a second 409 fails the call, saying the restart was not made.
 - A Terraform apply carries the run's workspace, by id and by name. A run of
   a workspace outside the connector's organization, or one that cannot be
   applied, is not put to anyone, and the run is read again before the
   apply. The id is what is checked: a workspace renamed since does not stop
-  the apply.
+  the apply. The name is the one Terraform gave, never one the model sent.
 - A Zendesk or Freshservice `update_ticket` that sets a status the
   requester may be emailed about (Zendesk solved or closed, Freshservice
   Resolved (4) or Closed (5)) carries `customer_facing: true`, so the
-  approval card and the chat list say so. It is a mark on the request only:
-  the action's safety class, and when an approval is asked, do not change,
-  and the ticket receives only `fields`.
+  approval card and the chat list say so. The mark comes from the status
+  only: a value the model sends for it is replaced. It is a mark on the
+  request only: the action's safety class, and when an approval is asked,
+  do not change, and the ticket receives only `fields`.
 - An Ansible launch reads which fields the job template prompts for. A
   launch with a `limit`, `inventory`, `job_tags` or `extra_vars` the
   template would ignore is not put to anyone, and the check runs again
@@ -332,7 +339,10 @@ of the workspace's autonomous tier.
 Capabilities cover repository/file reads and pull-request create/merge. The
 Cloud edition also supports issue list/create. Merge always requires approval.
 A file read without a `ref` reads the repository's default branch (Cloud's
-main branch, Data Center's default branch), not a branch named `main`.
+main branch, Data Center's default branch), not a branch named `main`. On a
+Data Center or Server release without the `default-branch` resource it
+reads the older `branches/default`; if neither names a branch, the read
+fails and asks for the `ref`, with the cause.
 
 ### Azure DevOps
 
@@ -632,7 +642,12 @@ Telegram currently supports incident lookup, session status, and approval comman
   merge; the namespace and pod or deployment (and a pod's grace period);
   a Terraform run and its workspace's name and id; `customer-facing` for a
   ticket update that may email the requester. Only these named values are
-  shown, masked like other tool text, never a whole parameter object.
+  shown, masked like other tool text, never a whole parameter object. They
+  are shown in a code span with backticks, `<`, `>` and `@` replaced by
+  lookalike characters, so a value the model or a provider wrote cannot
+  mention a channel, form a link or change the formatting on any chat
+  platform. The list stays under 1,900 characters: the facts are shortened
+  first, then the last requests are counted as "and N more".
 - `/approve <approval-id>` approves a pending request.
 - `/reject <approval-id>` rejects a pending request.
 - `/chat <session-id> <message>` relays a message into the target session's

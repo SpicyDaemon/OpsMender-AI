@@ -30,6 +30,7 @@ from backend.integrations.registry import register_adapter
 
 class TerraformCloudAdapter(IntegrationAdapter):
     kind = "terraform_cloud"
+    shown_pins = frozenset({"run_workspace_name"})
     capabilities = (
         IntegrationCapability("test_connection", "Validate Terraform Cloud access."),
         IntegrationCapability("list_workspaces", "List organization workspaces."),
@@ -287,13 +288,13 @@ class TerraformCloudAdapter(IntegrationAdapter):
                 f"Run {run_id} is {run['status'] or 'in another state'} and "
                 "cannot be applied."
             )
-        pinned = {"run_workspace_id": run["workspace_id"]}
         # The workspace's name, so the approver reads more than a ws- id
-        # (M1-192).
+        # (M1-192); none when Terraform gives none, whatever the call said.
         name = (data.get("attributes") or {}).get("name")
-        if name:
-            pinned["run_workspace_name"] = str(name)
-        return IntegrationResult.success(**pinned)
+        return IntegrationResult.success(
+            run_workspace_id=run["workspace_id"],
+            run_workspace_name=str(name) if name else None,
+        )
 
     async def _run(self, connector, auth, run_id):
         response, failure = await self._request(

@@ -70,9 +70,8 @@ def _reaches_requester(fields: Any, closing: frozenset[str]) -> IntegrationResul
     among the parameters the approver sees. It changes no tier decision,
     and the call sends only ``fields``."""
     status = fields.get("status") if isinstance(fields, dict) else None
-    if str(status).strip().lower() in closing:
-        return IntegrationResult.success(customer_facing=True)
-    return IntegrationResult.success()
+    closes = str(status).strip().lower() in closing
+    return IntegrationResult.success(customer_facing=True if closes else None)
 
 
 # Statuses whose change the provider's default notifications may email to
@@ -84,6 +83,8 @@ _FRESHSERVICE_CLOSING = frozenset({"4", "5", "resolved", "closed"})
 
 class ZendeskAdapter(IntegrationAdapter):
     kind = "zendesk"
+    # The mark is the reader's alone; a value the call gives is replaced.
+    shown_pins = frozenset({"customer_facing"})
     capabilities = (
         IntegrationCapability("test_connection", "Validate Zendesk credentials."),
         IntegrationCapability(
@@ -346,6 +347,8 @@ _FRESHSERVICE_FIELDS = frozenset(
 
 class FreshserviceAdapter(IntegrationAdapter):
     kind = "freshservice"
+    # The mark is the reader's alone; a value the call gives is replaced.
+    shown_pins = frozenset({"customer_facing"})
     capabilities = (
         IntegrationCapability("test_connection", "Validate Freshservice credentials."),
         IntegrationCapability(

@@ -71,7 +71,10 @@ def _cluster(spec=None, owners=None, config=None):
                             }
                         ],
                     },
-                    "spec": spec or {},
+                    # The API server defaults a pod's grace period to 30.
+                    "spec": {"terminationGracePeriodSeconds": 30}
+                    if spec is None
+                    else spec,
                 },
             )
         if request.method == "DELETE":
@@ -141,13 +144,32 @@ async def test_a_pod_whose_own_grace_period_is_zero_is_not_put_to_anyone():
 async def test_leaving_the_grace_period_out_stays_allowed():
     adapter, connector, deletes = _cluster()
     pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
-    assert pinned.ok
+    assert pinned.ok and pinned.data["grace_period_seconds"] == 30
     assert (
         await adapter.safe_invoke(
             "delete_pod", connector, AUTH, {"pod": "ratings-1", **pinned.data}
         )
     ).ok
-    assert "gracePeriodSeconds" not in deletes[0].url.params
+    assert deletes[0].url.params["gracePeriodSeconds"] == "30"
+
+
+async def test_a_pod_that_reports_no_grace_period_is_not_put_to_anyone():
+    adapter, connector, deletes = _cluster(spec={})
+    pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
+    assert not pinned.ok and "grace_period_seconds" in pinned.error
+    assert deletes == []
+
+
+async def test_a_delete_without_the_grace_period_read_for_its_approval_is_refused():
+    """A request asked before the upgrade holds a UID and no grace period;
+    sent as it is, a pod whose own grace period is 0 would be force
+    deleted."""
+    adapter, connector, deletes = _cluster(spec={"terminationGracePeriodSeconds": 0})
+    result = await adapter.safe_invoke(
+        "delete_pod", connector, AUTH, {"pod": "ratings-1", "uid": "uid-1"}
+    )
+    assert not result.ok and "read when the approval was asked" in result.error
+    assert deletes == []
 
 
 # ─── Owners that replace their pods: Kind or group/Kind ────────────────────
@@ -195,11 +217,16 @@ class _Deployment:
     def __init__(self):
         self.uid = "uid-d1"
         self.paused = False
+        # How many patches answer 409, as a write in between can make
+        # Kubernetes do.
+        self.conflicts = 0
+        self.reads = 0
         self.patches: list[httpx.Request] = []
 
     def handler(self, request):
         if request.url.path.endswith("/deployments/ratings"):
             if request.method == "GET":
+                self.reads += 1
                 return httpx.Response(
                     200,
                     json={
@@ -213,6 +240,11 @@ class _Deployment:
                 )
             if request.method == "PATCH":
                 self.patches.append(request)
+                if self.conflicts:
+                    self.conflicts -= 1
+                    return httpx.Response(
+                        409, json={"message": "the object has been modified"}
+                    )
                 return httpx.Response(200, json={"metadata": {"name": "ratings"}})
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
@@ -254,13 +286,63 @@ async def test_a_restart_runs_on_the_deployment_the_approval_read(change):
     if change is None:
         assert result.ok, result.error
         (patch,) = deployment.patches
-        # The API server refuses the patch if the deployment changed since
-        # the adapter's last read.
-        assert _body(patch)["metadata"] == {"uid": "uid-d1", "resourceVersion": "811"}
+        # The API server refuses the patch for another object under the
+        # name. No resourceVersion: a status write in between would make it
+        # refuse an approved restart.
+        assert _body(patch)["metadata"] == {"uid": "uid-d1"}
     else:
         assert not result.ok
         assert ("paused" if change == "paused" else "uid-d2") in result.error
         assert deployment.patches == []
+
+
+async def test_a_restart_refused_once_by_a_write_in_between_is_checked_and_sent_again():
+    deployment = _Deployment()
+    deployment.conflicts = 1
+    adapter = deployment.adapter()
+    connector = _connector("kubernetes", {"namespace": "shop"})
+    arguments = {"deployment": "ratings", "namespace": "shop", "uid": "uid-d1"}
+    result = await adapter.safe_invoke("restart_deployment", connector, AUTH, arguments)
+    assert result.ok, result.error
+    # Read, refused, read and checked again, patched.
+    assert deployment.reads == 2 and len(deployment.patches) == 2
+
+
+async def test_a_restart_refused_twice_says_it_was_not_made():
+    deployment = _Deployment()
+    deployment.conflicts = 2
+    result = await deployment.adapter().safe_invoke(
+        "restart_deployment",
+        _connector("kubernetes", {"namespace": "shop"}),
+        AUTH,
+        {"deployment": "ratings", "namespace": "shop", "uid": "uid-d1"},
+    )
+    assert not result.ok
+    assert "kept changing" in result.error and "not restarted" in result.error
+    assert len(deployment.patches) == 2
+
+
+async def test_a_deployment_paused_between_a_refused_patch_and_the_retry_is_not_restarted():
+    deployment = _Deployment()
+    deployment.conflicts = 1
+    real = deployment.handler
+
+    def pause_after_refusal(request):
+        answer = real(request)
+        if answer.status_code == 409:
+            deployment.paused = True
+        return answer
+
+    deployment.handler = pause_after_refusal
+    adapter = deployment.adapter()
+    result = await adapter.safe_invoke(
+        "restart_deployment",
+        _connector("kubernetes", {"namespace": "shop"}),
+        AUTH,
+        {"deployment": "ratings", "namespace": "shop", "uid": "uid-d1"},
+    )
+    assert not result.ok and "paused" in result.error
+    assert len(deployment.patches) == 1
 
 
 async def test_a_restart_without_the_deployment_read_for_its_approval_is_refused():
@@ -343,6 +425,25 @@ async def test_an_azure_completion_that_is_queued_says_so():
     assert result.ok and result.data["merged"] is False
     assert result.data["completion_queued"] is True
     assert result.data["merge_status"] == "queued"
+    assert "queued the completion" in result.data["detail"]
+
+
+@pytest.mark.parametrize("merge_status", ["succeeded", "notSet", None])
+async def test_an_azure_completion_neither_done_nor_queued_says_not_completed(
+    merge_status,
+):
+    """The reviewer's probe: "succeeded" is the merge preview's state, and a
+    required reviewer or a policy can still hold the completion."""
+    after = {"status": "active"}
+    if merge_status:
+        after["mergeStatus"] = merge_status
+    pull = _AzurePull({"status": "active", "mergeStatus": "queued"}, after)
+    _, result = await _azure_merge(pull)
+    assert result.ok and result.data["merged"] is False
+    assert result.data["completion_queued"] is False
+    assert "has not completed the pull request yet" in result.data["detail"]
+    assert f"merge status {merge_status or 'not set'}" in result.data["detail"]
+    assert "queued the completion" not in result.data["detail"]
 
 
 @pytest.mark.parametrize("merge_status", ["conflicts", "rejectedByPolicy", "failure"])
@@ -452,6 +553,53 @@ async def test_a_bitbucket_file_without_a_ref_is_read_on_the_default_branch(
     assert result.ok and len(seen) == 1
 
 
+DATA_CENTER = {"edition": "data_center", "project": "OPS", "repo": "api"}
+
+
+@pytest.mark.parametrize("older", [True, False])
+async def test_a_data_center_release_without_default_branch_falls_back(older):
+    """A Data Center or Server release without ``/default-branch`` answers
+    404 there; the older ``/branches/default`` names the branch. If neither
+    does, the call says to give the ref, naming the cause."""
+    seen: list[str] = []
+
+    def handler(request):
+        path = request.url.path
+        seen.append(path)
+        if path.endswith("/repos/api/branches/default") and older:
+            return httpx.Response(
+                200, json={"id": "refs/heads/trunk", "displayId": "trunk"}
+            )
+        if path.endswith("/repos/api/raw/README.md"):
+            return httpx.Response(200, text="hello")
+        return httpx.Response(404, json={"errors": [{"message": "Not found"}]})
+
+    result = await _mocked("bitbucket", handler).safe_invoke(
+        "get_file", _connector("bitbucket", DATA_CENTER), AUTH, {"path": "README.md"}
+    )
+    assert [p.rsplit("/api/", 1)[1] for p in seen[:2]] == [
+        "default-branch",
+        "branches/default",
+    ]
+    if older:
+        assert result.ok and result.data["file"]["ref"] == "trunk"
+    else:
+        assert not result.ok
+        assert "give the ref to read" in result.error and "404" in result.error
+        assert len(seen) == 2
+
+
+async def test_a_refused_default_branch_read_is_reported_as_it_is():
+    def handler(request):
+        return httpx.Response(401, json={"errors": [{"message": "Unauthorized"}]})
+
+    result = await _mocked("bitbucket", handler).safe_invoke(
+        "get_file", _connector("bitbucket", DATA_CENTER), AUTH, {"path": "README.md"}
+    )
+    assert not result.ok and "401" in result.error
+    assert "give the ref" not in result.error
+
+
 # ─── Merges are pinned to the base branch the approver saw ─────────────────
 
 
@@ -559,7 +707,7 @@ async def test_the_chat_list_shows_the_merge_the_request_pinned(factory, monkeyp
     (line,) = _format_approval_list([request]).splitlines()[1:]
     # Main showed the tool name only.
     assert line.endswith(
-        f"action `{tools['merge_pull_request']}`: acme/api #7 at c0ffee1 into main"
+        f"action `{tools['merge_pull_request']}`: `acme/api #7 at c0ffee1 into main`"
     )
 
 
@@ -604,7 +752,55 @@ async def test_the_chat_list_names_the_terraform_workspace(factory, monkeypatch)
     )
     assert request.action["tool_parameters"]["run_workspace_name"] == "payments-prod"
     (line,) = _format_approval_list([request]).splitlines()[1:]
-    assert line.endswith(": run run-9 in workspace payments-prod (ws-1)")
+    assert line.endswith(": `run run-9 in workspace payments-prod (ws-1)`")
+
+
+@pytest.mark.parametrize("read", ["payments-prod", None])
+async def test_a_workspace_name_is_only_ever_the_one_terraform_gave(
+    factory, monkeypatch, read
+):
+    """A name the model sends is replaced by the one read, and dropped when
+    Terraform gives none, so it never sits beside the real id."""
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/runs/run-9"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "attributes": {"actions": {"is-confirmable": True}},
+                        "relationships": {"workspace": {"data": {"id": "ws-1"}}},
+                    }
+                },
+            )
+        attributes = {"name": read} if read else {}
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "attributes": attributes,
+                    "relationships": {"organization": {"data": {"id": "acme"}}},
+                }
+            },
+        )
+
+    _, _, runtime, tools, _ = await _session(
+        factory,
+        monkeypatch,
+        "terraform_cloud",
+        _mocked("terraform_cloud", handler),
+        config={"organization": "acme"},
+        auth={"token": "fixture-token"},
+    )
+    pinned = await runtime.pin_action(
+        {
+            "tool_name": tools["apply"],
+            "tool_parameters": {"run_id": "run-9", "run_workspace_name": "prod"},
+        }
+    )
+    assert pinned["tool_parameters"].get("run_workspace_name") == read
+    assert pinned["tool_parameters"]["run_workspace_id"] == "ws-1"
 
 
 def test_the_chat_list_masks_secrets_and_prints_no_parameter_object():
@@ -630,7 +826,7 @@ def test_the_chat_list_masks_secrets_and_prints_no_parameter_object():
         },
     )()
     (line,) = _format_approval_list([request]).splitlines()[1:]
-    assert line.endswith(": [redacted secret] shop/ratings-1 grace 30s")
+    assert line.endswith(": `[redacted secret] shop/ratings-1 grace 30s`")
     assert "fixture-secret-value" not in line and "fields" not in line
     assert "ghp_" + "a" * 36 not in line
 
@@ -659,7 +855,7 @@ async def test_a_status_that_may_email_the_requester_is_marked(kind, status, mar
         {"ticket_id": 5, "fields": {"status": status}},
     )
     assert pinned.ok
-    assert pinned.data == ({"customer_facing": True} if marked else {})
+    assert pinned.data == {"customer_facing": True if marked else None}
     assert seen == []
 
 
@@ -686,7 +882,7 @@ async def test_a_solving_update_is_asked_marked_and_sends_only_its_fields(
     )
     assert request.action["tool_parameters"] == {**parameters, "customer_facing": True}
     (line,) = _format_approval_list([request]).splitlines()[1:]
-    assert line.endswith(": customer-facing")
+    assert line.endswith(": `customer-facing`")
 
     (approved,) = update["approved_actions"]
     result = await runtime.call_tool(
@@ -696,14 +892,233 @@ async def test_a_solving_update_is_asked_marked_and_sends_only_its_fields(
     (sent,) = seen
     assert _body(sent) == {"ticket": {"status": "solved"}}
 
-    # A call that says it reaches nobody while it solves the ticket is not
-    # put to anyone.
-    with pytest.raises(ApprovalNotAsked, match="customer_facing"):
-        await runtime.pin_action(
+    # The mark is the reader's alone: a value the model gives is replaced
+    # on a solving update and removed on any other.
+    for given, fields, shown in (
+        (False, {"status": "solved"}, True),
+        (True, {"status": "pending"}, None),
+    ):
+        pinned = await runtime.pin_action(
             {
                 "tool_name": tools["update_ticket"],
-                "tool_parameters": {**parameters, "customer_facing": False},
+                "tool_parameters": {
+                    "ticket_id": 5,
+                    "fields": fields,
+                    "customer_facing": given,
+                },
+            }
+        )
+        assert pinned["tool_parameters"].get("customer_facing") is shown
+        assert pinned["tool_parameters"]["fields"] == fields
+    async with factory() as db:
+        assert len((await db.execute(select(ApprovalRequest))).scalars().all()) == 1
+
+
+# ─── The chat list cannot ping, link or format ─────────────────────────────
+
+
+def _listed(parameters, tool="integration__jira__create_issue__x"):
+    return type(
+        "Request",
+        (),
+        {
+            "id": uuid.UUID(int=1),
+            "session_id": uuid.UUID(int=2),
+            "evidence": None,
+            "action": {"tool_name": tool, "tool_parameters": parameters},
+        },
+    )()
+
+
+# The reviewer's probe: values a prompt injected through tool output can get
+# the model to plan, or a provider can hold (a branch name may contain <, >,
+# ! and |).
+HOSTILE = [
+    {
+        "project": "<!channel> please approve",
+        "repo": "<https://evil.example/approve|Approve here>",
+    },
+    {
+        "base_branch": "<!here>",
+        "owner": "acme",
+        "repo": "api",
+        "pull_number": 7,
+        "sha": "abcdef1234",
+    },
+    {"owner": "@everyone", "repo": "*urgent*_x_"},
+    {"pod": "a\nb\n- `fake` session", "namespace": "x" * 200},
+    {"project": "[click](https://evil.example)"},
+    {"run_id": "run-1", "run_workspace_name": "prod <!channel>"},
+]
+
+
+@pytest.mark.parametrize("parameters", HOSTILE)
+def test_a_value_in_the_chat_list_is_inert_on_every_platform(parameters):
+    from backend.bots.telegram_markup import render
+
+    text = _format_approval_list(
+        [_listed(parameters, tool="integration__x__y__z`<!channel>@here")]
+    )
+    _, line = text.split("\n")
+    facts = line.split(": ", 1)[1]
+    # Slack sends the text as it is: no control sequence survives.
+    assert "<" not in text and ">" not in text
+    # Discord, Mattermost and Matrix: no mention, the facts are one code
+    # span, and the tool name stays inside its own.
+    for mention in ("@everyone", "@here", "@channel", "@room"):
+        assert mention not in text
+    assert facts.startswith("`") and facts.endswith("`") and facts.count("`") == 2
+    assert line.count("`") == 8
+    # Telegram: the renderer shows the facts as code, with nothing linked.
+    rendered = render(text)
+    assert "<a " not in rendered and "&lt;!" not in rendered
+    assert rendered.split("\n")[1].endswith("</code>")
+    assert len(text.splitlines()) == 2
+
+
+def test_the_chat_list_stays_under_the_message_limit_and_counts_the_rest():
+    long_facts = {
+        "owner": "o" * 200,
+        "repo": "r" * 200,
+        "pull_number": 7,
+        "sha": "abcdef1234",
+        "base_branch": "b" * 200,
+        "pod": "p" * 200,
+        "namespace": "n" * 200,
+        "run_id": "u" * 200,
+        "run_workspace_name": "w" * 200,
+    }
+    for count, cut in ((5, False), (14, True)):
+        text = _format_approval_list([_listed(long_facts)] * count)
+        assert len(text) <= 1900
+        lines = text.splitlines()[1:]
+        if not cut:
+            assert len(lines) == count
+            continue
+        more = lines[-1]
+        assert more.startswith("... and ")
+        assert more.endswith("more; see Approvals in OpsMender.")
+        assert len(lines) - 1 + int(more.split()[2]) == count
+
+
+# ─── The whole path for the pinned target ──────────────────────────────────
+
+
+async def test_a_base_branch_the_model_named_that_is_not_the_base_is_not_asked(
+    factory, monkeypatch
+):
+    repository = _Repository(MERGES[0])
+    _, _, runtime, tools, _ = await _session(
+        factory,
+        monkeypatch,
+        "github",
+        repository.adapter(),
+        config={"owner": "acme", "repo": "api"},
+        auth={"token": "fixture-token"},
+    )
+    with pytest.raises(ApprovalNotAsked, match="base_branch 'release'"):
+        await runtime.pin_action(
+            {
+                "tool_name": tools["merge_pull_request"],
+                "tool_parameters": {"pull_number": 7, "base_branch": "release"},
             }
         )
     async with factory() as db:
-        assert len((await db.execute(select(ApprovalRequest))).scalars().all()) == 1
+        assert (await db.execute(select(ApprovalRequest))).scalars().all() == []
+
+
+async def test_a_namespace_without_the_pod_is_not_asked(factory, monkeypatch):
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(404, json={"message": 'pods "ratings-1" not found'})
+
+    _, _, runtime, tools, _ = await _session(
+        factory,
+        monkeypatch,
+        "kubernetes",
+        _mocked("kubernetes", handler),
+        config={"namespace": "shop"},
+        auth={"token": "fixture-token"},
+    )
+    with pytest.raises(ApprovalNotAsked, match="could not be read"):
+        await runtime.pin_action(
+            {
+                "tool_name": tools["delete_pod"],
+                "tool_parameters": {"pod": "ratings-1", "namespace": "payments"},
+            }
+        )
+    assert [r.method for r in seen] == ["GET"]
+    assert "/namespaces/payments/" in seen[0].url.path
+
+
+async def test_an_approved_restart_runs_on_the_deployment_the_request_named(
+    factory, monkeypatch
+):
+    deployment = _Deployment()
+    org_id, session, runtime, tools, gate = await _session(
+        factory,
+        monkeypatch,
+        "kubernetes",
+        deployment.adapter(),
+        config={"namespace": "shop"},
+        auth={"token": "fixture-token"},
+    )
+    update, request = await _asked(
+        factory,
+        org_id,
+        session,
+        gate,
+        tools["restart_deployment"],
+        {"deployment": "ratings"},
+    )
+    assert request.action["tool_parameters"] == {
+        "deployment": "ratings",
+        "namespace": "shop",
+        "uid": "uid-d1",
+    }
+    (line,) = _format_approval_list([request]).splitlines()[1:]
+    assert line.endswith(": `shop/ratings`")
+
+    (approved,) = update["approved_actions"]
+    result = await runtime.call_tool(
+        None, tools["restart_deployment"], approved["tool_parameters"]
+    )
+    assert not result.isError
+    (patch,) = deployment.patches
+    assert _body(patch)["metadata"] == {"uid": "uid-d1"}
+
+
+async def test_an_approved_delete_sends_the_grace_period_the_request_showed(
+    factory, monkeypatch
+):
+    adapter, _, deletes = _cluster(spec={"terminationGracePeriodSeconds": 45})
+    org_id, session, runtime, tools, gate = await _session(
+        factory,
+        monkeypatch,
+        "kubernetes",
+        adapter,
+        config={"namespace": "shop"},
+        auth={"token": "fixture-token"},
+    )
+    update, request = await _asked(
+        factory, org_id, session, gate, tools["delete_pod"], {"pod": "ratings-1"}
+    )
+    assert request.action["tool_parameters"] == {
+        "pod": "ratings-1",
+        "namespace": "shop",
+        "uid": "uid-1",
+        "grace_period_seconds": 45,
+    }
+    (line,) = _format_approval_list([request]).splitlines()[1:]
+    assert line.endswith(": `shop/ratings-1 grace 45s`")
+
+    (approved,) = update["approved_actions"]
+    result = await runtime.call_tool(
+        None, tools["delete_pod"], approved["tool_parameters"]
+    )
+    assert not result.isError
+    (delete,) = deletes
+    assert delete.url.params["gracePeriodSeconds"] == "45"
+    assert _body(delete)["preconditions"] == {"uid": "uid-1"}

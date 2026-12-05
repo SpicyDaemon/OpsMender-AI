@@ -137,8 +137,8 @@ def test_the_chat_list_marks_a_request_written_from_tool_results():
         "\n"
     )[1:]
     note = " (written after reading tool results; see the calls in OpsMender)"
-    assert marked.endswith(f"action `restart_deployment`: x{note}")
-    assert plain.endswith("action `restart_deployment`: x")
+    assert marked.endswith(f"action `restart_deployment`: `x`{note}")
+    assert plain.endswith("action `restart_deployment`: `x`")
 
 
 def test_the_cli_marks_a_request_written_from_tool_results():

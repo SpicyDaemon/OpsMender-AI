@@ -247,6 +247,11 @@ class IntegrationAdapter(abc.ABC):
     # What an argument falls back to when neither the call nor the
     # connector's configuration names it (Kubernetes' "default" namespace).
     argument_fallbacks: typing.ClassVar[dict[str, str]] = {}
+    # Pinned arguments that only describe the target to the approver (a
+    # workspace's name, a customer-facing mark): the reader's value replaces
+    # whatever the caller gave, and ``None`` from the reader removes it, so
+    # the request never shows a value the model wrote (M1-192).
+    shown_pins: typing.ClassVar[frozenset[str]] = frozenset()
 
     @abc.abstractmethod
     async def test_connection(

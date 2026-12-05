@@ -110,7 +110,7 @@ PINNED = {
         "last_merge_source_commit": "abc123",
         "base_branch": "main",
     },
-    ("kubernetes", "delete_pod"): {"uid": "uid-1"},
+    ("kubernetes", "delete_pod"): {"uid": "uid-1", "grace_period_seconds": 30},
     ("kubernetes", "restart_deployment"): {"uid": "uid-1"},
     ("terraform_cloud", "apply"): {"run_workspace_id": "ws-1"},
     ("zendesk", "update_ticket"): {"fields": {"status": "open"}},
@@ -269,7 +269,12 @@ async def test_unsafe_identifiers_are_refused_without_http(
         (
             "kubernetes",
             "delete_pod",
-            {"pod": "worker.prod", "namespace": "prod", "uid": "uid-1"},
+            {
+                "pod": "worker.prod",
+                "namespace": "prod",
+                "uid": "uid-1",
+                "grace_period_seconds": 30,
+            },
             {},
             "DELETE",
             b"/api/v1/namespaces/prod/pods/worker.prod",

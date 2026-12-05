@@ -472,11 +472,25 @@ class AzureDevOpsAdapter(IntegrationAdapter):
                 + (f" ({reason})" if reason else "")
                 + "."
             )
+        # Queued only when Azure says so. A merge status of "succeeded" is
+        # the merge preview's, and a required reviewer or a policy can still
+        # hold the completion; "notSet" says nothing either way.
+        queued = merge_status == "queued"
+        reported = (
+            f"status {status or 'not set'}, merge status {merge_status or 'not set'}"
+        )
         return IntegrationResult.success(
             merged=False,
-            completion_queued=True,
-            detail="Azure DevOps queued the completion; the pull request is "
-            "not merged yet. Read it again to see whether it completed.",
+            completion_queued=queued,
+            detail=(
+                f"Azure DevOps queued the completion ({reported}); the pull "
+                "request is not merged yet."
+                if queued
+                else f"Azure DevOps has not completed the pull request yet "
+                f"({reported}); a required reviewer or a policy may still hold "
+                "it."
+            )
+            + " Read it again to see whether it completed.",
             **state,
         )
 

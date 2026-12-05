@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.auth import get_current_org, require_role
+from backend.api.auth import get_current_org, get_current_user, require_role
 from backend.api.deps import get_db
 from backend.api.schemas import (
     BotConnectorFieldOption,
@@ -18,6 +18,8 @@ from backend.api.schemas import (
     BotConnectorPlatformListResponse,
     BotConnectorPlatformSchema,
     BotConnectorResponse,
+    BotConnectorRoutingChannel,
+    BotConnectorRoutingChannelList,
     BotConnectorTestCheck,
     BotConnectorTestRequest,
     BotConnectorTestResponse,
@@ -633,6 +635,26 @@ async def get_bot_platform_schema(
             detail=f"Unknown platform: {platform}",
         )
     return schema
+
+
+@router.get(
+    "/routing-channels",
+    response_model=BotConnectorRoutingChannelList,
+    summary="List the workspace's chat channels for personal routing",
+)
+async def list_routing_channels(
+    db: AsyncSession = Depends(get_db),
+    org_id: uuid.UUID = Depends(get_current_org),
+    user: User = Depends(get_current_user),
+):
+    """Any member may route a stage to a chat channel (My routing), so any
+    member may read each channel's id, name, platform and whether it is
+    enabled. Nothing else: the full list stays admin-only."""
+    items = await BotConnectorRepo.list_all(db, org_id)
+    return BotConnectorRoutingChannelList(
+        items=[BotConnectorRoutingChannel.model_validate(item) for item in items],
+        total=len(items),
+    )
 
 
 @router.get(

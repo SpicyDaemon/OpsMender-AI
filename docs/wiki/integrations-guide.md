@@ -454,7 +454,7 @@ per token and do not share fingerprints across services.
 
 ## 3. Notification Channels
 
-OpsMender can expose selected incident workflows through external chat platforms. Channel setup lives under **Paging & On-call** > **Notification Channels** and remains available through the existing `/bot-connectors` API.
+OpsMender can expose selected incident workflows through external chat platforms. Channel setup lives under **Paging & On-call** > **Notification Channels** and remains available through the existing `/bot-connectors` API. Only an admin may read or change channels there; any member may read `GET /bot-connectors/routing-channels`, which gives each channel's id, name, platform and whether it is enabled, so My Routing can offer it.
 
 Credentials are write-only: OpsMender shows whether credentials exist and which keys are stored, but it never returns raw credential values.
 

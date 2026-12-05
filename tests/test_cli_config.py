@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import pytest
 import uuid
@@ -205,6 +206,146 @@ class TestConfigJSON:
         data = json.loads(capsys.readouterr().out)
         assert len(data["mcp_servers"]) == 1
         assert data["mcp_servers"][0]["name"] == "k8s"
+
+
+# A distinct fake value in every setting that holds a secret or can carry
+# one, set through the environment as a deployment sets them.
+PLANTED_SECRETS = {
+    "OPSMENDER_JWT_SECRET": "fake-jwt-secret-p01",
+    "OPSMENDER_BOOTSTRAP_ADMIN_PASSWORD": "fake-admin-password-p02",
+    "OPSMENDER_SMTP_PASSWORD": "fake-smtp-password-p03",
+    "OPSMENDER_SLACK_OAUTH_CLIENT_SECRET": "fake-slack-secret-p04",
+    "OPSMENDER_DISCORD_OAUTH_CLIENT_SECRET": "fake-discord-secret-p05",
+    "OPSMENDER_SAML_SP_KEY": "fake-saml-private-key-p06",
+    "AUDIT_ARCHIVE_AWS_ACCESS_KEY_ID": "fake-aws-key-id-p07",
+    "AUDIT_ARCHIVE_AWS_ACCESS_KEY_SECRET": "fake-aws-key-secret-p08",
+    "OPSMENDER_DATABASE_URL": (
+        "postgresql+asyncpg://fake-db-user-p09:fake-db-password-p10"
+        "@db.example.test:5432/opsmender"
+    ),
+    "OPSMENDER_LOCAL_POSTGRES_URL": (
+        "postgresql+asyncpg://opsmender:fake-local-password-p11"
+        "@localhost:5432/opsmender"
+    ),
+    "AUDIT_ARCHIVE_S3_ENDPOINT_URL": (
+        "https://fake-s3-user-p12:fake-s3-password-p13@s3.example.test"
+    ),
+    "OPSMENDER_PUBLIC_BASE_URL": "https://fake-base-token-p14@ops.example.test",
+    "OLLAMA_BASE_URL": "http://fake-ollama-user-p15:fake-ollama-p16@ollama.test:11434",
+    "LMSTUDIO_BASE_URL": "http://lmstudio.test:1234/v1?api_key=fake-lmstudio-p17",
+    "AZURE_OPENAI_ENDPOINT": "https://azure.example.test/?api-key=fake-azure-p18",
+    "OPSMENDER_OPENAI_COMPATIBLE_BASE_URL": (
+        "https://fake-compat-user-p19:fake-compat-p20@llm.example.test/v1"
+    ),
+    "OPSMENDER_MCP_SERVERS_JSON": json.dumps(
+        [
+            {
+                "name": "remote-tools",
+                "transport": "http",
+                "url": "https://fake-mcp-user-p21:fake-mcp-p22@mcp.example.test/mcp",
+                "token": "fake-mcp-token-p23",
+            },
+            {
+                "name": "local-tools",
+                "transport": "stdio",
+                "command": "npx",
+                "args": [
+                    "--db",
+                    "postgresql://u:fake-arg-password-p24@db.test/x",
+                    "--access-token",
+                    "fake-arg-token-p26",
+                    "--api-key=fake-arg-key-p27",
+                    "--port",
+                    "8080",
+                ],
+                "env": {"TOOL_CREDENTIAL": "fake-mcp-env-p25"},
+            },
+        ]
+    ),
+}
+# Each planted fake value: the "pNN" markers above, read back from the text.
+PLANTED_VALUES = [
+    part
+    for value in PLANTED_SECRETS.values()
+    for part in re.findall(r"fake-[a-z0-9-]*?-p\d\d", value)
+]
+
+NON_SECRET_SETTINGS = (
+    "OPSMENDER_TIER=1\n"
+    "OPSMENDER_LOG_LEVEL=DEBUG\n"
+    "OPSMENDER_SMTP_HOST=smtp.example.test\n"
+    "OPSMENDER_SMTP_USER=mailer\n"
+    "OPSMENDER_SLACK_OAUTH_CLIENT_ID=visible-slack-client-id\n"
+    "OPSMENDER_BOOTSTRAP_ADMIN_EMAIL=admin@example.test\n"
+)
+
+
+class TestConfigPrintsNoSecrets:
+    """M1-188: neither form of `opsmender config` prints a secret setting."""
+
+    @pytest.fixture()
+    def planted(self, tmp_path, monkeypatch):
+        for key, value in PLANTED_SECRETS.items():
+            monkeypatch.setenv(key, value)
+        assert len(PLANTED_VALUES) == 27
+        return _write_cfg(tmp_path, NON_SECRET_SETTINGS)
+
+    def test_json_prints_no_planted_secret(self, planted, capsys):
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--config", planted, "config", "--json"])
+        assert exc_info.value.code == 0
+        captured = capsys.readouterr()
+        printed = captured.out + captured.err
+        leaked = [value for value in PLANTED_VALUES if value in printed]
+        assert leaked == []
+
+        data = json.loads(captured.out)
+        # The other settings keep their real values.
+        assert data["app"]["tier"] == 1
+        assert data["app"]["log_level"] == "DEBUG"
+        assert data["smtp"]["host"] == "smtp.example.test"
+        assert data["smtp"]["user"] == "mailer"
+        assert data["bot_oauth"]["slack_client_id"] == "visible-slack-client-id"
+        assert data["people"]["bootstrap_admin_email"] == "admin@example.test"
+        assert data["mcp_servers"][1]["command"] == "npx"
+        assert data["mcp_servers"][1]["env"] == {"TOOL_CREDENTIAL": "[masked]"}
+        # A secret flag's value is masked, in either form; other args show.
+        assert data["mcp_servers"][1]["args"] == [
+            "--db",
+            "postgresql://[masked]@db.test/x",
+            "--access-token",
+            "[masked]",
+            "--api-key=[masked]",
+            "--port",
+            "8080",
+        ]
+        # A set secret reads as set; an unset one stays unset.
+        assert data["auth"]["jwt_secret"] == "[masked]"
+        assert data["smtp"]["password"] == "[masked]"
+        assert data["saml"]["sp_cert"] is None
+        # A URL keeps its scheme, host, port and path.
+        assert data["db"]["url"] == (
+            "postgresql+asyncpg://[masked]@db.example.test:5432/opsmender"
+        )
+        assert data["db"]["sqlite_url"] == "sqlite+aiosqlite:///./opsmender-local.db"
+        assert data["providers"]["lmstudio_base_url"] == (
+            "http://lmstudio.test:1234/v1?[masked]"
+        )
+        assert data["mcp_servers"][0]["url"] == (
+            "https://[masked]@mcp.example.test/mcp"
+        )
+
+    def test_text_form_prints_no_planted_secret(self, planted, capsys):
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--config", planted, "config"])
+        assert exc_info.value.code == 0
+        captured = capsys.readouterr()
+        printed = captured.out + captured.err
+        assert [value for value in PLANTED_VALUES if value in printed] == []
+        assert "remote-tools (http) -> https://[masked]@mcp.example.test/mcp" in (
+            captured.out
+        )
+        assert "Tier:        1" in captured.out
 
 
 # ---------------------------------------------------------------------------

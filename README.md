@@ -339,6 +339,7 @@ All configuration is via environment variables; [`.env.example`](.env.example) d
 | `OPSMENDER_TWILIO_ACCOUNT_SID` / `…_AUTH_TOKEN` / `…_FROM_NUMBER` | ➕ | None | Optional Voice/SMS bootstrap; Settings -> Voice & SMS calling overrides env values. |
 | `OPSMENDER_TWILIO_VOICE_FROM_NUMBER` | ➕ | SMS number | Optional dedicated Voice Call number. |
 | `OPSMENDER_TWILIO_VOICE_STATUS_CALLBACK_URL` | ➕ | None | Optional provider status callback URL for Voice Call delivery. |
+| `OPSMENDER_CONNECTOR_ALLOW_HTTP` | ➕ | `false` | Lets integration connectors use plain `http://` addresses (a lab or a trusted network). Off: a connector address must use https, and an existing `http://` connector stops working until it moves to https or this is set. |
 | `AUDIT_RETENTION_DAYS` | ➕ | `90` | Hot audit-entry retention before pruning or archival. |
 | `AUDIT_ARCHIVE_ENABLED` | ➕ | `false` | Archive expired audit entries to S3-compatible storage before deletion. |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / … | ➕ | None | Only for the model providers you enable. |
@@ -447,7 +448,10 @@ needs, sessions run on connectors alone.
 
 Jira and ServiceNow additionally keep ticket state in sync with the incident in
 both directions. Self-hosted URLs are supported where the provider allows them,
-and merges stay approval locked at every tier.
+over https (plain http only when `OPSMENDER_CONNECTOR_ALLOW_HTTP=true`), with
+an optional private certificate authority per connector, and merges stay
+approval locked at every tier. Changing a connector's address asks for its
+credentials again.
 
 See the [Skills & MCP guide](docs/wiki/skills-guide.md) for binding a skill to a
 connector, and the [Admin guide](docs/wiki/admin-guide.md) for credential setup.

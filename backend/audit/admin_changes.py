@@ -62,7 +62,13 @@ _CONFIG_TABLES = frozenset(
     }
 )
 # Enum-like values that stay readable. Booleans are always readable.
-_SAFE_VALUES = frozenset({"role", "status", "priority", "tier", "step_index"})
+_SAFE_VALUES = frozenset(
+    {"role", "status", "priority", "tier", "step_index", "kind", "auth_type"}
+)
+# Addresses are recorded as their origin (scheme, host, port), so a change
+# of where a connector sends its credentials is visible (M1-157). The rest
+# of an address can hold a token and stays out.
+_ADDRESS_VALUES = frozenset({"base_url"})
 _IGNORED_FIELDS = frozenset(
     {"id", "org_id", "created_at", "updated_at", "last_used_at", "last_login_at"}
 )
@@ -157,6 +163,10 @@ def _summary(value: Any, field: str) -> Any:
         return value
     if field in _SAFE_VALUES and isinstance(value, (str, int)):
         return value
+    if field in _ADDRESS_VALUES and isinstance(value, str):
+        from backend.integrations.addresses import address_origin
+
+        return address_origin(value) or "<set>"
     if isinstance(value, (list, dict)):
         return {"count": len(value)}
     return "<set>"

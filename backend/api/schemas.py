@@ -1499,6 +1499,9 @@ class IntegrationKindResponse(BaseModel):
     supports_base_url: bool
     base_url_helper: Optional[str] = None
     base_url_placeholder: Optional[str] = None
+    # Scheme, host and port a blank address stands for, so the form compares
+    # addresses the way the server does (M1-157).
+    default_origin: Optional[str] = None
     auth_types: list[str]
     adapter_available: bool
     capabilities: list[IntegrationCapabilityResponse]
@@ -2131,6 +2134,23 @@ class BotConnectorResponse(BaseModel):
 
 class BotConnectorListResponse(BaseModel):
     items: list[BotConnectorResponse]
+    total: int
+
+
+class BotConnectorRoutingChannel(BaseModel):
+    """A chat channel as any member sees it to route a stage to it: these
+    four fields only, so nothing added to a connector later can leak here."""
+
+    id: uuid.UUID
+    name: str
+    platform: str
+    is_enabled: bool
+
+    model_config = {"from_attributes": True}
+
+
+class BotConnectorRoutingChannelList(BaseModel):
+    items: list[BotConnectorRoutingChannel]
     total: int
 
 

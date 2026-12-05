@@ -12,6 +12,7 @@ from backend.db.models import Base, IntegrationConnector, Organization
 from backend.db.repos import IntegrationConnectorRepo
 from backend.integrations.base import IntegrationCapability
 from backend.integrations.generic import GenericHTTPAdapter
+from backend.integrations.statuspage import StatuspageAdapter
 from backend.integrations.tools import (
     IntegrationToolDescriptor,
     IntegrationToolRuntime,
@@ -163,48 +164,60 @@ def test_authored_connector_policy_cannot_widen_capability_baseline():
     assert check(tool_name, 2, skill).decision == "advisory"
 
 
-async def test_internal_tool_runtime_returns_mcp_shape_and_updates_status(
+async def test_internal_tool_runtime_returns_mcp_shape_and_leaves_health_alone(
     integration_factory, monkeypatch
 ):
     factory, org_id = integration_factory
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json=[{"id": "c1", "name": "API"}])
 
-    adapter = GenericHTTPAdapter(
+    adapter = StatuspageAdapter(
         http_client_factory=lambda: httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         )
     )
     monkeypatch.setitem(
         __import__("backend.integrations.registry", fromlist=["_ADAPTERS"])._ADAPTERS,
-        "custom",
+        "statuspage",
         adapter,
     )
     async with factory() as db:
-        await IntegrationConnectorRepo.create(
-            db,
-            org_id,
-            kind="custom",
-            name="Runtime",
-            base_url="https://example.test",
-            auth_type="none",
-            auth=None,
-            config={},
-            is_enabled=True,
-        )
+        for kind, config in (("custom", {}), ("statuspage", {"page_id": "p1"})):
+            await IntegrationConnectorRepo.create(
+                db,
+                org_id,
+                kind=kind,
+                name=f"Runtime {kind}",
+                base_url="https://example.test",
+                auth_type="api_key" if kind == "statuspage" else "none",
+                auth={"api_key": "fixture-key"} if kind == "statuspage" else None,
+                config=config,
+                is_enabled=True,
+            )
         await db.commit()
 
     runtime = await IntegrationToolRuntime.create(factory, org_id)
-    assert len(runtime.descriptors) == 1
-    result = await runtime.call_tool(runtime, runtime.descriptors[0].name, {})
+    # The connection test is the operator's (M1-151): a Custom HTTP
+    # connector, whose only action it is, gives a session no tool.
+    actions = {d.capability.action for d in runtime.descriptors}
+    assert "test_connection" not in actions
+    assert {d.capability.action for d in runtime.descriptors} == {
+        capability.action
+        for capability in StatuspageAdapter.capabilities
+        if capability.action != "test_connection"
+    }
+    tool = next(
+        d for d in runtime.descriptors if d.capability.action == "list_components"
+    )
+    result = await runtime.call_tool(runtime, tool.name, {})
     assert result.isError is False
     payload = json.loads(result.content[0].text)
     assert payload["ok"] is True
     async with factory() as db:
         rows = await IntegrationConnectorRepo.list_for_org(db, org_id)
-        assert rows[0].status == "healthy"
-        assert rows[0].last_checked_at is not None
+        assert {row.status for row in rows} == {"configured"}
+        assert all(row.last_checked_at is None for row in rows)
 
 
 async def test_runtime_enforces_strict_service_integration_allowlist(
@@ -217,26 +230,28 @@ async def test_runtime_enforces_strict_service_integration_allowlist(
 
     factory, org_id = integration_factory
     async with factory() as db:
+        # Statuspage, not Custom HTTP: a Custom HTTP connector's only action
+        # is the connection test, which sessions are not given (M1-151).
         a = await IntegrationConnectorRepo.create(
             db,
             org_id,
-            kind="custom",
+            kind="statuspage",
             name="Allowed",
             base_url="https://a.test",
-            auth_type="none",
+            auth_type="api_key",
             auth=None,
-            config={},
+            config={"page_id": "p1"},
             is_enabled=True,
         )
         b = await IntegrationConnectorRepo.create(
             db,
             org_id,
-            kind="custom",
+            kind="statuspage",
             name="Blocked",
             base_url="https://b.test",
-            auth_type="none",
+            auth_type="api_key",
             auth=None,
-            config={},
+            config={"page_id": "p2"},
             is_enabled=True,
         )
         await db.commit()

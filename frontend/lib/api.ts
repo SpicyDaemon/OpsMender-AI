@@ -885,7 +885,15 @@ import type {
   BotConnectorTestRequest,
   BotConnectorTestResponse,
   BotConnectorUpsert,
+  RoutingChannelListResponse,
 } from "./types";
+
+/** The workspace's chat channels for personal routing: id, name, platform and
+ *  whether each is enabled. Any member may read it; listBotConnectors is the
+ *  admin's full list. */
+export async function listRoutingChannels(): Promise<RoutingChannelListResponse> {
+  return api.get<RoutingChannelListResponse>("/bot-connectors/routing-channels");
+}
 
 export async function listBotConnectors(params?: {
   platform?: string;

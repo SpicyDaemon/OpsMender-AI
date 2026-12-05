@@ -18,6 +18,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -77,11 +78,25 @@ class StatuspageAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(
-            connector, auth, "GET", self._path(connector, None, "")
+        page = self._page(connector)
+        # The pages the key manages prove the key; then the page (M1-151).
+        _, failure = await probe(
+            "Statuspage",
+            self._request(connector, auth, "GET", "/pages"),
+            expect=lambda body: isinstance(body, list),
+            # A key that may not list pages (403) is left to the page read.
+            limited="refusal",
+        )
+        if failure:
+            return failure
+        _, failure = await probe(
+            "Statuspage",
+            self._request(connector, auth, "GET", self._path(connector, None, "")),
+            expect="id",
+            scope=f"page '{page}'",
         )
         return failure or IntegrationResult.success(
-            detail=f"Status page credentials accepted ({response.status_code})."
+            detail=f"Statuspage accepted the key for page {page}."
         )
 
     async def list_components(self, connector, auth, page_id: str | None = None):

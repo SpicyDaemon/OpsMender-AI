@@ -173,3 +173,27 @@ describe("Paging > Services for an admin (M1-185)", () => {
     expect(screen.getByText("create_issue")).toBeTruthy();
   });
 });
+
+// Paging > Teams and Rosters (M1-189). The users feed only the admin's member
+// pickers, and GET /auth/users answers 403 to a viewer.
+describe("Paging > Teams and Rosters ask for users only for an admin (M1-189)", () => {
+  it.each([
+    ["teams", "Platform"],
+    ["rosters", "Platform primary"],
+  ] as const)("a viewer's %s tab makes no users request", async (tab, shown) => {
+    auth.user = { id: "u-me", role: "viewer" };
+    render(<PagingShell initialTab={tab} />);
+    expect((await screen.findAllByText(shown)).length).toBeGreaterThan(0);
+
+    expect(api.listUsers).not.toHaveBeenCalled();
+  });
+
+  it.each(["teams", "rosters"] as const)(
+    "an admin's %s tab still loads the users for its member picker",
+    async (tab) => {
+      auth.user = { id: "u-me", role: "admin" };
+      render(<PagingShell initialTab={tab} />);
+      await waitFor(() => expect(api.listUsers).toHaveBeenCalledTimes(1));
+    },
+  );
+});

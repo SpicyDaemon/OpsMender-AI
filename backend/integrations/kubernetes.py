@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import ssl
 from datetime import datetime, timezone
 from typing import Any
 
@@ -24,6 +23,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -124,15 +124,8 @@ class KubernetesAdapter(IntegrationAdapter):
         connector: IntegrationConnector,
         auth: dict[str, Any],
     ) -> httpx.AsyncClient:
-        if self._factory is not None:
-            return self._factory()
-        verify: bool | ssl.SSLContext = bool(connector.config.get("verify_tls", True))
-        ca_cert = auth.get("ca_cert")
-        if ca_cert:
-            context = ssl.create_default_context()
-            context.load_verify_locations(cadata=str(ca_cert))
-            verify = context
-        return default_http_client(verify=verify)
+        # The shared builder applies "Verify TLS" and the CA certificate.
+        return (self._factory or default_http_client)()
 
     async def _request(self, connector, auth, method, path, **kwargs):
         headers = self._headers(connector, auth)
@@ -151,12 +144,29 @@ class KubernetesAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/version")
-        if failure:
-            return failure
-        version = response.json().get("gitVersion") or "unknown version"
-        return IntegrationResult.success(
-            detail=f"Kubernetes API accepted credentials ({version})."
+        # The API server's version is readable without a credential, so it
+        # proves nothing: require one and list a pod of the namespace the
+        # connector works in (M1-151).
+        if not self._headers(connector, auth):
+            return IntegrationResult.failure(
+                "Kubernetes needs a credential: a bearer token, or request "
+                "headers that carry one."
+            )
+        namespace = self._namespace(connector, None)
+        _, failure = await probe(
+            "Kubernetes",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                f"/api/v1/namespaces/{_object_name(namespace, 'namespace')}/pods",
+                params={"limit": 1},
+            ),
+            expect="items",
+            scope=f"namespace '{namespace}'",
+        )
+        return failure or IntegrationResult.success(
+            detail=f"Kubernetes accepted the credential for namespace {namespace}."
         )
 
     async def list_pods(

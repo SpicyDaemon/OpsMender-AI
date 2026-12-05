@@ -69,7 +69,6 @@ import {
   getChannelAvailability,
   getMyNotificationPreferences,
   linkServiceEscalationChain,
-  listBotConnectors,
   listChainServices,
   listEscalationChains,
   listEscalationSteps,
@@ -80,6 +79,7 @@ import {
   listModelConfigs,
   listRosterMembers,
   listRosters,
+  listRoutingChannels,
   listServiceEscalationChains,
   listServices,
   listTeamMembers,
@@ -100,7 +100,6 @@ import {
   updateTeam,
 } from "@/lib/api";
 import type {
-  BotConnectorResponse,
   ChainWhereUsedItem,
   EscalationCalendarLevel,
   EscalationCalendarResponse,
@@ -118,6 +117,7 @@ import type {
   Priority,
   QuietHoursConfig,
   RosterResponse,
+  RoutingChannel,
   RoutingStage,
   AlertGroupingMode,
   ServiceResponse,
@@ -149,6 +149,7 @@ import { fullIntakeUrl } from "@/lib/intake";
 import { IntakeUrlHint, IntakeUrlOnceDialog } from "@/components/paging/IntakeUrl";
 import { formatDate, formatDateTime, formatWeekdayDate } from "@/lib/formatDate";
 import { alertGroupingLabel } from "@/lib/displayNames";
+import { configFlag } from "@/lib/configFlag";
 
 export type Tab =
   | "teams"
@@ -389,7 +390,10 @@ function TeamsPanel({
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
 
+  // The users feed only the admin's membership picker; a viewer may not
+  // read them (GET /auth/users answers 403).
   useEffect(() => {
+    if (!canEdit) return;
     let cancelled = false;
     listUsers()
       .then((res) => {
@@ -401,7 +405,7 @@ function TeamsPanel({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [canEdit]);
 
   const userOptions = useMemo<MultiSelectOption[]>(
     () =>
@@ -1601,7 +1605,7 @@ function ServicesPanel({
                   const kind = integrationKinds.find((k) => k.kind === c.kind);
                   const isTicketing =
                     c.kind === "jira" || c.kind === "servicenow";
-                  const syncOn = Boolean(
+                  const syncOn = configFlag(
                     (c.config as Record<string, unknown> | undefined)?.[
                       "ticket_sync_enabled"
                     ],
@@ -1852,7 +1856,10 @@ function RostersPanel({
   };
   const [form, setForm] = useState(emptyForm);
 
+  // The users feed only the admin's member picker; a viewer may not read
+  // them (GET /auth/users answers 403).
   useEffect(() => {
+    if (!canEdit) return;
     let cancelled = false;
     listUsers()
       .then((res) => {
@@ -1864,7 +1871,7 @@ function RostersPanel({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [canEdit]);
 
   // Scope the member picker to the selected team. When the team changes, drop
   // any already-selected members who aren't on the new team (the backend
@@ -4371,12 +4378,10 @@ const LEGACY_CHANNEL_LABELS: Record<string, string> = {
 // Saved keys OpsMender skips while Teams delivery is being rebuilt (M1-96).
 const REBUILDING_CHANNEL_KEYS = new Set(["teams_dm", "teams_dm_graph"]);
 
-/** Whether OpsMender sends anything through a connector. A platform the API
- *  marks as sending nothing (M1-96: Microsoft Teams) is not a destination. */
-function connectorDelivers(connector: BotConnectorResponse): boolean {
-  const caps = connector.platform_capabilities;
-  return !caps || (caps.delivery !== false && !caps.unavailable_reason);
-}
+// Platforms OpsMender sends nothing to while the Teams bot is being rebuilt
+// (M1-96), as backend/bots/capabilities.py says. A channel on one is not a
+// destination.
+const REBUILDING_PLATFORMS = new Set(["teams"]);
 
 // Channels that post incident cards to a shared Teams channel and take no
 // personal page (M1-100). A saved stage on one is skipped by the server.
@@ -4532,7 +4537,9 @@ export function NotificationPreferencesPanel({
   >({});
   // Ordered escalation stages per priority.
   const [routing, setRouting] = useState<Record<string, RoutingStage[]>>({});
-  const [botConnectors, setBotConnectors] = useState<BotConnectorResponse[]>([]);
+  const [botConnectors, setBotConnectors] = useState<RoutingChannel[]>([]);
+  // The routing could not be loaded: show that, not an empty form.
+  const [loadFailed, setLoadFailed] = useState(false);
   const [channelAvailability, setChannelAvailability] = useState({
     sms: false,
     voice: false,
@@ -4555,7 +4562,7 @@ export function NotificationPreferencesPanel({
         .filter(
           (c) =>
             c.is_enabled &&
-            connectorDelivers(c) &&
+            !REBUILDING_PLATFORMS.has(c.platform) &&
             !CHANNEL_POSTS_ONLY_PLATFORMS.has(c.platform),
         )
         .map((c) => ({ value: c.id, label: c.name, disabled: false })),
@@ -4583,7 +4590,7 @@ export function NotificationPreferencesPanel({
     (channelId: string) => {
       const connector = botConnectors.find((c) => c.id === channelId);
       if (connector) {
-        if (!connectorDelivers(connector)) {
+        if (REBUILDING_PLATFORMS.has(connector.platform)) {
           return `${connector.name} (being rebuilt)`;
         }
         return CHANNEL_POSTS_ONLY_PLATFORMS.has(connector.platform)
@@ -4603,11 +4610,9 @@ export function NotificationPreferencesPanel({
         if (CHANNEL_POSTS_ONLY_PLATFORMS.has(connector.platform)) {
           return "A Microsoft Teams (Workflows) channel posts incident cards to its Teams channel, not personal pages. OpsMender skips this stage.";
         }
-        if (connectorDelivers(connector)) return null;
-        const reason =
-          connector.platform_capabilities?.unavailable_reason ||
-          "OpsMender sends nothing to this channel yet.";
-        return `${reason} OpsMender skips this stage.`;
+        return REBUILDING_PLATFORMS.has(connector.platform)
+          ? "Microsoft Teams is being rebuilt, so OpsMender skips this stage."
+          : null;
       }
       return REBUILDING_CHANNEL_KEYS.has(channelId)
         ? "Teams DM is being rebuilt, so OpsMender skips this stage."
@@ -4629,12 +4634,11 @@ export function NotificationPreferencesPanel({
   useEffect(() => {
     (async () => {
       try {
+        // Any member may read the chat channels to route to (M1-189); a
+        // failure is shown as one, never as "no channels configured".
         const [data, connectors, availability] = await Promise.all([
           getMyNotificationPreferences(),
-          listBotConnectors().catch(() => ({
-            items: [] as BotConnectorResponse[],
-            total: 0,
-          })),
+          listRoutingChannels(),
           getChannelAvailability().catch(() => ({ sms: false, voice: false })),
         ]);
         setPref(data);
@@ -4669,6 +4673,7 @@ export function NotificationPreferencesPanel({
           );
         }
       } catch (err) {
+        setLoadFailed(true);
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
@@ -4791,6 +4796,14 @@ export function NotificationPreferencesPanel({
   if (loading) {
     return (
       <p className="text-sm text-fg-secondary">Loading your preferences…</p>
+    );
+  }
+
+  if (loadFailed) {
+    return (
+      <div className="rounded-lg border border-border-subtle bg-bg-base px-4 py-6 text-sm text-fg-secondary">
+        Your routing could not be loaded. Reload the page to try again.
+      </div>
     );
   }
 

@@ -41,7 +41,10 @@ def _connector(kind, config=None):
     return IntegrationConnector(
         kind=kind,
         name=kind,
-        base_url="https://vendor.example.test",
+        # A kind without an address of its own is refused one (M1-157).
+        base_url=(
+            "https://vendor.example.test" if KINDS[kind].supports_base_url else None
+        ),
         auth_type=KINDS[kind].auth_types[0],
         config=config or {},
     )

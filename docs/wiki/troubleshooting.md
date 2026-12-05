@@ -4,7 +4,7 @@ This guide covers common issues you might encounter while deploying, configuring
 
 ## Start with the doctor
 
-`opsmender doctor` checks the configuration, the production startup guard, the database and its schema, the MCP servers, tool sources, paging chains and Slack Socket Mode, and then reads the server's own log file and lists its warnings and errors of the last 24 hours. A failed check makes it exit with 1; warnings do not. Run it where the server runs, so it reads the same settings: its first line, **Configuration**, names the env file it read.
+`opsmender doctor` checks the configuration, the production startup guard, the database and its schema, the MCP servers, tool sources, the saved connector addresses (an enabled connector whose address the connector rules refuse is named with the reason), paging chains and Slack Socket Mode, and then reads the server's own log file and lists its warnings and errors of the last 24 hours. A failed check makes it exit with 1; warnings do not. Run it where the server runs, so it reads the same settings: its first line, **Configuration**, names the env file it read.
 
 | How OpsMender runs | Command |
 |---|---|

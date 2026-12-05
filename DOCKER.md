@@ -70,6 +70,12 @@ cp .env.example .env
 
 Then update `docker-compose.yml` to use `.env` instead of `.env.example`.
 
+Integration connector addresses must use https. A lab whose services
+(Jenkins, Argo CD and the like) answer on plain http needs
+`OPSMENDER_CONNECTOR_ALLOW_HTTP=true` in `.env`; without it an existing
+`http://` connector stops working after an upgrade. `opsmender doctor` lists
+the enabled connectors whose address is refused.
+
 ---
 
 ## Production-like Deployment (Single Container)
@@ -97,3 +103,11 @@ This setup:
 Behind a reverse proxy, set `FORWARDED_ALLOW_IPS` in `.env` to the proxy's
 address so the app sees each client's real address; sign-in limits count per
 address (see `docs/wiki/auth-guide.md`).
+
+After an upgrade, a browser tab left open on the old version reloads its page
+once when it asks for a script the new version no longer has. The app tells
+browsers to check its pages and route data with the server on every use and
+to keep the files under `/_next/static/`, whose names change with their
+content, for good. A reverse proxy or CDN in front must not cache the pages
+or the `.txt` route data, and may cache `/_next/static/` for as long as it
+likes.

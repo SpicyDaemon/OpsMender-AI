@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from typing import Any, Callable
-from urllib.parse import urlparse
 
 import httpx
 
@@ -16,11 +15,14 @@ from backend.integrations.base import (
     unpinned,
 )
 from backend.integrations.http import (
+    api_base,
     connector_http_client,
     default_http_client,
     path_parts,
     path_segment,
+    status_text,
 )
+from backend.integrations.probe import judge, refusal
 from backend.integrations.registry import register_adapter
 
 
@@ -98,11 +100,7 @@ class GitLabAdapter(IntegrationAdapter):
 
     @staticmethod
     def _base_url(connector: IntegrationConnector) -> str:
-        raw = (connector.base_url or "https://gitlab.com/api/v4").rstrip("/")
-        parsed = urlparse(raw)
-        if parsed.path in {"", "/"}:
-            return raw + "/api/v4"
-        return raw
+        return api_base(connector.base_url or "https://gitlab.com", "/api/v4")
 
     @staticmethod
     def _project(connector: IntegrationConnector, project: str | None) -> str:
@@ -124,7 +122,7 @@ class GitLabAdapter(IntegrationAdapter):
             )
         except ValueError:
             detail = None
-        return f"GitLab HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        return status_text("GitLab", response) + (f": {detail}" if detail else "")
 
     async def _request(
         self,
@@ -184,6 +182,8 @@ class GitLabAdapter(IntegrationAdapter):
         response, failure = await self._request(connector, auth, "GET", "/user")
         if failure:
             reason = (failure.error or "").rstrip(". ")
+            if "(rate limited)" in reason:
+                return refusal("GitLab", failure)
             if reason.startswith("GitLab HTTP 403"):
                 # The token may be account-wide and lack a scope, or limited
                 # to a project: only the second is cured by a default project.
@@ -192,7 +192,9 @@ class GitLabAdapter(IntegrationAdapter):
                     "the connector's default project and test again."
                 )
             return failure
-        data = response.json()
+        data, failure = judge("GitLab", response, expect="username")
+        if failure:
+            return failure
         return IntegrationResult.success(
             detail=(
                 "GitLab credentials accepted "

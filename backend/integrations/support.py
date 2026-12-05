@@ -21,6 +21,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -114,18 +115,35 @@ class ZendeskAdapter(IntegrationAdapter):
         self._factory = http_client_factory or default_http_client
 
     async def test_connection(self, connector, auth):
-        base = _zendesk_base(connector)
+        data, failure = await probe(
+            "Zendesk",
+            self._get(connector, auth, "/api/v2/users/me.json"),
+            expect=lambda body: (
+                isinstance(body, dict) and isinstance(body.get("user"), dict)
+            ),
+        )
+        if failure:
+            return failure
+        user = data["user"]
+        # An end user's credential passes the request, and the evaluation
+        # recorded that Zendesk can answer it with an anonymous user, so the
+        # role decides (M1-151).
+        if user.get("id") is None or user.get("role") not in {"agent", "admin"}:
+            return IntegrationResult.failure(
+                "Zendesk answered, but for an end user or an anonymous one, not "
+                "an agent: check the email and token, and use an agent's or an "
+                "admin's."
+            )
+        return IntegrationResult.success(
+            detail=f"Zendesk accepted the credentials ({user.get('name') or 'agent'})."
+        )
+
+    async def _get(self, connector, auth, path):
         async with connector_http_client(self._factory()) as client:
-            r = await client.get(
-                f"{base}/api/v2/users/me.json",
+            return await client.get(
+                f"{_zendesk_base(connector)}{path}",
                 headers=_zendesk_headers(connector, auth),
             )
-        if r.status_code >= 400:
-            return response_error("Zendesk", r)
-        user = r.json().get("user", {})
-        return IntegrationResult.success(
-            detail=f"Zendesk credentials accepted ({user.get('name', 'user')})."
-        )
 
     async def get_ticket(self, connector, auth, ticket_id: int | str):
         base = _zendesk_base(connector)
@@ -356,19 +374,24 @@ class FreshserviceAdapter(IntegrationAdapter):
         self._factory = http_client_factory or default_http_client
 
     async def test_connection(self, connector, auth):
-        base = _freshservice_base(connector)
-        async with connector_http_client(self._factory()) as client:
-            r = await client.get(
-                f"{base}/api/v2/agents/me",
-                headers=_freshservice_headers(connector, auth),
-            )
-        if r.status_code >= 400:
-            return response_error("Freshservice", r)
-        agent = r.json().get("agent", {})
-        name = agent.get("first_name", "") + " " + agent.get("last_name", "")
-        return IntegrationResult.success(
-            detail=f"Freshservice credentials accepted ({name.strip() or 'user'})."
+        # The ticket list the connector reads, rather than an agent route the
+        # evaluation could not confirm (M1-151).
+        _, failure = await probe(
+            "Freshservice",
+            self._get(connector, auth, "/api/v2/tickets", {"per_page": 1}),
+            expect="tickets",
         )
+        return failure or IntegrationResult.success(
+            detail="Freshservice accepted the key."
+        )
+
+    async def _get(self, connector, auth, path, params=None):
+        async with connector_http_client(self._factory()) as client:
+            return await client.get(
+                f"{_freshservice_base(connector)}{path}",
+                headers=_freshservice_headers(connector, auth),
+                params=params,
+            )
 
     async def get_ticket(self, connector, auth, ticket_id: int | str):
         base = _freshservice_base(connector)
@@ -564,18 +587,45 @@ class AsanaAdapter(IntegrationAdapter):
         self._factory = http_client_factory or default_http_client
 
     async def test_connection(self, connector, auth):
-        base = _asana_base(connector)
+        def found(body):
+            return isinstance(body, dict) and isinstance(body.get("data"), dict)
+
+        project = str(connector.config.get("project_id") or "").strip()
+        # The account proves the token (M1-151). An OAuth grant of task and
+        # project scopes only is refused it (403), and Asana has no anonymous
+        # access, so with a project set its read decides.
+        data, failure = await probe(
+            "Asana",
+            self._get(connector, auth, "/users/me"),
+            expect=found,
+            limited="refusal" if project else None,
+        )
+        if failure:
+            return failure
+        if project:
+            # Tasks are listed and created in the default project: read it.
+            _, failure = await probe(
+                "Asana",
+                self._get(
+                    connector, auth, f"/projects/{numeric_id(project, 'project_id')}"
+                ),
+                expect=found,
+                scope=f"project '{project}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Asana accepted the token for project {project}."
+            )
+        return IntegrationResult.success(
+            detail=f"Asana accepted the token ({data['data'].get('name') or 'user'}). "
+            "No default project is set, so none was checked."
+        )
+
+    async def _get(self, connector, auth, path):
         async with connector_http_client(self._factory()) as client:
-            r = await client.get(
-                f"{base}/users/me",
+            return await client.get(
+                f"{_asana_base(connector)}{path}",
                 headers=_asana_headers(connector, auth),
             )
-        if r.status_code >= 400:
-            return response_error("Asana", r)
-        user = r.json().get("data", {})
-        return IntegrationResult.success(
-            detail=f"Asana credentials accepted ({user.get('name', 'user')})."
-        )
 
     async def get_task(self, connector, auth, task_id: str):
         base = _asana_base(connector)

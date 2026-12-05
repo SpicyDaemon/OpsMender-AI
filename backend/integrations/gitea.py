@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from typing import Any
-from urllib.parse import urlparse
 
 from backend.db.models import IntegrationConnector
 from backend.integrations.base import (
@@ -14,6 +13,7 @@ from backend.integrations.base import (
     unpinned,
 )
 from backend.integrations.http import (
+    api_base,
     connector_http_client,
     HttpClientFactory,
     default_http_client,
@@ -22,6 +22,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -68,9 +69,7 @@ class GiteaAdapter(IntegrationAdapter):
 
     @staticmethod
     def _base(connector: IntegrationConnector) -> str:
-        raw = required(connector.base_url, "base_url").rstrip("/")
-        parsed = urlparse(raw)
-        return raw + "/api/v1" if parsed.path in {"", "/"} else raw
+        return api_base(required(connector.base_url, "base_url"), "/api/v1")
 
     @staticmethod
     def _headers(auth: dict[str, Any]) -> dict[str, str]:
@@ -99,9 +98,37 @@ class GiteaAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/user")
-        return failure or IntegrationResult.success(
-            detail=f"Gitea credentials accepted ({response.status_code})."
+        repo_set = bool(connector.config.get("repo"))
+        # The account proves the token: a public repository may answer a
+        # wrong one as it answers anyone. A token scoped without the user
+        # scope is refused there (403) but recognized (M1-151).
+        data, failure = await probe(
+            "Gitea",
+            self._request(connector, auth, "GET", "/user"),
+            expect="login",
+            limited="refusal" if repo_set else None,
+        )
+        if failure:
+            return failure
+        if repo_set:
+            owner, repo = self._repo(connector)
+            _, failure = await probe(
+                "Gitea",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/repos/{path_segment(owner, 'owner')}/{path_segment(repo, 'repo')}",
+                ),
+                expect="full_name",
+                scope=f"repository '{owner}/{repo}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Gitea accepted the token for repository {owner}/{repo}."
+            )
+        return IntegrationResult.success(
+            detail=f"Gitea accepted the token ({data['login']}). No default "
+            "repository is set, so none was checked."
         )
 
     async def get_repository(

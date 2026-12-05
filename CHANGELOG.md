@@ -90,6 +90,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connector's **Test** now proves the credential and what the connector
+  is set up for. Before, on test doubles of each provider, several tests
+  passed with a wrong credential or a page from a proxy: Ansible read a
+  ping route and Kubernetes the server version, both answered without a
+  credential; Kubernetes ran with none; Bitbucket Data Center read
+  properties anyone may read; Zendesk passed for the anonymous user;
+  Confluence listed spaces a wrong credential may list as an anonymous
+  caller; Gitea, Bitbucket, Azure DevOps, Azure Pipelines, Jenkins,
+  CircleCI, Terraform Cloud, Ansible, ServiceNow, Statuspage, Notion,
+  Google Docs and Confluence with no default space passed on any page
+  answering 200; and GitHub, Gitea, Bitbucket, Azure DevOps, Jira,
+  Jenkins, CircleCI, Terraform Cloud, Linear, Notion and Asana never read
+  their default. Every kind but Custom HTTP now passes only on the
+  provider's own JSON answer to a read that needs the credential. Where a
+  provider may serve a wrong credential as an anonymous caller (Jira
+  does), the test first reads a route about the caller (the account, the
+  current user, the connection data, the page list) and fails on a
+  refusal or an anonymous answer; ServiceNow instead fails a table read
+  marked `X-Is-Logged-In: false`. A credential granted only what the
+  connector's calls need may be refused that route: a 403, Atlassian's
+  "scope does not match", or on Azure DevOps any 401 or 403, is then left
+  to the default's read, which must succeed (on Azure DevOps the project
+  must also be private, since a public one answers anyone), and with no
+  default set it is reported as a missing scope, not a wrong credential.
+  The test reads only the default where the provider is known or believed
+  to refuse a wrong credential with 401 even on a public default (GitHub,
+  GitLab, Jenkins, Kubernetes, Terraform Cloud). With a default set it then
+  reads that default (repository, project, job, team, workspace,
+  namespace, table or page), so a credential that cannot reach it fails
+  with the default named. Kubernetes needs a token or request headers and
+  lists a pod of its namespace, Ansible reads the job templates, Zendesk
+  needs an agent or an admin, and Freshservice reads the ticket list
+  instead of an agent route nobody confirmed. A rejected credential, a
+  missing permission, a rate limit, a wrong address, an untrusted
+  certificate and an unreachable default each get their own message;
+  Azure DevOps' sign-in answer (HTTP 203) and a GraphQL authentication
+  error are rejected credentials. Custom HTTP still passes on any answer
+  below 400 from the path you name, and Argo CD keeps its own test. AI
+  sessions are no longer given the connection test as a tool, so only an
+  operator's Test changes a connector's health.
+- An open dashboard keeps working after OpsMender is upgraded. A browser
+  that had used the previous version could show "Something went wrong"
+  with a `ChunkLoadError` when it next opened a page, and a second load
+  worked. The app sent its pages and route data with no caching policy, so
+  a browser could reuse an old page that asked for scripts the new version
+  no longer has, and a missing script answered the HTML 404 page. The
+  pages, route data and other files outside `/_next/static/` now answer
+  `Cache-Control: no-cache`, so the browser checks them with the server on
+  each use. Their ETag names the build, and only a matching ETag gets a
+  304, so a page kept from another build is always sent again, even when
+  both builds give their files the same size and time. The files under
+  `/_next/static/`, named by their content, answer
+  `public, max-age=31536000, immutable`, and a missing file there answers
+  a plain 404 that is not cached. A tab left open across an upgrade that
+  still asks for a script of the old version reloads the page once. If the
+  page fails the same way again within a minute, or the browser keeps no
+  session storage, the error page says that OpsMender was updated and
+  offers a Reload page button. This protects upgrades from this version
+  on: a browser holding pages from an earlier version can still show the
+  error page once after upgrading to it.
 - The Session Orchestration page no longer prints `None` where a session
   has no value. The Running table's Model column read `None` for a session
   with no saved model config, the Priority column of both tables read
@@ -117,8 +177,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once when it opens, and anyone else's asks for none of them. The
   incidents and users that fill the table are asked for once when the panel
   opens too, where each visit asked for them twice and a save asked again.
-  The My routing tab still asks every role for the chat connectors, which
-  only an admin may list, so an operator still gets a 403 there.
+- My routing lists the workspace's chat channels for every member, not
+  only for an admin. It asked for `GET /bot-connectors`, which only an
+  admin may call, so an operator or a viewer got 403 Forbidden, saw "No
+  notification channels are configured yet" although the workspace had an
+  enabled Slack channel, and could not route a stage to a chat channel.
+  The new `GET /bot-connectors/routing-channels` lets any signed-in member
+  of the workspace read each chat channel's `id`, `name`, `platform` and
+  `is_enabled`, and nothing else: no credentials, settings, errors or
+  times. My routing reads it for every role, and the Notification Channels
+  tab shows it to anyone but an admin as a read-only list of names and
+  states; the admin's management view and every change stay admin-only.
+  When the list cannot be loaded, My routing now says so and offers no
+  form, where it showed the "no channels" notice. Saving My routing now
+  refuses a new stage on a channel that is not an enabled chat channel of
+  the workspace (422), where it stored any id; a stage already saved on a
+  channel disabled or removed since stays and is still skipped when
+  paging. Paging > Teams and Rosters no longer ask a viewer for the users
+  list (403), which feeds only the admin's member pickers.
 - The columns of the Approvals page's table no longer paint over each
   other at laptop widths. The table gave each column a fixed share of its
   width, but the Tier and Status chips, the Requested date, the Time left
@@ -674,6 +750,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Management requests loses that, and there is no public alternative
   yet (an instance's own automation rules can still notify customers
   from internal comments).
+- A connector's encrypted credentials no longer follow it to another
+  address. Changing a connector's scheme, host or port, its kind, its
+  sign-in method or a Google service account's token URI now needs the
+  credentials entered again in the same save (or cleared), so an admin can
+  no longer point a connector at a server of their own and press Test to
+  receive its token; the connector form says so as soon as the address
+  changes. Another path on the same host, a default port, a trailing dot
+  and a blank address versus the kind's own default address count as the
+  same server. Custom HTTP headers saved under configuration are not
+  encrypted credentials and still follow an address change. The admin
+  audit records the old and new address as scheme, host and port, and a
+  connector's kind and sign-in method as their values, for every audited
+  configuration table with those fields. A connector address is checked on
+  save and again before every call: it must use https unless the server
+  sets `OPSMENDER_CONNECTOR_ALLOW_HTTP=true`, it cannot hold a user name,
+  password or fragment, and a link-local or cloud metadata address
+  (169.254.0.0/16, fe80::/10, fd00:ec2::254, 100.100.100.200,
+  `metadata.google.internal`, also written inside an IPv6 address) is
+  refused. Before every call the host is resolved, with a 10 second limit,
+  and refused if it points there; a direct connection then goes to the
+  address that was checked. Behind an outbound proxy (from the environment
+  or, on macOS and Windows, the system proxy settings, as for OpsMender's
+  other outbound calls) the host is still resolved and checked first when
+  it can be, but the proxy performs the final resolution, so the pin to
+  the checked address applies to direct connections only. A name
+  OpsMender cannot resolve, or cannot resolve within the limit, is passed
+  to the proxy unchecked. Connector calls use the same proxy, or none, as
+  before, and a `NO_PROXY` host takes the direct path. Private network
+  and loopback addresses stay allowed. A kind that uses its
+  provider's own address (Linear, Notion, Google Docs, New Relic, Asana)
+  refuses one, and Bitbucket Data Center refuses a blank address instead
+  of sending its token to Bitbucket Cloud. Every connector with an address
+  of its own now has a CA certificate field: the authority (or a
+  self-signed server's own certificate) is trusted for that connector
+  only, replacing the `SSL_CERT_FILE` workaround. Connector settings are
+  checked against the kind's fields on the server: `"false"` or `0` for a
+  yes-or-no setting is stored and read as false (a stored `"false"` no
+  longer turns ticket sync on, on the server or in the connector and
+  service forms), a choice must be one of its options (or a value the
+  adapter reads, such as a Data Center edition) and a JSON setting must be
+  an object. An update checks only what it changes, so a connector saved
+  before these rules can still be renamed or disabled. GitLab, Gitea and
+  Bitbucket Data Center under a sub-path get their API path added,
+  GitHub's data residency address (`api.<name>.ghe.com`) no longer gets
+  `/api/v3`, and the Azure DevOps organization is needed only without a
+  collection address. `opsmender doctor` lists the enabled connectors whose
+  saved address these rules refuse, with the reason.
+
+  Upgrade notes: an existing connector with an `http://` address stops
+  working until it moves to https or the deployment sets
+  `OPSMENDER_CONNECTOR_ALLOW_HTTP=true` (`.env`, or `config` in the Helm
+  values). A Kubernetes connector whose Verify TLS was stored as the text
+  `"false"` used to verify the certificate anyway; it now does what the
+  setting says and stops verifying. Check such connectors after the
+  upgrade.
+- `opsmender config --json` no longer prints secrets. It printed every
+  setting as set: the JWT secret, the bootstrap admin password, the SMTP
+  password, the chat OAuth client secrets, the SAML private key, the audit
+  archive's access keys, an MCP server's token, environment and secret
+  arguments, and every URL with its password. A set secret now reads
+  `[masked]` and an unset one stays `null`; in an MCP server's arguments,
+  the value of a flag named like a secret (`--token x`, `--api-key=x`) is
+  masked; a URL keeps its scheme, host, port and path, with its user name,
+  password and query replaced by `[masked]`. The other settings print as
+  before. The text form of `opsmender config` masks an MCP server's URL
+  the same way.
 
 ## [1.3.0] - 2026-11-01
 

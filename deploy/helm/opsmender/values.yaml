@@ -141,6 +141,10 @@ config:
   OPSMENDER_FRONTEND_STATIC_DIR: "/app/frontend/out"
   OPSMENDER_INGEST_RATE_LIMIT: "60"
   OPSMENDER_INGEST_RATE_WINDOW: "60"
+  # Integration connector addresses must use https. Set "true" only for a
+  # lab or a trusted network whose services answer on plain http; while it
+  # is "false", an existing http:// connector stops working.
+  OPSMENDER_CONNECTOR_ALLOW_HTTP: "false"
 
 ## Sensitive values rendered into a Secret.
 ##

@@ -554,6 +554,88 @@ class TestMCPServerCheck:
         assert "No active MCP servers" not in results[0].detail
 
 
+class TestConnectorAddressCheck:
+    """M1-157: an enabled connector whose saved address the connector rules
+    refuse is named with the reason, before its calls fail after an
+    upgrade. Its credentials and the address's path and query never show."""
+
+    async def test_refused_addresses_are_named_with_their_reason(
+        self, factory, monkeypatch
+    ):
+        import uuid
+
+        from backend.db.models import Organization
+        from backend.db.repos import IntegrationConnectorRepo
+
+        monkeypatch.setenv("OPSMENDER_SECRET_KEY", "doctor-test-secret")
+        monkeypatch.delenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", raising=False)
+        org_id = uuid.uuid4()
+        rows = [
+            (
+                "Lab Jenkins",
+                "jenkins",
+                "http://jenkins.lab:8080/x?token=q-secret",
+                True,
+            ),
+            ("Metadata", "custom", "https://169.254.169.254/latest", True),
+            ("Old Linear", "linear", "https://collector.example.invalid", True),
+            ("Healthy GitLab", "gitlab", "https://gitlab.corp.test", True),
+            ("Disabled", "jenkins", "http://off.lab:8080", False),
+        ]
+        async with factory() as db:
+            db.add(Organization(id=org_id, name="Doctor", slug="doctor"))
+            await db.flush()
+            for name, kind, url, enabled in rows:
+                await IntegrationConnectorRepo.create(
+                    db,
+                    org_id,
+                    kind=kind,
+                    name=name,
+                    base_url=url,
+                    auth_type="pat" if kind != "linear" else "api_key",
+                    auth={"token": "doctor-stored-token"},
+                    config={},
+                    is_enabled=enabled,
+                )
+            await db.commit()
+
+        results = await doctor.check_connector_addresses(factory)
+        named = {r.name: r for r in results}
+        assert set(named) == {
+            "Connector addresses: Lab Jenkins",
+            "Connector addresses: Metadata",
+            "Connector addresses: Old Linear",
+        }
+        assert all(r.status == "warn" for r in results)
+        assert "http://jenkins.lab:8080 uses plain http" in (
+            named["Connector addresses: Lab Jenkins"].detail
+        )
+        assert "link-local or cloud metadata" in (
+            named["Connector addresses: Metadata"].detail
+        )
+        shown = " ".join(r.detail for r in results)
+        assert "q-secret" not in shown and "doctor-stored-token" not in shown
+
+        monkeypatch.setenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", "true")
+        allowed = await doctor.check_connector_addresses(factory)
+        assert "Connector addresses: Lab Jenkins" not in {r.name for r in allowed}
+
+    async def test_no_refused_address_passes(self, factory):
+        (result,) = await doctor.check_connector_addresses(factory)
+        assert result.status == "ok"
+        assert result.detail == "0 enabled connectors checked."
+
+    async def test_a_database_error_is_a_warning(self):
+        def broken():
+            raise RuntimeError("relation does not exist\nLINE 1: SELECT ...")
+
+        (result,) = await doctor.check_connector_addresses(broken)
+        assert result.status == "warn"
+        assert result.detail == (
+            "Address check skipped: RuntimeError: relation does not exist"
+        )
+
+
 class TestPagingChainAge:
     async def test_empty_passes(self, factory):
         r = await doctor.check_paging_chain_age(factory)

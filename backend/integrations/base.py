@@ -367,6 +367,23 @@ class IntegrationAdapter(abc.ABC):
         auth: dict[str, Any],
         parameters: dict[str, Any],
     ) -> IntegrationResult:
+        from backend.integrations.addresses import check_connector_address
+        from backend.integrations.http import connector_scope
+
+        # The stored address is checked on every call, not only on save
+        # (M1-157), and the client builder reads this connector's TLS
+        # settings from the scope.
+        check_connector_address(connector)
+        with connector_scope(connector, auth):
+            return await self._invoke(action, connector, auth, parameters)
+
+    async def _invoke(
+        self,
+        action: str,
+        connector: IntegrationConnector,
+        auth: dict[str, Any],
+        parameters: dict[str, Any],
+    ) -> IntegrationResult:
         if action == "test_connection":
             return await self.test_connection(connector, auth)
         method = getattr(self, action, None)

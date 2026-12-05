@@ -836,6 +836,8 @@ export interface IntegrationKind {
   supports_base_url: boolean;
   base_url_helper: string | null;
   base_url_placeholder: string | null;
+  /** Scheme, host and port a blank base URL stands for, when it has one. */
+  default_origin?: string | null;
   auth_types: IntegrationAuthType[];
   adapter_available: boolean;
   capabilities: IntegrationCapability[];
@@ -986,6 +988,20 @@ export interface BotConnectorResponse {
 
 export interface BotConnectorListResponse {
   items: BotConnectorResponse[];
+  total: number;
+}
+
+/** A chat channel as any member sees it to route a stage to it: these four
+ *  fields only (GET /bot-connectors/routing-channels). */
+export interface RoutingChannel {
+  id: string;
+  name: string;
+  platform: BotConnectorPlatform;
+  is_enabled: boolean;
+}
+
+export interface RoutingChannelListResponse {
+  items: RoutingChannel[];
   total: number;
 }
 

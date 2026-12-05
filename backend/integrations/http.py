@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote, urlparse
 import httpcore
 import httpx
 
-from backend.integrations.addresses import blocked_address, check_url
+from backend.integrations.addresses import address_origin, blocked_address, check_url
 from backend.integrations.base import IntegrationResult
 
 HttpClientFactory = Callable[[], httpx.AsyncClient]
@@ -276,6 +276,32 @@ def _outbound_proxy(url: httpx.URL) -> str | None:
     return None
 
 
+def socks_proxies() -> list[str]:
+    """The SOCKS proxies the environment or the system proxy settings name
+    for connector calls, as scheme, host and port."""
+    return sorted(
+        {
+            address_origin(proxy) or proxy.split("://", 1)[0]
+            for proxy in _proxy_mounts().values()
+            if proxy and proxy.lower().startswith("socks")
+        }
+    )
+
+
+def refuse_socks_proxy(proxy: str) -> None:
+    """Refuse a SOCKS proxy with the cause (M1-193): the HTTP library needs
+    a package OpsMender does not install for it, and failed every call with
+    an ImportError instead."""
+    if not proxy.lower().startswith("socks"):
+        return
+    raise ValueError(
+        f"The outbound proxy {address_origin(proxy) or 'set'} is a SOCKS "
+        "proxy, which connector calls do not support. Use an http proxy "
+        "(HTTPS_PROXY or ALL_PROXY), or exclude the connector's host with "
+        "NO_PROXY."
+    )
+
+
 class ConnectorTransport(httpx.AsyncBaseTransport):
     """A connector's HTTP transport (M1-157).
 
@@ -301,6 +327,7 @@ class ConnectorTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         proxy = _outbound_proxy(request.url)
         if proxy is not None:
+            refuse_socks_proxy(proxy)
             timeout = request.extensions.get("timeout", {}).get("connect")
             await _checked_addresses(
                 request.url.host,

@@ -472,15 +472,16 @@ KINDS = [
         _token,
         {"/ready": {"status": "ok"}},
         base_url="https://service.example.test",
-        config={"health_path": "/ready"},
+        # A Custom HTTP connector probes whatever endpoint the operator
+        # names; with the answer it is told to expect (M1-193), a page from
+        # a proxy or a sign-in screen fails like any other kind's.
+        config={"health_path": "/ready", "expected_json_key": "status"},
     ),
 ]
 BY_ID = {item.id: item for item in KINDS}
 SCOPED = [item.id for item in KINDS if item.default_route]
 UNSCOPED = [item.id for item in KINDS if not item.always_scoped]
-# A Custom HTTP connector probes whatever endpoint the operator names, and a
-# health page may be HTML: there is no provider API to recognize.
-HTML_CHECKED = [item.id for item in KINDS if item.kind != "custom"]
+HTML_CHECKED = list(BY_ID)
 
 
 def _target(request: httpx.Request) -> str:

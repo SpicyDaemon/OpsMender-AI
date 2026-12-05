@@ -170,13 +170,14 @@ beforeEach(() => {
               kind: "secret",
               required: true,
             }),
+            // Request headers are an encrypted credential (M1-193).
+            field("headers", "Request headers", "credentials", {
+              kind: "textarea",
+              default: {},
+            }),
           ],
         },
         config_fields: [
-          field("headers", "Request headers", "config", {
-            kind: "textarea",
-            default: {},
-          }),
           field("health_path", "Health path", "config", {
             placeholder: "/ready",
           }),
@@ -479,6 +480,57 @@ describe("Integrations page", () => {
         expect.not.objectContaining({ auth: expect.anything() }),
       ),
     );
+  });
+
+  it("leaves request headers out until they are entered", async () => {
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Status API")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const headers = screen.getByLabelText("Request headers") as HTMLTextAreaElement;
+    expect(headers.value).toBe("");
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledTimes(1),
+    );
+    expect(apiMocks.updateIntegrationConnector.mock.calls[0][1].auth).toBeUndefined();
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.type(
+      screen.getByLabelText("Request headers"),
+      '{{"X-Service-Token":"fixture-header"}',
+    );
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenLastCalledWith(
+        connector.id,
+        expect.objectContaining({
+          auth: { headers: { "X-Service-Token": "fixture-header" } },
+        }),
+      ),
+    );
+  });
+
+  it("says when the stored credentials cannot be read", async () => {
+    apiMocks.listIntegrationConnectors.mockResolvedValue({
+      items: [{ ...connector, auth_keys: [], auth_unreadable: true }],
+      total: 1,
+    });
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(
+      await screen.findByText(/^Stored credentials cannot be read: enter them again ·/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Credentials configured/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    expect(
+      screen.getByText("Stored credentials cannot be read: enter them again."),
+    ).toBeTruthy();
+    const token = screen.getByLabelText("Token") as HTMLInputElement;
+    expect(token.placeholder).not.toMatch(/Saved/);
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    expect(await screen.findByText("Token is required.")).toBeTruthy();
+    expect(apiMocks.updateIntegrationConnector).not.toHaveBeenCalled();
   });
 
   it("asks for the credentials again when the address moves to another host", async () => {

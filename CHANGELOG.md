@@ -805,6 +805,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"false"` used to verify the certificate anyway; it now does what the
   setting says and stops verifying. Check such connectors after the
   upgrade.
+- Custom HTTP request headers are now encrypted credentials, and the
+  connector address and settings checks cover what was left. Breaking
+  changes first: a new connector, or an update that changes a connector's
+  settings, address, kind or sign-in method, is refused while a required
+  setting is empty (Terraform Cloud's organization, Statuspage's page,
+  Sentry's organization, New Relic's account), with one message naming
+  them; renaming, enabling or disabling an older connector still works. A
+  Custom HTTP Test needs a 2xx answer (a redirect was already refused). A
+  Custom HTTP connector saved with headers in its settings cannot move to
+  another address until they are entered again or cleared. An API client
+  that leaves `headers` out of such a connector's settings now keeps them.
+  The rest: Custom HTTP has a Request headers credential, encrypted with
+  the other credentials and shown only as set; headers sent as a setting
+  are stored there, and the API no longer returns header values. An older
+  connector keeps sending the headers in its settings until new ones are
+  saved, which moves them; the encrypted ones win when both exist. Test
+  and its failures name the server as scheme, host and port, not the
+  path or query, which can hold a token. Test can be told what to expect:
+  a status from 200 to 299, a text the answer contains or a key its JSON
+  object has, so a sign-in page answering 200 fails; without a text or
+  key it says only the status was checked. A Google service account's
+  token URI is stored without the spaces around it, so sign-in no longer
+  fails on them. A SOCKS outbound proxy (`ALL_PROXY=socks5://...`) is
+  refused before each connector call with a message that names it and
+  what to do, instead of an ImportError, and the doctor's "Connector
+  addresses" check warns about it. A connector whose credentials this
+  server's secret key cannot decrypt is marked on the Integrations page
+  ("Stored credentials cannot be read: enter them again"), its Test says
+  so, and the doctor's new "Stored credentials" check names such
+  connectors and chat channels without printing anything stored; there is
+  no key rotation command. Azure DevOps and Azure Pipelines have an API
+  version setting (blank is 7.1; Azure DevOps Server 2022 serves 7.0,
+  2020 6.0, 2019 5.0) and Ansible Automation an API prefix setting (blank
+  is `/api/v2/`; `/api/controller/v2/` behind the Ansible Automation
+  Platform 2.5 gateway), each refused unless it has that form. The
+  connector form no longer fills a credential field with its default, so
+  saving a Kubernetes or Custom HTTP connector without touching its
+  request headers keeps the stored ones instead of sending `{}`.
 - `opsmender config --json` no longer prints secrets. It printed every
   setting as set: the JWT secret, the bootstrap admin password, the SMTP
   password, the chat OAuth client secrets, the SAML private key, the audit

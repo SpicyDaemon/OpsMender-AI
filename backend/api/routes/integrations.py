@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 
@@ -46,9 +47,15 @@ from backend.integrations.registry import (
     get_adapter,
     get_kind,
     list_kinds,
+    missing_required_settings,
 )
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
+
+UNREADABLE_CREDENTIALS = (
+    "The stored credentials cannot be read with this server's secret key "
+    "(the key changed, or another server saved them). Enter them again."
+)
 
 
 def _field_response(field: IntegrationFieldSpec) -> IntegrationFieldResponse:
@@ -69,13 +76,27 @@ def _field_response(field: IntegrationFieldSpec) -> IntegrationFieldResponse:
     )
 
 
+def _legacy_headers(row: IntegrationConnector) -> bool:
+    """Whether a Custom HTTP connector keeps request headers in its
+    settings, as it was saved before they were credentials (M1-193)."""
+    return row.kind == "custom" and bool((row.config or {}).get("headers"))
+
+
 def _response(row: IntegrationConnector) -> IntegrationConnectorResponse:
     auth_keys: list[str] = []
+    unreadable = False
     if row.auth_encrypted:
         try:
             auth_keys = sorted(IntegrationConnectorRepo.decrypt_auth(row))
         except (ValueError, TypeError):
             auth_keys = []
+            unreadable = True
+    config = dict(row.config or {})
+    if row.kind == "custom":
+        # Request headers are shown as a credential: set or not, never
+        # their values.
+        if config.pop("headers", None):
+            auth_keys = sorted({*auth_keys, "headers"})
     return IntegrationConnectorResponse(
         id=row.id,
         org_id=row.org_id,
@@ -84,8 +105,9 @@ def _response(row: IntegrationConnector) -> IntegrationConnectorResponse:
         base_url=row.base_url,
         auth_type=row.auth_type,
         auth_keys=auth_keys,
-        has_auth=bool(row.auth_encrypted),
-        config=row.config or {},
+        has_auth=bool(row.auth_encrypted) or bool(auth_keys),
+        auth_unreadable=unreadable,
+        config=config,
         is_enabled=row.is_enabled,
         status=row.status,
         last_checked_at=row.last_checked_at,
@@ -126,6 +148,8 @@ def _validate_body(
     same_kind = row is not None and row.kind == body.kind
     stored = (row.config or {}) if same_kind else None
     try:
+        if body.kind == "custom":
+            _headers_to_credentials(body)
         config = coerce_config(body.kind, body.config, stored)
         base_url = str(body.base_url or "").strip() or None
         unchanged = (
@@ -139,13 +163,70 @@ def _validate_body(
         if ca_cert:
             certificate_context(ca_cert)
         for name in ADDRESS_CREDENTIALS:
-            if (body.auth or {}).get(name):
-                check_url(str(body.auth[name]), name)
+            value = (body.auth or {}).get(name)
+            if isinstance(value, str):
+                # Stored as checked, as base_url is (M1-193).
+                body.auth[name] = value = value.strip()
+            if value:
+                check_url(str(value), name)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+    if row is None or (config, body.kind, body.auth_type, base_url) != (
+        row.config or {},
+        row.kind,
+        row.auth_type,
+        row.base_url,
+    ):
+        # Like the address, only what an update changes is checked, so an
+        # older connector missing a setting can still be renamed, enabled
+        # or disabled (M1-193).
+        missing = missing_required_settings(body.kind, config)
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{definition.label} needs these settings: {', '.join(missing)}."
+                ),
+            )
     return base_url, config
+
+
+def _headers_to_credentials(body: IntegrationConnectorUpsert) -> None:
+    """Custom HTTP request headers are credentials (M1-193): headers sent as
+    a setting, as they were saved before, go to the encrypted credentials,
+    and every value is checked to be a JSON object of header values."""
+    config = dict(body.config)
+    legacy = config.pop("headers", None)
+    auth = dict(body.auth or {})
+    if legacy not in (None, "", {}) and "headers" not in auth and not body.clear_auth:
+        auth["headers"] = legacy
+    if auth.get("headers") is not None:
+        auth["headers"] = _headers_object(auth["headers"])
+    body.config = config
+    if auth or body.auth is not None:
+        body.auth = auth
+
+
+def _headers_object(value: object) -> dict[str, str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else {}
+        except ValueError:
+            value = None
+    if not isinstance(value, dict) or not all(
+        isinstance(name, str)
+        and name.strip()
+        and isinstance(item, (str, int, float))
+        and not isinstance(item, bool)
+        for name, item in value.items()
+    ):
+        raise ValueError(
+            "Request headers must be a JSON object of header names and text "
+            'values, such as {"X-Service-Token":"..."}.'
+        )
+    return {name.strip(): str(item) for name, item in value.items()}
 
 
 def _move(
@@ -181,21 +262,32 @@ def _move(
     return None
 
 
-def _reentered_auth(body: IntegrationConnectorUpsert, change: str) -> dict | None:
+def _reentered_auth(
+    body: IntegrationConnectorUpsert, change: str, *, legacy_headers: bool = False
+) -> dict | None:
     """The credentials of a connector whose credentials would go somewhere
     else: only those entered in this request.
 
     Stored credentials never follow a connector to another server, or an
     admin could point it at a server of their own and press Test to
-    receive its token (M1-157).
+    receive its token (M1-157). Neither do request headers a Custom HTTP
+    connector kept in its settings: they are entered again or cleared
+    (M1-193).
     """
     entered = {
         key: value for key, value in (body.auth or {}).items() if value is not None
     }
+    fields = credential_fields_by_auth(body.kind)[body.auth_type]
     missing = [
         field.label
-        for field in credential_fields_by_auth(body.kind)[body.auth_type]
-        if field.required and not str(entered.get(field.name) or "").strip()
+        for field in fields
+        if (field.required and not str(entered.get(field.name) or "").strip())
+        or (
+            legacy_headers
+            and field.name == "headers"
+            and not field.required
+            and "headers" not in (body.auth or {})
+        )
     ]
     if missing:
         raise HTTPException(
@@ -321,12 +413,23 @@ async def update_integration_connector(
     if row is None:
         raise HTTPException(status_code=404, detail="Integration connector not found")
     base_url, config = _validate_body(body, row)
-    change = _move(row, body, base_url) if row.auth_encrypted else None
+    legacy_headers = _legacy_headers(row) and body.kind == "custom"
+    change = (
+        _move(row, body, base_url) if row.auth_encrypted or legacy_headers else None
+    )
+    if (
+        legacy_headers
+        and change is None
+        and not body.clear_auth
+        and "headers" not in (body.auth or {})
+    ):
+        # Kept where they are until they are entered again (M1-193).
+        config["headers"] = row.config["headers"]
     auth: dict | None | object
     if body.clear_auth:
         auth = None
     elif change is not None:
-        auth = _reentered_auth(body, change)
+        auth = _reentered_auth(body, change, legacy_headers=legacy_headers)
     elif body.auth is not None:
         try:
             auth = IntegrationConnectorRepo.decrypt_auth(row)
@@ -406,8 +509,8 @@ async def test_integration_connector(
         return IntegrationTestResponse(success=False, detail=result_error)
     try:
         auth = IntegrationConnectorRepo.decrypt_auth(row)
-    except ValueError as exc:
-        result_error = str(exc)
+    except ValueError:
+        result_error = UNREADABLE_CREDENTIALS
         await IntegrationConnectorRepo.mark_status(
             db, row, status="error", error=result_error
         )

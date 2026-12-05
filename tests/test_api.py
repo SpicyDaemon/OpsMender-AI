@@ -4941,13 +4941,17 @@ class TestIntegrationConnectors:
         assert custom["capabilities"][0]["action"] == "test_connection"
         assert custom["base_url_placeholder"] == "https://service.example.com"
         # Every kind with an address of its own takes a private CA (M1-157).
+        # Request headers are an encrypted credential (M1-193).
         assert [field["name"] for field in custom["credential_fields"]["pat"]] == [
             "token",
+            "headers",
             "ca_cert",
         ]
         assert {field["name"] for field in custom["config_fields"]} == {
-            "headers",
             "health_path",
+            "expected_status",
+            "expected_text",
+            "expected_json_key",
         }
         github = next(
             item for item in kinds.json()["items"] if item["kind"] == "github"

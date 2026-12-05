@@ -505,15 +505,110 @@ async def check_connector_addresses(
         return [
             CheckResult(name, "warn", f"Address check skipped: {describe_error(exc)}")
         ]
-    if not refused:
-        return [
-            CheckResult(
-                name, "ok", f"{_count(len(rows), 'enabled connector')} checked."
-            )
-        ]
-    return [
+    results = [
         CheckResult(f"{name}: {connector}", "warn", reason)
         for connector, reason in refused
+    ] or [CheckResult(name, "ok", f"{_count(len(rows), 'enabled connector')} checked.")]
+    results.extend(_socks_proxy_results(name))
+    return results
+
+
+def _socks_proxy_results(name: str) -> list[CheckResult]:
+    """A warning when the outbound proxy is a SOCKS proxy, which connector
+    calls refuse (M1-193)."""
+    try:
+        from backend.integrations.http import socks_proxies
+
+        proxies = socks_proxies()
+    except Exception as exc:  # noqa: BLE001 - advisory check never fails the run
+        return [
+            CheckResult(
+                f"{name}: outbound proxy",
+                "warn",
+                f"Proxy check skipped: {describe_error(exc)}",
+            )
+        ]
+    if not proxies:
+        return []
+    return [
+        CheckResult(
+            f"{name}: outbound proxy",
+            "warn",
+            f"The outbound proxy {', '.join(proxies)} is a SOCKS proxy, which "
+            "connector calls do not support: every call through it fails. Use "
+            "an http proxy, or exclude the connectors' hosts with NO_PROXY.",
+        )
+    ]
+
+
+async def check_stored_credentials(
+    factory: async_sessionmaker | None,
+) -> list[CheckResult]:
+    """Connectors and chat channels whose stored credentials this server's
+    secret key cannot decrypt (M1-193): the key changed, or another server
+    saved them. Names the row only; nothing stored is printed."""
+    name = "Stored credentials"
+    if factory is None:
+        return [
+            CheckResult(name, "warn", "No DB connection; credentials check skipped.")
+        ]
+    try:
+        from backend.bots.connectors.credentials import plain
+        from backend.db.models import BotConnector, IntegrationConnector
+        from backend.db.repos import IntegrationConnectorRepo
+
+        async with factory() as db:
+            connectors = (
+                (
+                    await db.execute(
+                        select(IntegrationConnector)
+                        .where(IntegrationConnector.auth_encrypted.is_not(None))
+                        .order_by(IntegrationConnector.name)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            channels = (
+                (await db.execute(select(BotConnector).order_by(BotConnector.name)))
+                .scalars()
+                .all()
+            )
+        unreadable: list[str] = []
+        for row in connectors:
+            try:
+                IntegrationConnectorRepo.decrypt_auth(row)
+            except ValueError:
+                unreadable.append(f"connector {row.name}")
+        for channel in channels:
+            try:
+                for value in (channel.credentials or {}).values():
+                    plain(value)
+            except ValueError:
+                unreadable.append(f"chat channel {channel.name}")
+    except Exception as exc:  # noqa: BLE001 - advisory check never fails the run
+        return [
+            CheckResult(
+                name, "warn", f"Credentials check skipped: {describe_error(exc)}"
+            )
+        ]
+    if not unreadable:
+        checked = (
+            _count(len(connectors), "connector")
+            + " and "
+            + _count(len(channels), "chat channel")
+        )
+        return [CheckResult(name, "ok", f"{checked} checked; all can be read.")]
+    return [
+        CheckResult(
+            name,
+            "warn",
+            f"{_count(len(unreadable), 'row')} cannot be read with this "
+            f"server's secret key: {', '.join(unreadable)}. The key "
+            "(OPSMENDER_SECRET_KEY, or OPSMENDER_JWT_SECRET when it is not "
+            "set) changed, or another server saved them: restore the key, "
+            "or enter their credentials again.",
+        )
     ]
 
 
@@ -887,6 +982,7 @@ async def run_all_checks(
         results.extend(await check_mcp_servers(factory))
         results.extend(await check_tool_source_overlaps(factory))
         results.extend(await check_connector_addresses(factory))
+        results.extend(await check_stored_credentials(factory))
         results.append(await check_paging_chain_age(factory))
         results.extend(await check_slack_socket_mode(factory))
     else:
@@ -895,7 +991,7 @@ async def run_all_checks(
                 "Database checks",
                 "warn",
                 "skipped (schema, MCP servers, tool sources, connector "
-                "addresses, paging chains, "
+                "addresses, stored credentials, paging chains, "
                 "Slack Socket Mode) because the database check failed.",
             )
         )

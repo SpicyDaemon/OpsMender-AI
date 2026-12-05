@@ -11,6 +11,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    allowed_fields,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -46,6 +47,22 @@ def _zendesk_headers(
     return {"Authorization": f"Basic {cred}", "Content-Type": "application/json"}
 
 
+# What update_ticket may change (M1-152). Not a comment (a public one emails
+# the requester), not tags (the list is replaced), not the requester. An
+# admin allows more in the connector's Additional updatable fields.
+_ZENDESK_FIELDS = frozenset(
+    {
+        "status",
+        "priority",
+        "type",
+        "subject",
+        "assignee_id",
+        "group_id",
+        "custom_fields",
+    }
+)
+
+
 class ZendeskAdapter(IntegrationAdapter):
     kind = "zendesk"
     capabilities = (
@@ -72,9 +89,19 @@ class ZendeskAdapter(IntegrationAdapter):
         ),
         IntegrationCapability(
             "comment_ticket",
-            "Add a comment to a ticket.",
+            "Add a private (internal) note to a ticket.",
             classification="caution",
             mutating=True,
+        ),
+        # A public comment emails the requester (M1-152): its own action,
+        # destructive and always asked.
+        IntegrationCapability(
+            "public_comment_ticket",
+            "Add a public comment to a ticket; the requester is emailed.",
+            classification="destructive",
+            mutating=True,
+            always_requires_approval=True,
+            customer_facing=True,
         ),
         IntegrationCapability(
             "link_ticket_to_incident",
@@ -192,8 +219,12 @@ class ZendeskAdapter(IntegrationAdapter):
     ):
         base = _zendesk_base(connector)
         tid = numeric_id(ticket_id, "ticket_id")
-        if not isinstance(fields, dict) or not fields:
-            raise ValueError("fields is required")
+        fields = allowed_fields(
+            "zendesk.update_ticket",
+            fields,
+            _ZENDESK_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         async with connector_http_client(self._factory()) as client:
             r = await client.put(
                 f"{base}/api/v2/tickets/{tid}.json",
@@ -204,9 +235,15 @@ class ZendeskAdapter(IntegrationAdapter):
             return response_error("Zendesk", r)
         return IntegrationResult.success(ticket=r.json().get("ticket"))
 
-    async def comment_ticket(
-        self, connector, auth, ticket_id: int | str, body: str, public: bool = True
+    async def comment_ticket(self, connector, auth, ticket_id: int | str, body: str):
+        return await self._comment(connector, auth, ticket_id, body, public=False)
+
+    async def public_comment_ticket(
+        self, connector, auth, ticket_id: int | str, body: str
     ):
+        return await self._comment(connector, auth, ticket_id, body, public=True)
+
+    async def _comment(self, connector, auth, ticket_id, body, *, public: bool):
         base = _zendesk_base(connector)
         tid = numeric_id(ticket_id, "ticket_id")
         comment_body = required(body, "body")
@@ -231,7 +268,7 @@ class ZendeskAdapter(IntegrationAdapter):
             f"Linked to OpsMender incident {required(incident_id, 'incident_id')}."
             f"\nView: {required(incident_url, 'incident_url')}"
         )
-        return await self.comment_ticket(connector, auth, ticket_id, body, public=False)
+        return await self.comment_ticket(connector, auth, ticket_id, body)
 
 
 register_adapter(ZendeskAdapter())
@@ -256,6 +293,27 @@ def _freshservice_headers(
 
 
 _FS_PRIORITY = {"low": 1, "medium": 2, "high": 3, "urgent": 4}
+# What update_ticket may change (M1-152): not the description or the
+# requester, which the requester sees or receives, and not tags, which an
+# update replaces as Zendesk's do. An admin allows more in the connector's
+# Additional updatable fields.
+_FRESHSERVICE_FIELDS = frozenset(
+    {
+        "status",
+        "priority",
+        "urgency",
+        "impact",
+        "subject",
+        "group_id",
+        "responder_id",
+        "department_id",
+        "type",
+        "category",
+        "sub_category",
+        "item_category",
+        "custom_fields",
+    }
+)
 
 
 class FreshserviceAdapter(IntegrationAdapter):
@@ -270,11 +328,17 @@ class FreshserviceAdapter(IntegrationAdapter):
             "list_tickets",
             "List tickets.",
         ),
+        # The requester is the email the call names: Freshservice adds an
+        # unknown one as a contact, and its notification rules may email
+        # them (M1-152). Destructive and always asked.
         IntegrationCapability(
             "create_ticket",
-            "Create a ticket.",
-            classification="caution",
+            "Create a ticket for the requester email given; the requester "
+            "may be emailed.",
+            classification="destructive",
             mutating=True,
+            always_requires_approval=True,
+            customer_facing=True,
         ),
         IntegrationCapability(
             "update_ticket",
@@ -284,9 +348,19 @@ class FreshserviceAdapter(IntegrationAdapter):
         ),
         IntegrationCapability(
             "comment_ticket",
-            "Add a note to a ticket.",
+            "Add a private note to a ticket.",
             classification="caution",
             mutating=True,
+        ),
+        # A public note reaches the requester (M1-152): its own action,
+        # destructive and always asked.
+        IntegrationCapability(
+            "public_comment_ticket",
+            "Add a public note to a ticket; the requester can see it.",
+            classification="destructive",
+            mutating=True,
+            always_requires_approval=True,
+            customer_facing=True,
         ),
         IntegrationCapability(
             "link_ticket_to_incident",
@@ -389,8 +463,12 @@ class FreshserviceAdapter(IntegrationAdapter):
     ):
         base = _freshservice_base(connector)
         tid = numeric_id(ticket_id, "ticket_id")
-        if not isinstance(fields, dict) or not fields:
-            raise ValueError("fields is required")
+        fields = allowed_fields(
+            "freshservice.update_ticket",
+            fields,
+            _FRESHSERVICE_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         async with connector_http_client(self._factory()) as client:
             r = await client.put(
                 f"{base}/api/v2/tickets/{tid}",
@@ -401,9 +479,15 @@ class FreshserviceAdapter(IntegrationAdapter):
             return response_error("Freshservice", r)
         return IntegrationResult.success(ticket=r.json().get("ticket"))
 
-    async def comment_ticket(
-        self, connector, auth, ticket_id: int | str, body: str, private: bool = True
+    async def comment_ticket(self, connector, auth, ticket_id: int | str, body: str):
+        return await self._note(connector, auth, ticket_id, body, private=True)
+
+    async def public_comment_ticket(
+        self, connector, auth, ticket_id: int | str, body: str
     ):
+        return await self._note(connector, auth, ticket_id, body, private=False)
+
+    async def _note(self, connector, auth, ticket_id, body, *, private: bool):
         base = _freshservice_base(connector)
         tid = numeric_id(ticket_id, "ticket_id")
         async with connector_http_client(self._factory()) as client:
@@ -423,7 +507,7 @@ class FreshserviceAdapter(IntegrationAdapter):
             f"Linked to OpsMender incident {required(incident_id, 'incident_id')}."
             f"\nView: {required(incident_url, 'incident_url')}"
         )
-        return await self.comment_ticket(connector, auth, ticket_id, body, private=True)
+        return await self.comment_ticket(connector, auth, ticket_id, body)
 
 
 register_adapter(FreshserviceAdapter())
@@ -443,6 +527,22 @@ def _asana_headers(
         auth.get("access_token") or auth.get("token") or auth.get("pat"), "token"
     )
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+
+# What update_task may change (M1-152): not its projects, its followers or
+# its parent.
+_ASANA_FIELDS = frozenset(
+    {
+        "name",
+        "notes",
+        "completed",
+        "assignee",
+        "due_on",
+        "due_at",
+        "start_on",
+        "custom_fields",
+    }
+)
 
 
 class AsanaAdapter(IntegrationAdapter):
@@ -597,8 +697,12 @@ class AsanaAdapter(IntegrationAdapter):
     async def update_task(self, connector, auth, task_id: str, fields: dict[str, Any]):
         base = _asana_base(connector)
         tid = numeric_id(task_id, "task_id")
-        if not isinstance(fields, dict) or not fields:
-            raise ValueError("fields is required")
+        fields = allowed_fields(
+            "asana.update_task",
+            fields,
+            _ASANA_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         async with connector_http_client(self._factory()) as client:
             r = await client.put(
                 f"{base}/tasks/{tid}",

@@ -166,7 +166,9 @@ async def test_kubernetes_context_and_remediation_contracts_are_tier_governed():
         )
     ).ok
     assert (
-        await adapter.safe_invoke("delete_pod", connector, auth, {"pod": "api-1"})
+        await adapter.safe_invoke(
+            "delete_pod", connector, auth, {"pod": "api-1", "uid": "uid-1"}
+        )
     ).ok
 
     for action in ("restart_deployment", "delete_pod"):

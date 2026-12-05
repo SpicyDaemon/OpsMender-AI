@@ -91,6 +91,24 @@ ACTIONS = [
     for capability in get_adapter(kind).capabilities
     if capability.action != "test_connection"
 ]
+# Arguments an action runs only with (M1-152): the target read when the
+# approval was asked, and a fields object of keys the action may change.
+PINNED = {
+    ("github", "merge_pull_request"): {"sha": "abc123"},
+    ("gitlab", "merge_merge_request"): {"sha": "abc123"},
+    ("gitea", "merge_pull_request"): {"head_commit_id": "abc123"},
+    ("bitbucket", "merge_pull_request"): {"source_commit": "abc123"},
+    ("azure_devops", "merge_pull_request"): {"last_merge_source_commit": "abc123"},
+    ("kubernetes", "delete_pod"): {"uid": "uid-1"},
+    ("terraform_cloud", "apply"): {"run_workspace_id": "ws-1"},
+    ("zendesk", "update_ticket"): {"fields": {"status": "open"}},
+    ("freshservice", "update_ticket"): {"fields": {"status": 2}},
+    ("linear", "update_issue"): {"fields": {"title": "Fixture title"}},
+    ("servicenow", "update_record"): {"fields": {"state": "2"}},
+    ("servicenow", "create_record"): {"fields": {"short_description": "x"}},
+}
+# ServiceNow uses only the tables its connector allows (M1-152).
+SWEEP_CONFIG = {"servicenow": {"allowed_tables": "table-first,second"}}
 
 
 @pytest.mark.parametrize(("kind", "action"), ACTIONS)
@@ -98,6 +116,8 @@ async def test_action_path_arguments_are_confined(kind, action):
     adapter = get_adapter(kind)
     contract = adapter.arguments_for(action, _connector(kind))
     baseline = {arg.name: _sample(arg) for arg in contract if arg.required}
+    baseline.update(PINNED.get((kind, action), {}))
+    config = SWEEP_CONFIG.get(kind)
     # This action permits an empty JSON object at the contract boundary,
     # but requires a field before it can construct a provider request.
     if action == "update_work_item":
@@ -106,7 +126,7 @@ async def test_action_path_arguments_are_confined(kind, action):
         baseline["parent_page_id"] = "123"
     if kind == "notion" and action == "append_doc":
         baseline["markdown"] = "Fixture text"
-    result, original = await _invoke(kind, action, baseline)
+    result, original = await _invoke(kind, action, baseline, config=config)
     assert original, result.error
     for arg in contract:
         types = arg.type.split("/")
@@ -114,16 +134,19 @@ async def test_action_path_arguments_are_confined(kind, action):
             if "integer" in types:
                 for invalid in ("..", "a/b"):
                     result, requests = await _invoke(
-                        kind, action, {**baseline, arg.name: invalid}
+                        kind, action, {**baseline, arg.name: invalid}, config=config
                     )
                     assert not requests and not result.ok
                     assert arg.name in (result.error or "")
             continue
         values = {**baseline, arg.name: _sample(arg)}
-        result, ordinary = await _invoke(kind, action, values)
+        result, ordinary = await _invoke(kind, action, values, config=config)
         assert ordinary, (arg.name, result.error)
         result, changed = await _invoke(
-            kind, action, {**values, arg.name: _sample(arg, alternate=True)}
+            kind,
+            action,
+            {**values, arg.name: _sample(arg, alternate=True)},
+            config=config,
         )
         assert changed, (arg.name, result.error)
         if _paths(ordinary) == _paths(changed):
@@ -132,12 +155,14 @@ async def test_action_path_arguments_are_confined(kind, action):
             continue
         for invalid in TRAVERSAL:
             result, requests = await _invoke(
-                kind, action, {**values, arg.name: invalid}
+                kind, action, {**values, arg.name: invalid}, config=config
             )
             assert not requests, (arg.name, invalid, _paths(requests))
             assert not result.ok and arg.name in (result.error or "")
 
-        result, requests = await _invoke(kind, action, {**values, arg.name: "a/b"})
+        result, requests = await _invoke(
+            kind, action, {**values, arg.name: "a/b"}, config=config
+        )
         slash_expected = arg.name in {"path", "ref"} or (kind, arg.name) in {
             ("gitlab", "project"),
             ("circleci", "project_slug"),
@@ -228,7 +253,7 @@ async def test_unsafe_identifiers_are_refused_without_http(
         (
             "kubernetes",
             "delete_pod",
-            {"pod": "worker.prod", "namespace": "prod"},
+            {"pod": "worker.prod", "namespace": "prod", "uid": "uid-1"},
             {},
             "DELETE",
             b"/api/v1/namespaces/prod/pods/worker.prod",

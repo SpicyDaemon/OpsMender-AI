@@ -31,7 +31,7 @@ from backend.integrations.atlassian import JiraAdapter
 from backend.integrations.automation import ArgoCDAdapter
 from backend.integrations.base import describe_arguments
 from backend.integrations.registry import _ADAPTERS, get_adapter, list_kinds
-from backend.integrations.support import FreshserviceAdapter
+from backend.integrations.statuspage import StatuspageAdapter
 from backend.integrations.tools import IntegrationToolRuntime
 from backend.services.ticket_sync import _create_params
 
@@ -127,7 +127,7 @@ def test_every_action_of_every_adapter_has_a_typed_contract():
     action is named, typed and free of catch-all arguments."""
     actions = list(_actions())
     # The whole catalog, not a sample: a dropped adapter changes these.
-    assert len(actions) == 119
+    assert len(actions) == 121
     assert len({kind.kind for kind, _, _ in actions}) == 22
     total = 0
     for kind, adapter, action in actions:
@@ -146,7 +146,7 @@ def test_every_action_of_every_adapter_has_a_typed_contract():
                 f"{kind.kind}.{action}.{argument.name}: {argument.type}"
             )
             total += 1
-    assert total == 353
+    assert total == 359
 
 
 def test_the_contract_names_the_keywords_the_live_round_guessed_wrong():
@@ -384,25 +384,25 @@ def test_a_call_that_fits_the_contract_passes(kind, action, parameters):
 
 async def test_a_null_is_an_argument_left_out_not_a_value():
     """A null for an optional argument must not replace its default: a
-    Freshservice note stays private."""
-    adapter, requests = _mocked(FreshserviceAdapter())
+    status page post stays quiet (M1-152; this test used Freshservice's
+    ``private`` argument, which a private note no longer takes)."""
+    adapter, requests = _mocked(StatuspageAdapter())
     connector = IntegrationConnector(
-        kind="freshservice",
-        name="fs",
-        base_url="https://acme.freshservice.com",
+        kind="statuspage",
+        name="status",
+        base_url="https://api.statuspage.io/v1",
         auth_type="api_key",
-        config={},
+        config={"page_id": "page-1"},
     )
     await adapter.safe_invoke(
-        "comment_ticket",
+        "create_incident",
         connector,
         AUTH,
-        {"ticket_id": 7, "body": "internal note", "private": None},
+        {"name": "Checkout", "body": "Investigating.", "deliver_notifications": None},
     )
-    assert json.loads(requests[-1].content) == {
-        "body": "internal note",
-        "private": True,
-    }
+    assert (
+        json.loads(requests[-1].content)["incident"]["deliver_notifications"] is False
+    )
 
 
 async def test_a_whole_number_sent_as_a_float_reaches_the_adapter_as_an_integer():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from typing import Any
 
 import httpx
@@ -12,6 +13,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    unpinned,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -212,7 +214,31 @@ class TerraformCloudAdapter(IntegrationAdapter):
         )
         return failure or IntegrationResult.success(run=response.json().get("data"))
 
-    async def apply(self, connector, auth, run_id: str, comment: str | None = None):
+    async def apply(
+        self,
+        connector,
+        auth,
+        run_id: str,
+        comment: str | None = None,
+        run_workspace_id: str | None = None,
+    ):
+        if not run_workspace_id:
+            return unpinned("terraform_cloud.apply", "run's workspace")
+        # The run is read again just before the apply: it must still be the
+        # run of the workspace the approver saw, and waiting for an apply.
+        run, failure = await self._run(connector, auth, run_id)
+        if failure:
+            return failure
+        if run["workspace_id"] != run_workspace_id:
+            return IntegrationResult.failure(
+                f"Run {run_id} belongs to workspace {run['workspace_id']}, not "
+                f"{run_workspace_id} as approved; it was not applied."
+            )
+        if not run["confirmable"]:
+            return IntegrationResult.failure(
+                f"Run {run_id} is {run['status'] or 'in another state'} and "
+                "cannot be applied now; it was not applied."
+            )
         payload = {"comment": comment or "Approved through OpsMender"}
         response, failure = await self._request(
             connector,
@@ -221,9 +247,62 @@ class TerraformCloudAdapter(IntegrationAdapter):
             f"/runs/{path_segment(run_id, 'run_id')}/actions/apply",
             json=payload,
         )
+        # Terraform queues the apply; it has not run when this returns.
         return failure or IntegrationResult.success(
-            applied=True, status_code=response.status_code
+            apply_queued=True,
+            run_id=run_id,
+            workspace_id=run_workspace_id,
+            status_code=response.status_code,
         )
+
+    async def pin_apply(self, connector, auth, run_id: str, **_: Any):
+        """The run's workspace, read before the approval (M1-152). A run of
+        a workspace outside the connector's organization is refused."""
+        run, failure = await self._run(connector, auth, run_id)
+        if failure:
+            return failure
+        workspace = path_segment(run["workspace_id"], "workspace_id")
+        response, failure = await self._request(
+            connector, auth, "GET", f"/workspaces/{workspace}"
+        )
+        if failure:
+            return failure
+        relationships = (response.json().get("data") or {}).get("relationships") or {}
+        organization = (
+            (relationships.get("organization") or {}).get("data") or {}
+        ).get("id")
+        configured = self._organization(connector)
+        if organization != configured:
+            return IntegrationResult.failure(
+                f"Run {run_id} belongs to a workspace of the organization "
+                f"'{organization}', not '{configured}', the connector's "
+                "organization."
+            )
+        if not run["confirmable"]:
+            return IntegrationResult.failure(
+                f"Run {run_id} is {run['status'] or 'in another state'} and "
+                "cannot be applied."
+            )
+        return IntegrationResult.success(run_workspace_id=run["workspace_id"])
+
+    async def _run(self, connector, auth, run_id):
+        response, failure = await self._request(
+            connector, auth, "GET", f"/runs/{path_segment(run_id, 'run_id')}"
+        )
+        if failure:
+            return None, failure
+        data = response.json().get("data") or {}
+        attributes = data.get("attributes") or {}
+        workspace = (
+            ((data.get("relationships") or {}).get("workspace") or {}).get("data") or {}
+        ).get("id")
+        return {
+            "workspace_id": required(workspace, "run workspace"),
+            "status": attributes.get("status"),
+            "confirmable": bool(
+                (attributes.get("actions") or {}).get("is-confirmable")
+            ),
+        }, None
 
 
 class ArgoCDAdapter(IntegrationAdapter):
@@ -551,6 +630,41 @@ class AnsibleControllerAdapter(IntegrationAdapter):
         limit: str | None = None,
         job_tags: str | None = None,
     ):
+        payload = self._launch_payload(extra_vars, inventory, limit, job_tags)
+        # Checked when the approval is asked (pin_launch) and again here,
+        # in case the template changed in between.
+        refused = await self._launch_refusal(connector, auth, template_id, payload)
+        if refused:
+            return refused
+        response, failure = await self._request(
+            connector,
+            auth,
+            "POST",
+            f"/api/v2/job_templates/{int(template_id)}/launch/",
+            json=payload,
+        )
+        return failure or IntegrationResult.success(job=response.json())
+
+    async def pin_launch(
+        self,
+        connector,
+        auth,
+        template_id: int,
+        extra_vars: dict[str, Any] | str | None = None,
+        inventory: int | None = None,
+        limit: str | None = None,
+        job_tags: str | None = None,
+        **_: Any,
+    ):
+        """Read the template's launch prompts before the approval (M1-152),
+        so nobody is asked to approve a launch that would be refused. It
+        pins nothing."""
+        payload = self._launch_payload(extra_vars, inventory, limit, job_tags)
+        refused = await self._launch_refusal(connector, auth, template_id, payload)
+        return refused or IntegrationResult.success()
+
+    @staticmethod
+    def _launch_payload(extra_vars, inventory, limit, job_tags) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if extra_vars:
             payload["extra_vars"] = extra_vars
@@ -560,14 +674,96 @@ class AnsibleControllerAdapter(IntegrationAdapter):
             payload["limit"] = limit
         if job_tags:
             payload["job_tags"] = job_tags
-        response, failure = await self._request(
-            connector,
-            auth,
-            "POST",
-            f"/api/v2/job_templates/{int(template_id)}/launch/",
-            json=payload,
+        return payload
+
+    async def _launch_refusal(
+        self, connector, auth, template_id: int, payload: dict[str, Any]
+    ) -> IntegrationResult | None:
+        """Why the launch is refused, or ``None``. The controller drops a
+        field its template does not prompt for and still launches: an
+        approved limit of one host would run on the whole inventory."""
+        ignored = await self._ignored_on_launch(connector, auth, template_id, payload)
+        if isinstance(ignored, IntegrationResult):
+            return ignored
+        if not ignored:
+            return None
+        return IntegrationResult.failure(
+            f"Job template {int(template_id)} does not prompt on launch for "
+            f"{', '.join(ignored)}, so the controller would ignore "
+            f"{'it' if len(ignored) == 1 else 'them'} and run with the "
+            "template's own values. Nothing was launched. Enable "
+            "'Prompt on launch' for these fields on the template, or "
+            "launch without them."
         )
-        return failure or IntegrationResult.success(job=response.json())
+
+    async def _ignored_on_launch(
+        self, connector, auth, template_id: int, payload: dict[str, Any]
+    ) -> list[str] | IntegrationResult:
+        """The launch fields the template would ignore, read from its launch
+        requirements."""
+        if not payload:
+            return []
+        path = f"/api/v2/job_templates/{int(template_id)}/launch/"
+        response, failure = await self._request(connector, auth, "GET", path)
+        if failure:
+            return failure
+        prompts = response.json()
+        ignored = [
+            name
+            for name, flag in _LAUNCH_PROMPTS.items()
+            if name in payload and name != "extra_vars" and not prompts.get(flag)
+        ]
+        if "extra_vars" in payload and not prompts.get("ask_variables_on_launch"):
+            # Without "prompt for variables" only a survey's questions are
+            # taken; any other variable is dropped.
+            names = self._variable_names(payload["extra_vars"])
+            survey: set[str] = set()
+            if prompts.get("survey_enabled") and names is not None:
+                response, failure = await self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/api/v2/job_templates/{int(template_id)}/survey_spec/",
+                )
+                if failure:
+                    return IntegrationResult.failure(
+                        f"Job template {int(template_id)} takes extra_vars only "
+                        "as its survey's questions, and the survey could not "
+                        f"be read ({failure.error}), so the variables could "
+                        "not be checked. Nothing was launched."
+                    )
+                spec = response.json()
+                items = spec.get("spec") if isinstance(spec, dict) else None
+                survey = {
+                    str(item.get("variable"))
+                    for item in items or []
+                    if isinstance(item, dict)
+                }
+            if names is None or not names <= survey:
+                ignored.insert(0, "extra_vars")
+        return ignored
+
+    @staticmethod
+    def _variable_names(extra_vars: Any) -> set[str] | None:
+        """The variable names of ``extra_vars``, or ``None`` when they are
+        given as text that is not a JSON object (YAML is not read)."""
+        if isinstance(extra_vars, str):
+            try:
+                extra_vars = json.loads(extra_vars)
+            except ValueError:
+                return None
+        if isinstance(extra_vars, dict):
+            return {str(name) for name in extra_vars}
+        return None
+
+
+# Each launch field and the template flag that makes the controller take it.
+_LAUNCH_PROMPTS = {
+    "extra_vars": "ask_variables_on_launch",
+    "inventory": "ask_inventory_on_launch",
+    "limit": "ask_limit_on_launch",
+    "job_tags": "ask_tags_on_launch",
+}
 
 
 register_adapter(TerraformCloudAdapter())

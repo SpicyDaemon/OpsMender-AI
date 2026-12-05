@@ -41,6 +41,7 @@ class JenkinsAdapter(IntegrationAdapter):
             "Trigger a Jenkins build.",
             classification="caution",
             mutating=True,
+            always_requires_approval=True,
         ),
     )
 
@@ -186,6 +187,7 @@ class CircleCIAdapter(IntegrationAdapter):
             "Trigger a CircleCI pipeline.",
             classification="caution",
             mutating=True,
+            always_requires_approval=True,
         ),
     )
 
@@ -334,6 +336,7 @@ class AzurePipelinesAdapter(IntegrationAdapter):
             "Run an Azure Pipeline.",
             classification="caution",
             mutating=True,
+            always_requires_approval=True,
         ),
     )
 

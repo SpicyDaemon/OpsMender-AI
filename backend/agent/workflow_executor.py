@@ -9,7 +9,7 @@ import re
 import uuid
 from typing import Any
 
-from backend.approvals import ApprovalNotAsked, ApprovalService
+from backend.approvals import ApprovalNotAsked, ApprovalService, asked_parameters
 from backend.audit.executor import audited_tool_call
 from backend.audit.logger import AuditEntryType
 from backend.skills.parser import SkillDefinition, WorkflowStep
@@ -252,8 +252,9 @@ class WorkflowExecutor:
                     "step_id": step.id,
                     "description": step.description,
                     "tool_name": step.tool,
+                    # One set of parameters, the one that runs: the request
+                    # holds them as read for the approval (M1-152).
                     "tool_parameters": inputs,
-                    "inputs": inputs,
                     "safety_class": enforcement.classification,
                     "tier_override": step.tier_override,
                 }
@@ -284,6 +285,9 @@ class WorkflowExecutor:
                     )
                     continue
                 approval_request_id = str(resolution.request.id)
+                # An approved step runs with the parameters the request
+                # holds, which name the target read before asking (M1-152).
+                inputs = asked_parameters(resolution.request, inputs)
                 if resolution.request.status != "approved":
                     guidance = (resolution.guidance or "").strip()
                     reason = resolution.block_reason or (

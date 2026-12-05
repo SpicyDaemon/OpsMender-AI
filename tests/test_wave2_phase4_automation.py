@@ -65,6 +65,23 @@ async def test_terraform_cloud_reads_state_and_queues_plan_and_apply():
             return httpx.Response(200, json={"data": {"id": "run-1", "type": "runs"}})
         if path.endswith("/runs") and request.method == "POST":
             return httpx.Response(201, json={"data": {"id": "run-2", "type": "runs"}})
+        if path.endswith("/runs/run-2") and request.method == "GET":
+            # The apply reads the run again first (M1-152).
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "run-2",
+                        "attributes": {
+                            "status": "planned",
+                            "actions": {"is-confirmable": True},
+                        },
+                        "relationships": {
+                            "workspace": {"data": {"id": "ws-1", "type": "workspaces"}}
+                        },
+                    }
+                },
+            )
         if path.endswith("/runs/run-2/actions/apply"):
             return httpx.Response(202)
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
@@ -110,9 +127,10 @@ async def test_terraform_cloud_reads_state_and_queues_plan_and_apply():
         "apply",
         connector,
         auth,
-        {"run_id": "run-2", "comment": "Change approved"},
+        {"run_id": "run-2", "comment": "Change approved", "run_workspace_id": "ws-1"},
     )
-    assert applied.data["applied"] is True
+    # Terraform queues the apply; the result says so (M1-152, IA-04).
+    assert applied.data["apply_queued"] is True
     assert json.loads(seen[-1].content) == {"comment": "Change approved"}
 
 
@@ -194,6 +212,16 @@ async def test_ansible_controller_reads_templates_and_launches_job():
             return httpx.Response(200, json={"version": "24.6"})
         if path.endswith("/api/v2/job_templates/"):
             return httpx.Response(200, json={"results": [{"id": 4, "name": "Deploy"}]})
+        if path.endswith("/api/v2/job_templates/4/launch/") and request.method == "GET":
+            # The launch reads what the template prompts for first (M1-152).
+            return httpx.Response(
+                200,
+                json={
+                    "ask_variables_on_launch": True,
+                    "ask_inventory_on_launch": True,
+                    "ask_limit_on_launch": True,
+                },
+            )
         if path.endswith("/api/v2/job_templates/4/launch/"):
             return httpx.Response(201, json={"job": 19, "status": "pending"})
         if path.endswith("/api/v2/job_templates/4/"):

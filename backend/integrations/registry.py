@@ -454,6 +454,21 @@ _AUTH_FIELDS: dict[str, dict[str, tuple[IntegrationFieldSpec, ...]]] = {
     },
 }
 
+
+def _updatable_fields() -> IntegrationFieldSpec:
+    """Fields an admin lets the AI change besides the kind's own list
+    (M1-152): an instance's mandatory custom fields, say."""
+    return _config(
+        "updatable_fields",
+        "Additional updatable fields",
+        helper=(
+            "Comma-separated field names the AI may also set when it updates "
+            "a record, besides the standard ones."
+        ),
+        placeholder="u_business_impact,custom_fields",
+    )
+
+
 _AZURE_ORGANIZATION_HELPER = (
     "Required for Azure DevOps Services. Leave blank when the base URL is "
     "a self-hosted collection."
@@ -496,6 +511,7 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
         ),
         _config("project", "Default project", placeholder="Operations"),
         _config("repository", "Default repository", placeholder="service"),
+        _updatable_fields(),
     ),
     "jira": (
         _config(
@@ -548,6 +564,15 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
     "servicenow": (
         _config("table", "Default table", placeholder="incident", default="incident"),
         _config(
+            "allowed_tables",
+            "Allowed tables",
+            helper=(
+                "Comma-separated tables the AI may read and change besides the "
+                "default table. Leave blank to allow only the default table."
+            ),
+            placeholder="problem,change_request",
+        ),
+        _config(
             "ticket_sync_enabled",
             "Ticket sync",
             kind="select",
@@ -562,8 +587,9 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
             placeholder='{"open":"1","in_progress":"2","resolved":"6"}',
             default={},
         ),
+        _updatable_fields(),
     ),
-    "linear": (_config("team_id", "Default team ID"),),
+    "linear": (_config("team_id", "Default team ID"), _updatable_fields()),
     "notion": (
         _config("parent_page_id", "Default parent page ID"),
         _config("data_source_id", "Default data source ID"),
@@ -663,10 +689,20 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
             options=(("true", "Yes"), ("false", "No")),
             default=True,
         ),
+        _config(
+            "replacing_owner_kinds",
+            "Owners that replace their pods",
+            helper=(
+                "Comma-separated owner kinds, besides ReplicaSet, StatefulSet, "
+                "DaemonSet and ReplicationController, whose pods the AI may "
+                "delete because the owner creates a new one."
+            ),
+            placeholder="Cluster,StrimziPodSet",
+        ),
     ),
-    "zendesk": (),
-    "freshservice": (),
-    "asana": (_config("project_id", "Default project ID"),),
+    "zendesk": (_updatable_fields(),),
+    "freshservice": (_updatable_fields(),),
+    "asana": (_config("project_id", "Default project ID"), _updatable_fields()),
     "custom": (
         _config(
             "headers",

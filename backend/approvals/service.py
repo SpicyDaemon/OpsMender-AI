@@ -59,6 +59,15 @@ def _action_summary(action: dict[str, Any]) -> str:
 WRITTEN_FROM_RESULTS = "Written after reading tool results. "
 
 
+def asked_parameters(request: ApprovalRequest, fallback: Any) -> Any:
+    """The parameters of the call an approval request was for, as the
+    request stores them and the operator saw them (M1-152). ``fallback``
+    is the caller's own copy, for a request without them."""
+    action = getattr(request, "action", None)
+    held = action.get("tool_parameters") if isinstance(action, dict) else None
+    return held if isinstance(held, dict) else fallback
+
+
 def _as_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
@@ -67,9 +76,11 @@ def _as_utc(dt: datetime) -> datetime:
 
 class ApprovalNotAsked(Exception):
     """An approval service declined to ask, because the session it belongs to
-    has ended or was overridden (M1-105). No request was left pending. The
-    tier gate and a workflow step block the action with this exception's text
-    as the reason and go on, so what the same step already recorded is kept."""
+    has ended or was overridden (M1-105), or because the action's target
+    could not be read before asking (M1-152). No request was left pending.
+    The tier gate and a workflow step block the action with this exception's
+    text as the reason and go on, so what the same step already recorded is
+    kept."""
 
 
 @dataclass
@@ -100,7 +111,13 @@ class ApprovalService:
         now_fn: Callable[[], datetime] = _utcnow,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         session_tier: int | None = None,
+        pin_action: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
+        # ``pin_action`` reads an action's target before anyone is asked and
+        # returns the action with what it read among its parameters, so the
+        # request shows it and the approved call sends it (M1-152). It
+        # raises ``ApprovalNotAsked`` when the target cannot be read.
+        self._pin_action = pin_action
         # ``session_tier`` binds the service to a run that drives its session
         # at that tier (the CLI's): once an Override moves the session to
         # another tier, the service neither asks nor writes the session.
@@ -125,7 +142,13 @@ class ApprovalService:
         """Create an approval request and wait until it resolves.
 
         ``evidence`` is what a request of a later planning round was written
-        from (M1-166); it is stored with the request for the operator."""
+        from (M1-166); it is stored with the request for the operator.
+
+        With ``pin_action`` the request holds the action as it returned it.
+        The caller runs the parameters of the stored request
+        (``asked_parameters``), so what the operator approved is what runs."""
+        if self._pin_action is not None:
+            action = await self._pin_action(action)
         expires_at = self._now_fn() + timedelta(seconds=self._timeout_seconds)
 
         async with self._session_factory() as db:

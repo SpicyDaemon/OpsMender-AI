@@ -11,6 +11,8 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    allowed_fields,
+    unpinned,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -22,6 +24,25 @@ from backend.integrations.http import (
 )
 from backend.integrations.probe import probe, rejected
 from backend.integrations.registry import register_adapter
+
+
+# What a work item's fields object may set (M1-152). Not System.Tags,
+# which an update replaces. An admin allows more in the connector's
+# Additional updatable fields.
+_WORK_ITEM_FIELDS = frozenset(
+    {
+        "System.Title",
+        "System.Description",
+        "System.State",
+        "System.Reason",
+        "System.AssignedTo",
+        "System.AreaPath",
+        "System.IterationPath",
+        "System.History",
+        "Microsoft.VSTS.Common.Priority",
+        "Microsoft.VSTS.Common.Severity",
+    }
+)
 
 
 async def prove_identity(
@@ -345,27 +366,70 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         delete_source_branch: bool = False,
         squash: bool = False,
     ):
-        project = self._project(connector, project)
-        repository = self._repo(connector, repository)
+        path = self._pull_request_path(connector, pull_request_id, project, repository)
+        if not last_merge_source_commit:
+            return unpinned("azure_devops.merge_pull_request", "source commit")
+        # The source commit is read again just before completing, and sent
+        # as lastMergeSourceCommit: a commit pushed after the approval stops
+        # the merge here.
+        current, failure = await self._source_commit(connector, auth, path)
+        if failure:
+            return failure
+        if current != last_merge_source_commit:
+            return IntegrationResult.failure(
+                f"The pull request's source commit is now {current[:40]}, not "
+                f"{last_merge_source_commit[:40]} as approved; it was not "
+                "completed. Ask for the merge again."
+            )
         payload: dict[str, Any] = {
             "status": "completed",
+            "lastMergeSourceCommit": {"commitId": last_merge_source_commit},
             "completionOptions": {
                 "deleteSourceBranch": bool(delete_source_branch),
                 "mergeStrategy": "squash" if squash else "noFastForward",
             },
         }
-        if last_merge_source_commit:
-            payload["lastMergeSourceCommit"] = {"commitId": last_merge_source_commit}
         response, failure = await self._request(
             connector,
             auth,
             "PATCH",
-            f"/{path_segment(project, 'project')}/_apis/git/repositories/"
-            f"{path_segment(repository, 'repository')}/pullrequests/{int(pull_request_id)}",
+            path,
             params={"api-version": "7.1"},
             json=payload,
         )
         return failure or IntegrationResult.success(merge=response.json())
+
+    async def pin_merge_pull_request(
+        self,
+        connector,
+        auth,
+        pull_request_id: int,
+        project: str | None = None,
+        repository: str | None = None,
+        **_: Any,
+    ):
+        """The pull request's source commit, read before the approval
+        (M1-152)."""
+        path = self._pull_request_path(connector, pull_request_id, project, repository)
+        current, failure = await self._source_commit(connector, auth, path)
+        return failure or IntegrationResult.success(last_merge_source_commit=current)
+
+    def _pull_request_path(self, connector, pull_request_id, project, repository):
+        project = self._project(connector, project)
+        repository = self._repo(connector, repository)
+        return (
+            f"/{path_segment(project, 'project')}/_apis/git/repositories/"
+            f"{path_segment(repository, 'repository')}/pullrequests/{int(pull_request_id)}"
+        )
+
+    async def _source_commit(self, connector, auth, path):
+        response, failure = await self._request(
+            connector, auth, "GET", path, params={"api-version": "7.1"}
+        )
+        if failure:
+            return None, failure
+        commit = (response.json().get("lastMergeSourceCommit") or {}).get("commitId")
+        return required(commit, "source commit"), None
 
     async def get_work_item(
         self, connector, auth, work_item_id: int, project: str | None = None
@@ -402,7 +466,18 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         fields: dict[str, Any] | None = None,
     ):
         project = self._project(connector, project)
-        values = dict(fields or {})
+        values = (
+            dict(
+                allowed_fields(
+                    "azure_devops.create_work_item",
+                    fields,
+                    _WORK_ITEM_FIELDS,
+                    connector.config.get("updatable_fields"),
+                )
+            )
+            if fields
+            else {}
+        )
         values["System.Title"] = required(title, "title")
         if description is not None:
             values["System.Description"] = description
@@ -427,8 +502,12 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         project: str | None = None,
     ):
         project = self._project(connector, project)
-        if not isinstance(fields, dict) or not fields:
-            raise ValueError("fields is required")
+        fields = allowed_fields(
+            "azure_devops.update_work_item",
+            fields,
+            _WORK_ITEM_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         response, failure = await self._request(
             connector,
             auth,

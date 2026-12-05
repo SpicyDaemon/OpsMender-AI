@@ -917,6 +917,12 @@ async def test_session_runner_wires_one_caller_for_both_sources(app, monkeypatch
     assert fake_session.calls == []  # the native call never touched MCP
     await caller(fake_session, "jira_create_issue", {"summary": "Checkout 500s"})
     assert fake_session.calls == ["jira_create_issue"]
+    # A connector action's target is read before anyone is asked (M1-152):
+    # the session's approval service pins through the same runtime.
+    pin = captured["approval_service"]._pin_action
+    assert pin.__func__ is integration_tools.IntegrationToolRuntime.pin_action
+    unknown = {"tool_name": "jira_create_issue", "tool_parameters": {}}
+    assert await pin(unknown) is unknown
 
 
 async def test_tier0_session_still_routes_mcp_calls_through_the_sandbox(

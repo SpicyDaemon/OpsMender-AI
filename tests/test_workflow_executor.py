@@ -133,8 +133,9 @@ async def test_tier_override_approval_forces_approval_in_tier_zero(tmp_path):
             "step_id": "find",
             "description": "Find the failing pod",
             "tool_name": "find_pod",
+            # One parameter set, the one that runs (M1-152): the request no
+            # longer repeats it under "inputs".
             "tool_parameters": {"incident_id": "inc-123"},
-            "inputs": {"incident_id": "inc-123"},
             "safety_class": "safe",
             "tier_override": "approval",
         }

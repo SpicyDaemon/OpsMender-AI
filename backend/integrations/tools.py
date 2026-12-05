@@ -36,6 +36,7 @@ class IntegrationToolDescriptor:
     capability: IntegrationCapability
     authored_operation: OperationClassification | None = None
     arguments: tuple[IntegrationArgument, ...] = ()
+    kind: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -342,6 +343,7 @@ class IntegrationToolRuntime:
                         capability=capability,
                         authored_operation=authored_operation,
                         arguments=arguments,
+                        kind=connector.kind,
                     )
                 )
         return cls(
@@ -359,6 +361,79 @@ class IntegrationToolRuntime:
         return {
             descriptor.name: descriptor.description for descriptor in self.descriptors
         }
+
+    async def pin_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        """The action an operator is asked about, with its target read
+        (M1-152): the arguments the adapter's reader returns are added to the
+        action's parameters, so the request shows them and the approved call
+        sends them. An action of another tool source, or one this runtime
+        cannot run, is returned as it is: the call refuses it later as it
+        always did.
+
+        Raises ``ApprovalNotAsked`` when the target cannot be read, or when
+        the model gave a value for a pinned argument that is not what the
+        target now holds: nobody is asked, and the gate blocks the action
+        with that reason.
+        """
+        from backend.approvals.service import ApprovalNotAsked
+
+        descriptor = self._by_name.get(str(action.get("tool_name") or ""))
+        parameters = action.get("tool_parameters")
+        if parameters is None:
+            parameters = {}
+        if descriptor is None or not isinstance(parameters, dict):
+            return action
+        name = descriptor.capability.action
+        adapter = get_adapter(descriptor.kind)
+        if adapter is None or not adapter.pins(name):
+            # Nothing to read: the connector and its credentials are not
+            # touched before asking, as before M1-152.
+            return action
+        label = f"{descriptor.kind}.{name}"
+        not_asked = "the approval was not asked"
+        try:
+            async with self._factory() as db:
+                connector = await IntegrationConnectorRepo.get_by_id(
+                    db, self._org_id, descriptor.connector_id
+                )
+        except Exception as exc:  # noqa: BLE001 - blocked, never a crash
+            raise ApprovalNotAsked(
+                f"{label}: the connector could not be loaded to read the "
+                f"action's target ({type(exc).__name__}); {not_asked}"
+            ) from exc
+        if connector is None or not connector.is_enabled:
+            return action
+        problem = adapter.check_arguments(name, parameters, connector)
+        if problem:
+            raise ApprovalNotAsked(
+                f"{label}: the call does not fit the action ({problem}); {not_asked}"
+            )
+        try:
+            auth = IntegrationConnectorRepo.decrypt_auth(connector)
+        except Exception as exc:  # noqa: BLE001 - the cause holds no secret
+            raise ApprovalNotAsked(
+                f"{label}: the connector's credentials could not be read "
+                f"({type(exc).__name__}), so the action's target was not read; "
+                f"{not_asked}"
+            ) from exc
+        result = await adapter.pin(name, connector, auth, parameters)
+        if not result.ok:
+            raise ApprovalNotAsked(
+                f"{label}: its target could not be read ({result.error}); {not_asked}"
+            )
+        if not result.data:
+            return action
+        for key, value in result.data.items():
+            given = parameters.get(key)
+            if given is None or (isinstance(given, str) and not given.strip()):
+                # Left out: the value read is the one asked about.
+                continue
+            if not adapter.same_pin(key, given, value):
+                raise ApprovalNotAsked(
+                    f"{label}: the action names {key} '{str(given)[:80]}', "
+                    f"but the target now reads '{str(value)[:80]}'; {not_asked}"
+                )
+        return {**action, "tool_parameters": {**parameters, **result.data}}
 
     async def call_tool(
         self,

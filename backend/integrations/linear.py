@@ -10,6 +10,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    allowed_fields,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -20,6 +21,22 @@ from backend.integrations.http import (
 )
 from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
+
+
+# What update_issue may change (M1-152): not ``trashed``, its team or its
+# parent, which the label "update" does not say.
+_LINEAR_FIELDS = frozenset(
+    {
+        "title",
+        "description",
+        "priority",
+        "stateId",
+        "assigneeId",
+        "estimate",
+        "dueDate",
+        "labelIds",
+    }
+)
 
 
 class LinearAdapter(IntegrationAdapter):
@@ -214,8 +231,12 @@ class LinearAdapter(IntegrationAdapter):
     async def update_issue(
         self, connector, auth, issue_id: str, fields: dict[str, Any]
     ):
-        if not isinstance(fields, dict) or not fields:
-            raise ValueError("fields is required")
+        fields = allowed_fields(
+            "linear.update_issue",
+            fields,
+            _LINEAR_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         data, failure = await self._graphql(
             connector,
             auth,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import stat
 import sys
 from datetime import datetime, timedelta, timezone
@@ -308,7 +309,8 @@ class TestAttachLogFile:
             assert secret not in text, secret
         # What is left still says what happened.
         assert "postgresql+asyncpg://db:5432/" in text
-        assert "https://hooks.example.com/" in text
+        # The webhook URL is cut after its host: scheme and host stay, the path does not.
+        assert re.search(r"https://hooks\.example\.com/\.\.\.(?!\S)", text)
         assert "[parameters: masked]" in text
         assert "RuntimeError: login failed" in text
         assert "Traceback (most recent call last)" in text

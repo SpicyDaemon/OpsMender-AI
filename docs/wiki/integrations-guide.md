@@ -94,7 +94,19 @@ infrastructure connectors at **Admin → Integrations**.
   list. Custom HTTP probes whatever path you name, so it still passes on
   any answer below 400.
 - **Test** is the operator's: AI sessions are not given the connection
-  test as a tool, so a session cannot change a connector's health.
+  test as a tool. Real calls change health in one way only: when the
+  provider rejects the credential (HTTP 401, or Azure DevOps' sign-in page
+  with HTTP 203) in three calls in a row, the connector reads error and
+  says so; a successful call in between starts the count again. A 403, a
+  404, a rate limit, a timeout, a network error and Atlassian's "scope
+  does not match" do not count. A successful call after that error clears
+  it to untested; an error a **Test** wrote stays until the next Test.
+- Saving another scheme, host or port, kind, sign-in method or other
+  credentials (cleared ones included) makes the connector read untested,
+  with no last error and no check time, until its next **Test**. A
+  rename, a change of path on the same host or a change of settings keeps
+  its health; disabling and enabling it set disabled and configured as
+  before.
 - Disabled connectors are not exposed to incident sessions.
 - Enabled capabilities become internal tools governed by the same Skill Gate,
   safety tier, approval queue, and audit trail as MCP tools. Mutating actions

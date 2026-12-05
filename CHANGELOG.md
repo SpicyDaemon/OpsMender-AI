@@ -90,6 +90,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connector's health now follows its real calls, not only its **Test**.
+  A connector whose calls the provider refused with 401 kept reading
+  healthy until an admin pressed Test, and one moved to another address
+  or given other credentials kept the health of the old ones: a Jenkins
+  connector moved to another port, its credentials entered again, still
+  read healthy. Now, when the provider rejects the credential in three
+  calls in a row (HTTP 401, or Azure DevOps' and Azure Pipelines' sign-in
+  page with HTTP 203), the connector reads error, with the number of calls
+  and the last answer, and says to check the credential and press Test; a
+  successful call in between starts the count again. A 403 (a missing
+  permission), a 404, a rate limit, a timeout, a network error and
+  Atlassian's 401 "scope does not match" say nothing certain about the
+  credential and do not count. A successful call after that error clears
+  it to untested, since the provider took the credential again but only a
+  Test proves the rest; an error a Test wrote stays until the next Test,
+  and a Test starts the count again. A save that changes the connector's
+  scheme, host or port, its kind, its sign-in method or its credentials
+  (clearing them too) makes it read untested, with no last error or check
+  time, until its next Test, in the same save, and the admin audit shows
+  the status and the count before and after. A rename, another path on the
+  same host or other settings keep its health. The count is a new column
+  (`auth_failures`, zero for every existing connector); a healthy
+  connector's successful calls write nothing, a failed health write is
+  logged and leaves the call's result as it was, and calls failing at the
+  same time each count. Ticket sync and the reads made before an approval
+  is asked do not change health yet.
 - A connector's **Test** now proves the credential and what the connector
   is set up for. Before, on test doubles of each provider, several tests
   passed with a wrong credential or a page from a proxy: Ansible read a

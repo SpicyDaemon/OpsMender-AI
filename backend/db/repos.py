@@ -17,7 +17,21 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
-from sqlalchemy import and_, case, delete, func, or_, select, text, update
+from sqlalchemy import (
+    DateTime,
+    String,
+    and_,
+    case,
+    cast,
+    delete,
+    func,
+    literal,
+    null,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.db.models import (
@@ -5228,6 +5242,12 @@ class ReportScheduleRepo:
 
 AUTH_UNSET = object()
 
+# Real calls in a row whose credential the provider rejects before a
+# connector reads error (M1-190). One refusal can be a token rotated while a
+# call was in flight, or a sign-in front door's passing refusal; three
+# separate calls with no success between them is the credential.
+AUTH_FAILURE_LIMIT = 3
+
 
 class IntegrationConnectorRepo:
     @staticmethod
@@ -5377,7 +5397,90 @@ class IntegrationConnectorRepo:
         row.last_error = error
         row.last_checked_at = datetime.now(timezone.utc)
         row.updated_at = datetime.now(timezone.utc)
+        # A Test judges the connector as it is now; real calls count again
+        # from here (M1-190).
+        row.auth_failures = 0
         await db.flush()
+
+    @staticmethod
+    async def reset_health(db: AsyncSession, row: IntegrationConnector) -> None:
+        """Health no longer known: the connector now signs in somewhere else,
+        another way or with other credentials than were tested (M1-190).
+        It reads untested until its next Test; a disabled one stays so."""
+        if row.status != "disabled":
+            row.status = "untested"
+        row.last_error = None
+        row.last_checked_at = None
+        row.auth_failures = 0
+        await db.flush()
+
+    @staticmethod
+    async def note_rejected_credential(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        connector_id: uuid.UUID,
+        reason: str,
+    ) -> None:
+        """Count a real call whose credential the provider rejected; at
+        ``AUTH_FAILURE_LIMIT`` in a row the connector reads error (M1-190).
+
+        One UPDATE that adds to the stored count, so calls failing at the
+        same time each count."""
+        model = IntegrationConnector
+        count = model.auth_failures + 1
+        reached = count >= AUTH_FAILURE_LIMIT
+        cause = " ".join(str(reason or "").split())[:200] or "HTTP 401"
+        message = (
+            literal("The provider rejected the credential in ")
+            + cast(count, String)
+            + literal(
+                f" calls in a row (last: {cause}). Check the credential, "
+                "and press Test once it is fixed."
+            )
+        )
+        now = literal(datetime.now(timezone.utc), DateTime(timezone=True))
+        await db.execute(
+            update(model)
+            .where(
+                model.id == connector_id,
+                model.org_id == org_id,
+                model.is_enabled.is_(True),
+            )
+            .values(
+                auth_failures=count,
+                status=case((reached, literal("error")), else_=model.status),
+                last_error=case((reached, message), else_=model.last_error),
+                last_checked_at=case((reached, now), else_=model.last_checked_at),
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    @staticmethod
+    async def note_accepted_credential(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        connector_id: uuid.UUID,
+    ) -> None:
+        """A real call succeeded: the count starts again (M1-190). An error
+        that rejected calls wrote is cleared to untested, since the provider
+        took the credential again but only a Test proves the rest; an error
+        a Test wrote stays (a Test sets the count to zero)."""
+        model = IntegrationConnector
+        ours = and_(model.auth_failures >= AUTH_FAILURE_LIMIT, model.status == "error")
+        await db.execute(
+            update(model)
+            .where(
+                model.id == connector_id,
+                model.org_id == org_id,
+                model.auth_failures > 0,
+            )
+            .values(
+                auth_failures=0,
+                status=case((ours, literal("untested")), else_=model.status),
+                last_error=case((ours, null()), else_=model.last_error),
+            )
+            .execution_options(synchronize_session=False)
+        )
 
     @staticmethod
     async def delete(

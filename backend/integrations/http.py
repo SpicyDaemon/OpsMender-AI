@@ -38,6 +38,28 @@ def connector_scope(connector: Any, auth: dict[str, Any]) -> Iterator[None]:
         _CONNECTOR.reset(token)
 
 
+# The status of every answer the provider gave to one real call, in order,
+# for the caller that asked to see them (M1-190).
+_ANSWERS: ContextVar[list[int] | None] = ContextVar("integration_answers", default=None)
+
+
+@contextlib.contextmanager
+def provider_answers() -> Iterator[list[int]]:
+    """Collect the HTTP status of each answer to the calls made inside it."""
+    answers: list[int] = []
+    token = _ANSWERS.set(answers)
+    try:
+        yield answers
+    finally:
+        _ANSWERS.reset(token)
+
+
+async def _note_answer(response: httpx.Response) -> None:
+    answers = _ANSWERS.get()
+    if answers is not None:
+        answers.append(response.status_code)
+
+
 def certificate_context(ca_cert: Any) -> ssl.SSLContext:
     """The trust store every connector uses plus one connector's
     certificate authority."""
@@ -372,6 +394,7 @@ def connector_http_client(client: httpx.AsyncClient) -> httpx.AsyncClient:
     client.follow_redirects = False
     client.event_hooks["request"].insert(0, _check_request)
     client.event_hooks["response"].insert(0, _reject_redirect)
+    client.event_hooks["response"].insert(0, _note_answer)
     return client
 
 

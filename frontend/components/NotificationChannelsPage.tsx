@@ -10,7 +10,6 @@ import {
   BotConnectorSection,
   ConfigPageSkeleton,
   PLATFORM_LABELS,
-  Section,
 } from "@/components/config/ConfigSections";
 
 export function NotificationChannelsPage({ embedded = false }: { embedded?: boolean }) {
@@ -90,13 +89,12 @@ function ChannelList() {
   if (channels === null) return <ConfigPageSkeleton />;
 
   return (
-    <Section
-      title="Notification Channels"
-      description="Workspace-level channels you can route your pages to in My Routing."
-    >
-      <p className="text-sm text-fg-secondary">
-        Admin role required to manage notification channels.
-      </p>
+    // The page or tab around it carries the heading; this adds no second one.
+    <div className="space-y-4">
+      <div className="text-sm text-fg-secondary">
+        <p>Workspace-level channels you can route your pages to in My Routing.</p>
+        <p>Admin role required to manage notification channels.</p>
+      </div>
       {channels.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border-subtle bg-bg-elevated px-4 py-6 text-sm text-fg-secondary">
           No notification channels yet. An admin adds them here.
@@ -120,6 +118,6 @@ function ChannelList() {
           ))}
         </ul>
       )}
-    </Section>
+    </div>
   );
 }

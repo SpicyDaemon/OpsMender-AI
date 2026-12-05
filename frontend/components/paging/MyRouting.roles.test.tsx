@@ -161,6 +161,13 @@ describe("Notification Channels sub-tab (M1-189)", () => {
       expect(
         screen.getByText(/Admin role required to manage notification channels/),
       ).toBeTruthy();
+      expect(
+        screen.getByText(
+          "Workspace-level channels you can route your pages to in My Routing.",
+        ),
+      ).toBeTruthy();
+      // The Notifications tab holds the one heading; the view adds none.
+      expect(screen.queryByRole("heading")).toBeNull();
       expect(api.listBotConnectors).not.toHaveBeenCalled();
       expect(api.listBotPlatformSchemas).not.toHaveBeenCalled();
       expect(refused.calls).toEqual([]);
@@ -173,5 +180,8 @@ describe("Notification Channels sub-tab (M1-189)", () => {
     await waitFor(() => expect(api.listBotConnectors).toHaveBeenCalled());
     expect(api.listRoutingChannels).not.toHaveBeenCalled();
     expect(await screen.findByRole("button", { name: /new channel/i })).toBeTruthy();
+    expect(
+      screen.queryByRole("heading", { name: /notification channels/i }),
+    ).toBeNull();
   });
 });

@@ -4396,8 +4396,8 @@ export function BotConnectorSection({
   }
 
   return (
+    // The Notification Channels tab carries the heading.
     <Section
-      title="Notification Channels"
       description="Configure workspace-level communication channels such as Slack, Discord, Email, SMS, Telegram, WhatsApp, Signal, and custom adapters."
     >
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

@@ -130,6 +130,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   below 400 from the path you name, and Argo CD keeps its own test. AI
   sessions are no longer given the connection test as a tool, so only an
   operator's Test changes a connector's health.
+- Azure DevOps, Azure Pipelines and Argo CD now prove the credential
+  outside Test as well. Azure DevOps answers a token it does not accept
+  with its sign-in page and HTTP 203 unless asked for a 401, and only Test
+  asked: a session's `get_file` with an expired token returned the sign-in
+  page as the file, and the other actions failed on reading it. Every
+  Azure DevOps and Azure Pipelines request now asks for a 401, and a 203
+  fails any action as a rejected credential, with the message Test gives,
+  "rejected the credential (... HTTP 203: it answered with its sign-in
+  page)"; an HTML file in a repository, answered 200, is still returned as
+  the file. Argo CD's Test passed a wrong token when the server has
+  anonymous access on, since Argo CD then serves it as the anonymous user;
+  Test now first reads the session's user info and fails as a rejected
+  credential when it says the caller is not logged in. A server with
+  authentication turned off logs nobody in, so its Test now fails. A
+  Kubernetes connector with custom authentication passed Test with headers
+  that carry no credential (Accept, Content-Type, User-Agent, impersonation
+  headers, an authenticating proxy's group and extra headers) where the
+  cluster lets anonymous callers list pods; it now needs another header
+  with a value, such as `Authorization` or the header a proxy in front of
+  the API server checks.
 - An open dashboard keeps working after OpsMender is upgraded. A browser
   that had used the previous version could show "Something went wrong"
   with a `ChunkLoadError` when it next opened a page, and a second load

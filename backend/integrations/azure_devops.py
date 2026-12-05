@@ -22,8 +22,30 @@ from backend.integrations.http import (
     required,
     response_error,
 )
-from backend.integrations.probe import probe, rejected
+from backend.integrations.probe import probe, rejected, sign_in_page
 from backend.integrations.registry import register_adapter
+
+
+#: Sent on every Azure DevOps and Azure Pipelines request: ask for a 401
+#: rather than the sign-in page a token that is not accepted would
+#: otherwise draw (M1-151, M1-191).
+SUPPRESS_SIGN_IN = {"X-TFS-FedAuthRedirect": "Suppress"}
+
+
+def judged(provider: str, response) -> tuple[Any, IntegrationResult | None]:
+    """The ``(response, failure)`` of an Azure DevOps answer.
+
+    A refusal (400 and above) is a failure as for every adapter. A 203 is
+    the sign-in page of a token Azure DevOps did not accept: a rejected
+    credential in every action, never content (M1-191). Only the status is
+    read, so a repository file that is an HTML page, answered 200, is still
+    returned as the file.
+    """
+    if response.status_code >= 400:
+        return None, response_error(provider, response)
+    if response.status_code == 203:
+        return None, sign_in_page(provider)
+    return response, None
 
 
 # What a work item's fields object may set (M1-152). Not System.Tags,
@@ -172,7 +194,7 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         return required(repository or connector.config.get("repository"), "repository")
 
     async def _request(self, connector, auth, method, path, **kwargs):
-        headers = self._headers(connector, auth)
+        headers = {**self._headers(connector, auth), **SUPPRESS_SIGN_IN}
         headers.update(kwargs.pop("headers", {}))
         async with connector_http_client(self._factory()) as client:
             response = await client.request(
@@ -181,22 +203,13 @@ class AzureDevOpsAdapter(IntegrationAdapter):
                 headers=headers,
                 **kwargs,
             )
-        return (
-            (None, response_error("Azure DevOps", response))
-            if response.status_code >= 400
-            else (response, None)
-        )
+        return judged("Azure DevOps", response)
 
     async def test_connection(self, connector, auth):
-        # Ask for a 401 rather than the sign-in page (203) a token that is
-        # not accepted would otherwise draw (M1-151).
-        suppress = {"X-TFS-FedAuthRedirect": "Suppress"}
         project = str(connector.config.get("project") or "").strip()
         failure, proven = await prove_identity(
             "Azure DevOps",
-            self._request(
-                connector, auth, "GET", "/_apis/connectionData", headers=suppress
-            ),
+            self._request(connector, auth, "GET", "/_apis/connectionData"),
             limited=bool(project),
         )
         if failure:
@@ -216,7 +229,6 @@ class AzureDevOpsAdapter(IntegrationAdapter):
                     "GET",
                     f"/_apis/projects/{path_segment(project, 'project')}",
                     params={"api-version": "7.1"},
-                    headers=suppress,
                 ),
                 project,
             )
@@ -244,7 +256,6 @@ class AzureDevOpsAdapter(IntegrationAdapter):
                 "GET",
                 path,
                 params={"api-version": "7.1"},
-                headers=suppress,
             ),
             expect="id",
             scope=scope,

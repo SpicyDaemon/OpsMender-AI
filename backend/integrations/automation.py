@@ -24,7 +24,7 @@ from backend.integrations.http import (
     response_error,
     untrusted_certificate,
 )
-from backend.integrations.probe import probe
+from backend.integrations.probe import probe, rejected
 from backend.integrations.registry import register_adapter
 
 
@@ -374,53 +374,31 @@ class ArgoCDAdapter(IntegrationAdapter):
         have passed a wrong one. The answer has to be Argo CD's own: a page
         from a proxy or from the web interface is not proof of anything
         (M1-145).
+
+        With anonymous access on, Argo CD serves a wrong token as the
+        anonymous user, who may read applications, so the token is proven
+        first on the session's user info: Argo CD answers it whatever the
+        token, and ``loggedIn`` is true only for a token it accepted
+        (M1-191).
         """
+        userinfo, failure = await self._test_read(
+            connector, auth, "/api/v1/session/userinfo", None, None
+        )
+        if failure:
+            return failure
+        if userinfo.get("loggedIn") is not True:
+            return rejected("Argo CD", "its user info says the caller is not logged in")
         application = str(connector.config.get("application") or "").strip()
         path = "/api/v1/applications"
         params: dict[str, Any] | None = {"fields": "items.metadata.name"}
         if application:
             path += f"/{path_segment(application, 'application')}"
             params = None
-        try:
-            async with connector_http_client(self._factory()) as client:
-                response = await client.get(
-                    f"{self._base(connector)}{path}",
-                    headers=self._headers(auth),
-                    params=params,
-                )
-        except httpx.ConnectError as exc:
-            untrusted = untrusted_certificate("Argo CD", exc)
-            if untrusted is None:
-                raise
-            return untrusted
-        status = response.status_code
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
-        if not isinstance(body, dict):
-            # Argo CD answers every API request, refusals included, with a
-            # JSON object.
-            return IntegrationResult.failure(
-                "The base URL does not answer as an Argo CD API server "
-                f"(HTTP {status}, not JSON). Enter the address of argocd-server."
-            )
-        if status >= 400:
-            reason = response_error("Argo CD", response).error
-            if status == 401:
-                return IntegrationResult.failure(
-                    f"Argo CD rejected the token ({reason}). Create a new "
-                    "token and save it in the connector."
-                )
-            if application and status in (403, 404):
-                # Argo CD answers 403 both for an application that does not
-                # exist and for one the token may not read.
-                return IntegrationResult.failure(
-                    "Argo CD accepted the token, but the application "
-                    f"'{application}' was not found or the token may not read "
-                    f"it ({reason})."
-                )
-            return IntegrationResult.failure(reason)
+        body, failure = await self._test_read(
+            connector, auth, path, params, application
+        )
+        if failure:
+            return failure
         if application:
             metadata = body.get("metadata")
             name = metadata.get("name") if isinstance(metadata, dict) else None
@@ -447,6 +425,50 @@ class ArgoCDAdapter(IntegrationAdapter):
                 "visible to it. No default application is set."
             )
         )
+
+    async def _test_read(self, connector, auth, path, params, application):
+        """One read of Test: Argo CD's JSON object, or why there is none."""
+        try:
+            async with connector_http_client(self._factory()) as client:
+                response = await client.get(
+                    f"{self._base(connector)}{path}",
+                    headers=self._headers(auth),
+                    params=params,
+                )
+        except httpx.ConnectError as exc:
+            untrusted = untrusted_certificate("Argo CD", exc)
+            if untrusted is None:
+                raise
+            return None, untrusted
+        status = response.status_code
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            # Argo CD answers every API request, refusals included, with a
+            # JSON object.
+            return None, IntegrationResult.failure(
+                "The base URL does not answer as an Argo CD API server "
+                f"(HTTP {status}, not JSON). Enter the address of argocd-server."
+            )
+        if status >= 400:
+            reason = response_error("Argo CD", response).error
+            if status == 401:
+                return None, IntegrationResult.failure(
+                    f"Argo CD rejected the token ({reason}). Create a new "
+                    "token and save it in the connector."
+                )
+            if application and status in (403, 404):
+                # Argo CD answers 403 both for an application that does not
+                # exist and for one the token may not read.
+                return None, IntegrationResult.failure(
+                    "Argo CD accepted the token, but the application "
+                    f"'{application}' was not found or the token may not read "
+                    f"it ({reason})."
+                )
+            return None, IntegrationResult.failure(reason)
+        return body, None
 
     async def list_applications(self, connector, auth):
         response, failure = await self._request(

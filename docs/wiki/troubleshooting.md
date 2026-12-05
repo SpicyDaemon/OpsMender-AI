@@ -86,3 +86,11 @@ Control characters other than tab and line break are written as escapes, and eve
 **Resolution:**
 - The plan step asks the model for a JSON array of actions, each with a `tool_name`. OpsMender reads the plan only when the answer is nothing but the plan: the array, or one such action on its own, bare or as one Markdown code fence that is the whole answer. Reasoning a model server writes into the answer, opening it with `<think>` and ending at the first `</think>`, is ignored. Any other answer runs nothing, because prose around a plan can quote, offer or withdraw an action, and the summary says the plan could not be read.
 - Small local models drift from the format more often. Try a larger model. Or open **Models**, click **Edit** on the model config the session uses and raise **Max Tokens**. An answer cut off at that limit holds no complete plan.
+
+## 7. A Connector Says It Rejected the Credential
+
+**Symptom:** A connector's **Test**, or one of its actions in a session, fails with "... rejected the credential (...)", naming the provider.
+**Resolution:**
+- **Azure DevOps and Azure Pipelines:** "HTTP 203: it answered with its sign-in page" means Azure DevOps did not accept the token: it has expired, was revoked, or belongs to another organization. Every request asks Azure DevOps for a 401 instead of its sign-in page, and a sign-in page that still comes back fails the action, so a session never reads it as a file. Create a new token and save it in the connector.
+- **Argo CD:** "its user info says the caller is not logged in" means Argo CD did not accept the token and, with anonymous access on, served the request as the anonymous user. Create a new token for the account and save it. A server with authentication turned off logs nobody in, so **Test** fails there too.
+- **Kubernetes with custom authentication:** "Kubernetes needs a credential" means none of the request headers can carry one. Add an `Authorization` header, or the header the proxy in front of the API server checks.

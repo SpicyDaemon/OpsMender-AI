@@ -44,7 +44,16 @@ def _argocd(*, readable=("intg1-bookinfo",)):
             return httpx.Response(200, json={"Version": "v3.6.1"})
         if path == "/api/v1/version":
             return httpx.Response(404, text="404 page not found")
-        if request.headers.get("authorization") != f"Bearer {GOOD}":
+        known = request.headers.get("authorization") == f"Bearer {GOOD}"
+        if path == "/api/v1/session/userinfo":
+            # Answered whatever the token; ``loggedIn`` false is left out
+            # of the JSON (M1-191).
+            if known:
+                return httpx.Response(
+                    200, json={"loggedIn": True, "username": "ops", "iss": "argocd"}
+                )
+            return httpx.Response(200, json={})
+        if not known:
             return httpx.Response(
                 401,
                 json={
@@ -93,7 +102,8 @@ async def test_a_working_scoped_token_passes_on_the_configured_application():
         "Argo CD accepted the token; application 'intg1-bookinfo' is readable."
     )
     assert [str(r.url) for r in requests] == [
-        "https://argocd.example:8081/api/v1/applications/intg1-bookinfo"
+        "https://argocd.example:8081/api/v1/session/userinfo",
+        "https://argocd.example:8081/api/v1/applications/intg1-bookinfo",
     ]
 
 
@@ -105,11 +115,29 @@ async def test_a_bad_token_fails_although_the_version_route_would_answer():
         )
         assert result.ok is False
         assert result.error == (
-            "Argo CD rejected the token (Argo CD HTTP 401: invalid session). "
-            "Create a new token and save it in the connector."
+            "Argo CD rejected the credential (its user info says the caller is "
+            "not logged in). Check it, and the username or email where one is "
+            "needed, and save it again."
         )
     # The token-free version route is never what decides.
-    assert all(r.url.path.startswith("/api/v1/applications") for r in requests)
+    assert all(r.url.path == "/api/v1/session/userinfo" for r in requests)
+
+
+async def test_a_refusal_of_the_user_info_keeps_its_message():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": "invalid session", "code": 16, "message": "invalid session"},
+        )
+
+    adapter, _ = _adapter(handler)
+    result = await adapter.safe_invoke(
+        "test_connection", _connector(application="intg1-bookinfo"), {"token": "wrong"}
+    )
+    assert result.error == (
+        "Argo CD rejected the token (Argo CD HTTP 401: invalid session). "
+        "Create a new token and save it in the connector."
+    )
 
 
 async def test_an_application_the_token_cannot_read_is_named():
@@ -133,7 +161,7 @@ async def test_no_default_application_lists_what_the_token_sees():
         "No default application is set."
     )
     # Names only: the list is not pulled in full for a probe.
-    assert requests[0].url.params["fields"] == "items.metadata.name"
+    assert requests[-1].url.params["fields"] == "items.metadata.name"
 
 
 @pytest.mark.parametrize("config", [{"application": "payments"}, {}])
@@ -169,6 +197,8 @@ async def test_an_answer_that_is_not_argo_cds_is_never_a_token_verdict(config, a
 
 async def test_json_that_is_not_the_application_or_the_list_is_not_healthy():
     async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/session/userinfo":
+            return httpx.Response(200, json={"loggedIn": True, "username": "ops"})
         return httpx.Response(200, json={"status": "ok"})
 
     adapter, _ = _adapter(handler)

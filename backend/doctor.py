@@ -581,8 +581,13 @@ async def check_stored_credentials(
             except ValueError:
                 unreadable.append(f"connector {row.name}")
         for channel in channels:
+            credentials = channel.credentials or {}
             try:
-                for value in (channel.credentials or {}).values():
+                if not isinstance(credentials, dict):
+                    # Not the object every platform stores: nothing in it
+                    # can be read as a credential.
+                    raise ValueError
+                for value in credentials.values():
                     plain(value)
             except ValueError:
                 unreadable.append(f"chat channel {channel.name}")
@@ -606,7 +611,8 @@ async def check_stored_credentials(
             f"{_count(len(unreadable), 'row')} cannot be read with this "
             f"server's secret key: {', '.join(unreadable)}. The key "
             "(OPSMENDER_SECRET_KEY, or OPSMENDER_JWT_SECRET when it is not "
-            "set) changed, or another server saved them: restore the key, "
+            "set) changed, or another server saved them (or, for a chat "
+            "channel, they are not stored as an object): restore the key, "
             "or enter their credentials again.",
         )
     ]

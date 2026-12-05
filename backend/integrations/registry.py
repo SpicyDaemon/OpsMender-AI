@@ -953,11 +953,18 @@ def _api_prefix(value: str) -> str:
     return text
 
 
+def _success_status(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and 200 <= value <= 299:
+        return value
+    raise ValueError("Expected status must be a whole number from 200 to 299.")
+
+
 # Settings with a fixed form, checked on save and again before each call.
 _FORMATS = {
     ("azure_devops", "api_version"): _api_version,
     ("azure_pipelines", "api_version"): _api_version,
     ("ansible", "api_prefix"): _api_prefix,
+    ("custom", "expected_status"): _success_status,
 }
 
 

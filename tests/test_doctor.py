@@ -740,6 +740,45 @@ class TestStoredCredentialsCheck:
         assert "New Jenkins" not in result.detail
         assert "doctor-" not in result.detail
 
+    async def test_a_channel_not_stored_as_an_object_is_named(
+        self, factory, monkeypatch
+    ):
+        import uuid
+
+        from backend.bots.connectors.credentials import seal_credentials
+        from backend.db.models import BotConnector, Organization
+
+        monkeypatch.setenv("OPSMENDER_SECRET_KEY", "doctor-key-before")
+        org_id = uuid.uuid4()
+        async with factory() as db:
+            db.add(Organization(id=org_id, name="Doctor", slug="doctor"))
+            await db.flush()
+            db.add(
+                BotConnector(
+                    org_id=org_id,
+                    name="Odd channel",
+                    platform="slack",
+                    credentials=["not", "an", "object"],
+                    allowed_capabilities=[],
+                )
+            )
+            db.add(
+                BotConnector(
+                    org_id=org_id,
+                    name="Good channel",
+                    platform="slack",
+                    credentials=seal_credentials("slack", {"bot_token": "x"}),
+                    allowed_capabilities=[],
+                )
+            )
+            await db.commit()
+        (result,) = await doctor.check_stored_credentials(factory)
+        assert result.status == "warn"
+        assert result.detail.startswith(
+            "1 row cannot be read with this server's secret key: chat channel "
+            "Odd channel."
+        )
+
     async def test_a_database_error_is_a_warning(self):
         def broken():
             raise RuntimeError("relation does not exist\nLINE 1: SELECT ...")

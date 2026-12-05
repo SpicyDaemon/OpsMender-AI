@@ -53,9 +53,20 @@ infrastructure connectors at **Admin → Integrations**.
   in its configuration and still sends them; the page shows them as a
   stored credential, saving new headers moves them to the encrypted
   credentials, and a change of address is refused until they are entered
-  again or cleared (enter `{}`). An update checks only what it changes, so
-  a connector saved before these rules can still be renamed or disabled.
-  The admin audit records the old and new scheme, host and port.
+  again. With the **Custom headers** sign-in method the headers are the
+  credential, so they must be entered again; with any other sign-in method
+  they may instead be cleared by entering `{}`. Request headers (Custom
+  HTTP's and Kubernetes') must be a JSON object of valid HTTP field
+  names and text values: spaces and line breaks around a value are
+  dropped, a value with a line break, another control character or a
+  character outside ASCII inside it is refused, and `Host`,
+  `Content-Length`, `Transfer-Encoding` and `Connection` cannot be set.
+  An update checks only what it changes, so a connector saved before
+  these rules can still be renamed or disabled. The admin audit records
+  the old and new scheme, host and port.
+- A call whose request the HTTP library refuses to build (a header or a
+  token with a line break inside it, an address it cannot read) fails with
+  a fixed message that never quotes the header, token or address.
 - A connector whose stored credentials this server's secret key
   (`OPSMENDER_SECRET_KEY`, or `OPSMENDER_JWT_SECRET` when it is not set)
   cannot decrypt is marked on the page: "Stored credentials cannot be

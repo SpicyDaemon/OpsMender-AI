@@ -12,6 +12,49 @@ from typing import Any, Literal
 
 from backend.db.models import IntegrationConnector
 
+INVALID_HEADER = (
+    "A request header name or value is not valid, for example a line break "
+    "in a token or a header. Check the connector's credentials and save "
+    "them again."
+)
+INVALID_ADDRESS = (
+    "The request address is not valid. Check the connector's base URL and "
+    "the action's arguments."
+)
+
+
+def failure_text(exc: BaseException) -> str:
+    """What a failed call says in its result, the connector's last error
+    and the audit (M1-193).
+
+    The HTTP library's errors about the request it was asked to build quote
+    the header or address it refused, which can hold a credential (a token
+    with a stray line break gave "Illegal header value b'...'"). Those, also
+    when another exception wraps them, become a fixed message.
+    """
+    import h11
+    import httpcore
+    import httpx
+
+    cause: BaseException | None = exc
+    for _ in range(8):
+        if cause is None:
+            break
+        if isinstance(
+            cause,
+            (
+                httpx.LocalProtocolError,
+                httpcore.LocalProtocolError,
+                h11.LocalProtocolError,
+                UnicodeEncodeError,
+            ),
+        ):
+            return INVALID_HEADER
+        if isinstance(cause, httpx.InvalidURL):
+            return INVALID_ADDRESS
+        cause = cause.__cause__ or cause.__context__
+    return str(exc) or type(exc).__name__
+
 
 IntegrationFieldKind = Literal[
     "text",
@@ -457,7 +500,7 @@ class IntegrationAdapter(abc.ABC):
                 connector, auth, **self._call_arguments(action, parameters, connector)
             )
         except Exception as exc:  # noqa: BLE001 - reported, never asked
-            return IntegrationResult.failure(str(exc) or type(exc).__name__)
+            return IntegrationResult.failure(failure_text(exc))
         if not isinstance(result, IntegrationResult):
             return IntegrationResult.failure(
                 f"{self.kind}.{action} could not read its target"
@@ -474,7 +517,7 @@ class IntegrationAdapter(abc.ABC):
         try:
             result = await self.invoke(action, connector, auth, parameters or {})
         except Exception as exc:  # noqa: BLE001
-            return IntegrationResult.failure(str(exc))
+            return IntegrationResult.failure(failure_text(exc))
         if not isinstance(result, IntegrationResult):
             return IntegrationResult.failure(
                 f"{self.kind}.{action} returned an invalid result"

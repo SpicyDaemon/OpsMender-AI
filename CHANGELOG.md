@@ -820,12 +820,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the other credentials and shown only as set; headers sent as a setting
   are stored there, and the API no longer returns header values. An older
   connector keeps sending the headers in its settings until new ones are
-  saved, which moves them; the encrypted ones win when both exist. Test
+  saved, which moves them; the encrypted ones win when both exist.
+  Request headers (Custom HTTP's and Kubernetes') must be valid HTTP
+  fields: spaces and line breaks around a value are dropped, a value with
+  a line break, another control character or a character outside ASCII
+  inside it is refused without quoting it, and `Host`, `Content-Length`,
+  `Transfer-Encoding` and `Connection` cannot be set. A call the HTTP
+  library refuses to build (an older header or a token with a stray line
+  break, an address it cannot read), for every kind, now fails with a
+  fixed message instead of the library's error, which quoted the header
+  value into the Test result and the connector's last error. Test
   and its failures name the server as scheme, host and port, not the
   path or query, which can hold a token. Test can be told what to expect:
-  a status from 200 to 299, a text the answer contains or a key its JSON
-  object has, so a sign-in page answering 200 fails; without a text or
-  key it says only the status was checked. A Google service account's
+  a status from 200 to 299 (checked on save), a text the answer contains
+  or a key its JSON object has, so a sign-in page answering 200 fails;
+  without a text or key it says only the status was checked. A Google service account's
   token URI is stored without the spaces around it, so sign-in no longer
   fails on them. A SOCKS outbound proxy (`ALL_PROXY=socks5://...`) is
   refused before each connector call with a message that names it and

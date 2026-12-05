@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -438,6 +439,62 @@ def api_base(address: str, suffix: str, marker: str | None = None) -> str:
     if path.endswith(suffix + "/") or (marker and marker in path):
         return root
     return root + suffix
+
+
+# An HTTP field name (RFC 9110 token characters).
+_FIELD_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Headers that decide where or how a request is read, which OpsMender sets
+# itself: none is a credential.
+_RESERVED_HEADERS = frozenset(
+    {"host", "content-length", "transfer-encoding", "connection"}
+)
+
+
+def checked_headers(value: Any, label: str = "Request headers") -> dict[str, str]:
+    """A headers credential as a JSON object of valid HTTP fields (M1-193),
+    or a ValueError that never quotes a value, nor a name that is not a
+    valid field name.
+
+    Spaces and line breaks around a value are dropped: a pasted token with
+    a trailing newline is the common case. One left inside a value, any
+    other control character or a character outside ASCII is refused: the
+    HTTP library refuses it too, and its error quotes the value.
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else {}
+        except ValueError:
+            value = None
+    if not isinstance(value, dict) or not all(
+        isinstance(name, str)
+        and isinstance(item, (str, int, float))
+        and not isinstance(item, bool)
+        for name, item in value.items()
+    ):
+        raise ValueError(
+            f"{label} must be a JSON object of header names and text values, "
+            'such as {"X-Service-Token":"..."}.'
+        )
+    headers: dict[str, str] = {}
+    for raw_name, item in value.items():
+        name = raw_name.strip()
+        if not _FIELD_NAME.fullmatch(name):
+            raise ValueError(
+                f"{label}: a header name is not a valid HTTP field name "
+                "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces)."
+            )
+        if name.lower() in _RESERVED_HEADERS:
+            raise ValueError(
+                f"{label}: {name} cannot be set; OpsMender sets it for each request."
+            )
+        text = str(item).strip()
+        if any((ord(char) < 32 and char != "\t") or ord(char) > 126 for char in text):
+            raise ValueError(
+                f"{label}: the value of {name} holds a line break, another "
+                "control character or a character outside ASCII."
+            )
+        headers[name] = text
+    return headers
 
 
 def required(value: Any, name: str) -> str:

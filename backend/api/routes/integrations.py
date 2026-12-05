@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 import uuid
 
@@ -38,7 +37,7 @@ from backend.integrations.addresses import (
     normalize_base_url,
 )
 from backend.integrations.base import IntegrationFieldSpec
-from backend.integrations.http import certificate_context
+from backend.integrations.http import certificate_context, checked_headers
 from backend.integrations.registry import (
     base_url_metadata,
     coerce_config,
@@ -150,6 +149,7 @@ def _validate_body(
     try:
         if body.kind == "custom":
             _headers_to_credentials(body)
+        _check_headers(body)
         config = coerce_config(body.kind, body.config, stored)
         base_url = str(body.base_url or "").strip() or None
         unchanged = (
@@ -195,38 +195,36 @@ def _validate_body(
 
 def _headers_to_credentials(body: IntegrationConnectorUpsert) -> None:
     """Custom HTTP request headers are credentials (M1-193): headers sent as
-    a setting, as they were saved before, go to the encrypted credentials,
-    and every value is checked to be a JSON object of header values."""
+    a setting, as they were saved before, go to the encrypted credentials."""
     config = dict(body.config)
     legacy = config.pop("headers", None)
     auth = dict(body.auth or {})
     if legacy not in (None, "", {}) and "headers" not in auth and not body.clear_auth:
         auth["headers"] = legacy
-    if auth.get("headers") is not None:
-        auth["headers"] = _headers_object(auth["headers"])
     body.config = config
     if auth or body.auth is not None:
         body.auth = auth
 
 
-def _headers_object(value: object) -> dict[str, str]:
-    if isinstance(value, str):
-        try:
-            value = json.loads(value) if value.strip() else {}
-        except ValueError:
-            value = None
-    if not isinstance(value, dict) or not all(
-        isinstance(name, str)
-        and name.strip()
-        and isinstance(item, (str, int, float))
-        and not isinstance(item, bool)
-        for name, item in value.items()
-    ):
-        raise ValueError(
-            "Request headers must be a JSON object of header names and text "
-            'values, such as {"X-Service-Token":"..."}.'
-        )
-    return {name.strip(): str(item) for name, item in value.items()}
+def _check_headers(body: IntegrationConnectorUpsert) -> None:
+    """A kind's request headers credential (Custom HTTP, Kubernetes) must be
+    a JSON object of valid HTTP fields, so a value cannot carry a line break
+    into a request, or into the HTTP library's error and from there into
+    the connector's last error (M1-193)."""
+    if (body.auth or {}).get("headers") is None:
+        return
+    # Any sign-in method: an adapter reads the headers it is given.
+    header_field = next(
+        (
+            field
+            for fields in credential_fields_by_auth(body.kind).values()
+            for field in fields
+            if field.name == "headers"
+        ),
+        None,
+    )
+    if header_field is not None:
+        body.auth["headers"] = checked_headers(body.auth["headers"], header_field.label)
 
 
 def _move(

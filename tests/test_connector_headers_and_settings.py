@@ -15,6 +15,9 @@ Ansible controller's API path (IA-13) were fixed.
 
 from __future__ import annotations
 
+import contextlib
+import socket
+import threading
 import urllib.request
 import uuid
 from types import SimpleNamespace
@@ -144,8 +147,8 @@ async def test_the_adapter_sends_the_encrypted_headers_first():
 
 @pytest.mark.parametrize(
     "headers",
-    [["X-Token", SECRET], {"X-Token": {"nested": True}}, "not json", {"": "x"}],
-    ids=["list", "nested", "text", "blank-name"],
+    [["X-Token", SECRET], {"X-Token": {"nested": True}}, "not json"],
+    ids=["list", "nested", "text"],
 )
 async def test_request_headers_must_be_an_object_of_values(
     client, auth_headers, headers
@@ -155,6 +158,207 @@ async def test_request_headers_must_be_an_object_of_values(
     )
     assert response.status_code == 400
     assert response.json()["detail"].startswith("Request headers must be a JSON object")
+
+
+# Review of 131e8dc5: a header the HTTP library refuses must not reach a
+# result, the last error or the list through the library's error text.
+
+HEADER_SECRET = "ENC-HDR-SECRET"
+
+
+@pytest.mark.parametrize(
+    "kind, auth_type, headers, detail",
+    [
+        (
+            "custom",
+            "custom",
+            {"X-Service-Token": f"{HEADER_SECRET}\ninjected: 1"},
+            "Request headers: the value of X-Service-Token holds a line break, "
+            "another control character or a character outside ASCII.",
+        ),
+        (
+            "custom",
+            "pat",
+            {"X-Service-Token": f"{HEADER_SECRET}\x00"},
+            "Request headers: the value of X-Service-Token holds a line break, "
+            "another control character or a character outside ASCII.",
+        ),
+        (
+            "custom",
+            "custom",
+            {f"X-{HEADER_SECRET} Token": "x"},
+            "Request headers: a header name is not a valid HTTP field name "
+            "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces).",
+        ),
+        (
+            "custom",
+            "custom",
+            {f"X-{HEADER_SECRET}\nToken": "x"},
+            "Request headers: a header name is not a valid HTTP field name "
+            "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces).",
+        ),
+        (
+            "custom",
+            "custom",
+            {"Host": "elsewhere.example.test"},
+            "Request headers: Host cannot be set; OpsMender sets it for each request.",
+        ),
+        (
+            "kubernetes",
+            "custom",
+            {"Authorization": f"Bearer {HEADER_SECRET}\r\nX-Other: 1"},
+            "Request headers: the value of Authorization holds a line break, "
+            "another control character or a character outside ASCII.",
+        ),
+    ],
+    ids=["custom-lf", "custom-nul", "name-space", "name-lf", "host", "kubernetes"],
+)
+async def test_a_header_http_refuses_is_refused_on_save_without_its_value(
+    client, auth_headers, kind, auth_type, headers, detail
+):
+    response = await client.post(
+        "/integrations",
+        headers=auth_headers,
+        json={
+            "kind": kind,
+            "name": f"{kind} {auth_type}",
+            "base_url": "https://status.example.test",
+            "auth_type": auth_type,
+            "auth": {"token": TOKEN, "headers": headers},
+            "config": {},
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == detail
+    assert HEADER_SECRET not in response.text
+
+
+async def test_spaces_and_line_breaks_around_a_header_value_are_dropped(
+    app, client, auth_headers
+):
+    created = await client.post(
+        "/integrations",
+        headers=auth_headers,
+        json=_body(auth={"headers": {" X-Service-Token ": f"  {HEADER_SECRET}\r\n"}}),
+    )
+    assert created.status_code == 201, created.text
+    row = await _row(app, created.json()["id"])
+    assert IntegrationConnectorRepo.decrypt_auth(row)["headers"] == {
+        "X-Service-Token": HEADER_SECRET
+    }
+
+
+@contextlib.contextmanager
+def _loopback():
+    """A server on 127.0.0.1 that answers every request with JSON."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+
+    def serve():
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            with connection:
+                connection.recv(65536)
+                connection.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b'Content-Length: 15\r\n\r\n{"status":"ok"}'
+                )
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        yield listener.getsockname()[1]
+    finally:
+        listener.close()
+
+
+def _direct(monkeypatch):
+    monkeypatch.setenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", "true")
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setattr(urllib.request, "getproxies", dict)
+
+
+async def _test_and_list(client, auth_headers, connector_id):
+    tested = await client.post(
+        f"/integrations/{connector_id}/test", headers=auth_headers
+    )
+    listed = await client.get("/integrations", headers=auth_headers)
+    return tested, listed
+
+
+async def test_a_stored_header_http_refuses_fails_test_with_a_fixed_message(
+    app, client, auth_headers, monkeypatch
+):
+    _direct(monkeypatch)
+    with _loopback() as port:
+        connector_id = await _legacy(
+            app,
+            base_url=f"http://127.0.0.1:{port}",
+            config={"headers": {"X-Service-Token": f"{HEADER_SECRET}\n"}},
+        )
+        tested, listed = await _test_and_list(client, auth_headers, connector_id)
+    assert tested.json()["success"] is False
+    assert tested.json()["detail"] == (
+        "A request header name or value is not valid, for example a line "
+        "break in a token or a header. Check the connector's credentials and "
+        "save them again."
+    )
+    assert HEADER_SECRET not in tested.text
+    assert HEADER_SECRET not in listed.text
+    row = await _row(app, connector_id)
+    assert HEADER_SECRET not in (row.last_error or "")
+
+
+async def test_a_token_with_a_stray_line_break_fails_with_a_fixed_message(
+    app, client, auth_headers, monkeypatch
+):
+    _direct(monkeypatch)
+    with _loopback() as port:
+        connector_id = await _legacy(
+            app,
+            kind="ansible",
+            name="Ansible",
+            base_url=f"http://127.0.0.1:{port}",
+            auth_type="pat",
+            auth={"token": f"{HEADER_SECRET}\n"},
+            config={},
+        )
+        tested, listed = await _test_and_list(client, auth_headers, connector_id)
+    assert tested.json()["success"] is False
+    assert tested.json()["detail"].startswith("A request header name or value")
+    assert HEADER_SECRET not in tested.text
+    assert HEADER_SECRET not in listed.text
+
+
+async def test_an_expected_status_outside_2xx_is_refused_on_save(client, auth_headers):
+    for value in (99999, 302, "204.5"):
+        response = await client.post(
+            "/integrations",
+            headers=auth_headers,
+            json=_body(
+                auth={"headers": {"X-Service-Token": "x"}},
+                config={"expected_status": value},
+            ),
+        )
+        assert response.status_code == 400, value
+        assert response.json()["detail"] == (
+            "Expected status must be a whole number from 200 to 299."
+        )
+    saved = await client.post(
+        "/integrations",
+        headers=auth_headers,
+        json=_body(
+            auth={"headers": {"X-Service-Token": "x"}},
+            config={"expected_status": "204"},
+        ),
+    )
+    assert saved.status_code == 201, saved.text
+    assert saved.json()["config"]["expected_status"] == 204
 
 
 async def test_a_legacy_row_shows_its_headers_as_a_credential_and_keeps_them(

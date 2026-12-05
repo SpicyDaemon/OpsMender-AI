@@ -41,6 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Paging > Services no longer asks for an admin's lists when an operator
+  opens it. Each visit asked twice for the saved integrations and the
+  integration kinds, which only an admin may read: both answered 403
+  Forbidden, the page showed the services as before, and the browser logged
+  four failed requests. The panel asked for them, and for the MCP servers
+  and the model configs, only for the choices in the service form, which
+  only an admin can open. An admin's panel now asks for those four lists
+  once when it opens, and anyone else's asks for none of them. The
+  incidents and users that fill the table are asked for once when the panel
+  opens too, where each visit asked for them twice and a save asked again.
+  The My routing tab still asks every role for the chat connectors, which
+  only an admin may list, so an operator still gets a 403 there.
 - The sidebar's Approvals badge shows how many requests wait for an
   approver, up to 9, and 9+ above that. It said 1 whenever anything was
   pending: it asks the approvals list for one pending request and reads

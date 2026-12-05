@@ -36,6 +36,7 @@ class IntegrationToolDescriptor:
     capability: IntegrationCapability
     authored_operation: OperationClassification | None = None
     arguments: tuple[IntegrationArgument, ...] = ()
+    kind: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -338,6 +339,7 @@ class IntegrationToolRuntime:
                         capability=capability,
                         authored_operation=authored_operation,
                         arguments=arguments,
+                        kind=connector.kind,
                     )
                 )
         return cls(
@@ -377,34 +379,52 @@ class IntegrationToolRuntime:
             parameters = {}
         if descriptor is None or not isinstance(parameters, dict):
             return action
-        async with self._factory() as db:
-            connector = await IntegrationConnectorRepo.get_by_id(
-                db, self._org_id, descriptor.connector_id
-            )
-        adapter = get_adapter(connector.kind) if connector is not None else None
-        if connector is None or not connector.is_enabled or adapter is None:
+        name = descriptor.capability.action
+        adapter = get_adapter(descriptor.kind)
+        if adapter is None or not adapter.pins(name):
+            # Nothing to read: the connector and its credentials are not
+            # touched before asking, as before M1-152.
             return action
-        label = f"{connector.kind}.{descriptor.capability.action}"
-        result = await adapter.pin(
-            descriptor.capability.action,
-            connector,
-            IntegrationConnectorRepo.decrypt_auth(connector),
-            parameters,
-        )
+        label = f"{descriptor.kind}.{name}"
+        not_asked = "the approval was not asked"
+        try:
+            async with self._factory() as db:
+                connector = await IntegrationConnectorRepo.get_by_id(
+                    db, self._org_id, descriptor.connector_id
+                )
+        except Exception as exc:  # noqa: BLE001 - blocked, never a crash
+            raise ApprovalNotAsked(
+                f"{label}: the connector could not be loaded to read the "
+                f"action's target ({type(exc).__name__}); {not_asked}"
+            ) from exc
+        if connector is None or not connector.is_enabled:
+            return action
+        problem = adapter.check_arguments(name, parameters, connector)
+        if problem:
+            raise ApprovalNotAsked(
+                f"{label}: the call does not fit the action ({problem}); {not_asked}"
+            )
+        try:
+            auth = IntegrationConnectorRepo.decrypt_auth(connector)
+        except Exception as exc:  # noqa: BLE001 - the cause holds no secret
+            raise ApprovalNotAsked(
+                f"{label}: the connector's credentials could not be read "
+                f"({type(exc).__name__}), so the action's target was not read; "
+                f"{not_asked}"
+            ) from exc
+        result = await adapter.pin(name, connector, auth, parameters)
         if not result.ok:
             raise ApprovalNotAsked(
-                f"{label}: its target could not be read ({result.error}); "
-                "the approval was not asked"
+                f"{label}: its target could not be read ({result.error}); {not_asked}"
             )
         if not result.data:
             return action
-        for name, value in result.data.items():
-            given = parameters.get(name)
-            if given is not None and str(given) != str(value):
+        for key, value in result.data.items():
+            given = parameters.get(key)
+            if given is not None and not adapter.same_pin(key, given, value):
                 raise ApprovalNotAsked(
-                    f"{label}: the action names {name} '{str(given)[:80]}', "
-                    f"but the target now reads '{str(value)[:80]}'; the "
-                    "approval was not asked"
+                    f"{label}: the action names {key} '{str(given)[:80]}', "
+                    f"but the target now reads '{str(value)[:80]}'; {not_asked}"
                 )
         return {**action, "tool_parameters": {**parameters, **result.data}}
 

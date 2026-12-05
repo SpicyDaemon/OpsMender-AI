@@ -59,31 +59,49 @@ approved call sends exactly it:
 - A merge (GitHub, GitLab, Gitea, Bitbucket, Azure DevOps) carries the pull
   request's head commit. A commit pushed after the approval stops the merge:
   GitHub, GitLab and Gitea refuse it themselves; for Bitbucket and Azure
-  DevOps the connector reads the head again just before merging.
+  DevOps the connector reads the head again just before merging, and
+  Bitbucket Data Center also receives the pull request's version.
 - `delete_pod` carries the pod's UID, and Kubernetes refuses to delete a new
-  pod that has since taken the name. A pod that no ReplicaSet, StatefulSet,
-  DaemonSet or ReplicationController owns (a bare pod, a Job's pod) is not
-  put to anyone: deleting it removes it for good.
+  pod that has since taken the name. A pod with no controller, or a Job's
+  pod, is not put to anyone: deleting it removes it for good. A pod owned
+  by a ReplicaSet, StatefulSet, DaemonSet or ReplicationController can be
+  deleted. For any other owner (an operator's own kind, such as a database
+  cluster) OpsMender does not know whether the owner replaces the pod, so
+  it is refused until an admin lists that kind, comma-separated, under the
+  connector's **Owners that replace their pods**.
 - A Terraform apply carries the run's workspace. A run of a workspace outside
   the connector's organization, or one that cannot be applied, is not put to
   anyone, and the run is read again before the apply.
+- An Ansible launch reads which fields the job template prompts for. A
+  launch with a `limit`, `inventory`, `job_tags` or `extra_vars` the
+  template would ignore is not put to anyone, and the check runs again
+  before the launch.
 
-If the target cannot be read, nobody is asked and the action is recorded as
-blocked with the reason. Such an action never runs without the value read
-for its approval.
+If the target cannot be read (the provider refuses, or the connector's
+credentials cannot be decrypted), nobody is asked about that action and it
+is recorded as blocked with the reason; the rest of the plan goes on. Such
+an action never runs without the value read for its approval. A workflow
+step's request shows one set of parameters, the one that runs.
 
 Actions that reach people outside the team are destructive, always ask an
 operator, and are quiet by default: a Statuspage incident notifies
-subscribers only with `deliver_notifications` set to true, and a Zendesk or
-Freshservice `comment_ticket` is a private note. A public comment is its own
-action, `public_comment_ticket`. CI triggers and Kubernetes remediation also
-always ask.
+subscribers only with `deliver_notifications` set to true, a Zendesk or
+Freshservice `comment_ticket` is a private note and a public comment is its
+own action, `public_comment_ticket`. A Freshservice `create_ticket` names
+its requester by email, so it is in the same class. A Jira comment is sent
+as internal: on a Jira Service Management request it does not reach the
+customer.
 
-An update that takes a `fields` object changes only the fields its kind
-allows, and names them when it refuses: Zendesk and Freshservice tickets
-(status, priority, subject, assignment; not a comment or the tags), Asana
-tasks, Linear issues (not `trashed`, the team or the parent) and ServiceNow
-records (not `comments`, which the caller sees).
+An update that takes a `fields` object changes only the standard fields of
+its kind, and names them when it refuses: Zendesk and Freshservice tickets
+(status, priority, type, category, assignment, custom fields; not a
+comment, the requester or the tags), Asana tasks, Linear issues (not
+`trashed`, the team or the parent), ServiceNow records on create and update
+(state, hold reason, category, configuration item, assignment, work notes
+and the like; not `comments`, which the caller sees) and Azure DevOps work
+items (not `System.Tags`). An admin lets a connector change more, such as an
+instance's mandatory custom fields or another table's columns, by listing
+the field names, comma-separated, under **Additional updatable fields**.
 
 ### Using integrations without an MCP server
 
@@ -274,8 +292,9 @@ credential object as `ca_cert`. Common config:
 
 Read capabilities cover pods, recent logs, events, and deployments. Deployment
 rollout restart and pod deletion are mutating tools: they are blocked in Tier 0
-and Tier 2, and always require Operator Approval in Tier 1. Pod deletion reads
-the pod first and is refused for a pod that no controller replaces.
+and Tier 2, and require Operator Approval in Tier 1. Pod deletion reads the pod
+first; see [What an approval shows is what runs](#what-an-approval-shows-is-what-runs)
+for the pods it refuses and the **Owners that replace their pods** setting.
 
 This connector needs no MCP server. OpsMender does not ship or recommend a
 Kubernetes MCP package: an earlier example named one that the npm registry

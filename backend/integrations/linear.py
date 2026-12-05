@@ -193,7 +193,12 @@ class LinearAdapter(IntegrationAdapter):
     async def update_issue(
         self, connector, auth, issue_id: str, fields: dict[str, Any]
     ):
-        fields = allowed_fields("linear.update_issue", fields, _LINEAR_FIELDS)
+        fields = allowed_fields(
+            "linear.update_issue",
+            fields,
+            _LINEAR_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         data, failure = await self._graphql(
             connector,
             auth,

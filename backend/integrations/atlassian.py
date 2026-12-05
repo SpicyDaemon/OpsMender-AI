@@ -351,23 +351,43 @@ class BitbucketAdapter(IntegrationAdapter):
         )
         if not source_commit:
             return unpinned("bitbucket.merge_pull_request", "source commit")
-        # Bitbucket's merge call takes no expected commit, so the source
-        # commit is read again just before the merge: a commit pushed after
-        # the approval stops it here. A push in the moment between this read
-        # and the merge is not caught.
-        current, failure = await self._source_commit(connector, auth, path)
+        # The source commit is read again just before the merge: a commit
+        # pushed after the approval stops it here. Bitbucket Cloud's merge
+        # call takes no expected commit, so a push in the moment between this
+        # read and the merge is not caught there. Data Center's merge takes
+        # the pull request's version from the same read and refuses (409)
+        # once the pull request changed.
+        current, version, failure = await self._source_commit(connector, auth, path)
         if failure:
             return failure
-        if current != source_commit:
+        if not self.same_pin("source_commit", source_commit, current):
             return IntegrationResult.failure(
                 f"The pull request's source commit is now {current[:40]}, not "
                 f"{source_commit[:40]} as approved; it was not merged. Ask "
                 "for the merge again."
             )
+        params = None
+        if self._edition(connector) != "cloud":
+            params = {"version": version}
         response, failure = await self._request(
-            connector, auth, "POST", f"{path}/merge"
+            connector, auth, "POST", f"{path}/merge", params=params
         )
         return failure or IntegrationResult.success(merge=response.json())
+
+    def same_pin(self, name, given, read):
+        # Bitbucket Cloud shows a commit by a 12-character hash; the same
+        # commit's full hash names it too.
+        if name != "source_commit":
+            return super().same_pin(name, given, read)
+        given, read = str(given).strip().lower(), str(read).strip().lower()
+        if given == read:
+            return True
+        shorter = min(len(given), len(read))
+        return (
+            shorter >= 7
+            and all(c in "0123456789abcdef" for c in given + read)
+            and given[:shorter] == read[:shorter]
+        )
 
     async def pin_merge_pull_request(
         self,
@@ -384,7 +404,7 @@ class BitbucketAdapter(IntegrationAdapter):
         path = self._pull_request_path(
             connector, pull_request_id, workspace, project, repo
         )
-        current, failure = await self._source_commit(connector, auth, path)
+        current, _, failure = await self._source_commit(connector, auth, path)
         return failure or IntegrationResult.success(source_commit=current)
 
     def _pull_request_path(self, connector, pull_request_id, workspace, project, repo):
@@ -398,15 +418,23 @@ class BitbucketAdapter(IntegrationAdapter):
         )
 
     async def _source_commit(self, connector, auth, path):
+        """The pull request's source commit and, on Data Center, its
+        version."""
         response, failure = await self._request(connector, auth, "GET", path)
         if failure:
-            return None, failure
+            return None, None, failure
         body = response.json()
         if self._edition(connector) == "cloud":
             commit = ((body.get("source") or {}).get("commit") or {}).get("hash")
-        else:
-            commit = (body.get("fromRef") or {}).get("latestCommit")
-        return required(commit, "source commit"), None
+            return required(commit, "source commit"), None, None
+        commit = (body.get("fromRef") or {}).get("latestCommit")
+        version = body.get("version")
+        if not isinstance(version, int) or isinstance(version, bool):
+            raise ValueError("the pull request's version is required")
+        return required(commit, "source commit"), version, None
+
+
+_INTERNAL_COMMENT = {"key": "sd.public.comment", "value": {"internal": True}}
 
 
 def _adf(text: str) -> dict[str, Any]:
@@ -544,7 +572,11 @@ class JiraAdapter(IntegrationAdapter):
             auth,
             "POST",
             f"/issue/{_issue_key(issue_key)}/comment",
-            json={"body": value},
+            # On a Jira Service Management request a comment without this
+            # property is public and emails the customer; with it the
+            # comment is internal (M1-152). Other projects keep it as an
+            # ordinary comment property.
+            json={"body": value, "properties": [_INTERNAL_COMMENT]},
         )
         return failure or IntegrationResult.success(comment=response.json())
 

@@ -47,9 +47,18 @@ def _zendesk_headers(
 
 
 # What update_ticket may change (M1-152). Not a comment (a public one emails
-# the requester), not tags (the list is replaced), not the requester.
+# the requester), not tags (the list is replaced), not the requester. An
+# admin allows more in the connector's Additional updatable fields.
 _ZENDESK_FIELDS = frozenset(
-    {"status", "priority", "type", "subject", "assignee_id", "group_id"}
+    {
+        "status",
+        "priority",
+        "type",
+        "subject",
+        "assignee_id",
+        "group_id",
+        "custom_fields",
+    }
 )
 
 
@@ -192,7 +201,12 @@ class ZendeskAdapter(IntegrationAdapter):
     ):
         base = _zendesk_base(connector)
         tid = numeric_id(ticket_id, "ticket_id")
-        fields = allowed_fields("zendesk.update_ticket", fields, _ZENDESK_FIELDS)
+        fields = allowed_fields(
+            "zendesk.update_ticket",
+            fields,
+            _ZENDESK_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         async with connector_http_client(self._factory()) as client:
             r = await client.put(
                 f"{base}/api/v2/tickets/{tid}.json",
@@ -262,9 +276,25 @@ def _freshservice_headers(
 
 _FS_PRIORITY = {"low": 1, "medium": 2, "high": 3, "urgent": 4}
 # What update_ticket may change (M1-152): not the description or the
-# requester, which the requester sees or receives.
+# requester, which the requester sees or receives, and not tags, which an
+# update replaces as Zendesk's do. An admin allows more in the connector's
+# Additional updatable fields.
 _FRESHSERVICE_FIELDS = frozenset(
-    {"status", "priority", "urgency", "impact", "subject", "group_id", "responder_id"}
+    {
+        "status",
+        "priority",
+        "urgency",
+        "impact",
+        "subject",
+        "group_id",
+        "responder_id",
+        "department_id",
+        "type",
+        "category",
+        "sub_category",
+        "item_category",
+        "custom_fields",
+    }
 )
 
 
@@ -280,11 +310,17 @@ class FreshserviceAdapter(IntegrationAdapter):
             "list_tickets",
             "List tickets.",
         ),
+        # The requester is the email the call names: Freshservice adds an
+        # unknown one as a contact, and its notification rules may email
+        # them (M1-152). Destructive and always asked.
         IntegrationCapability(
             "create_ticket",
-            "Create a ticket.",
-            classification="caution",
+            "Create a ticket for the requester email given; the requester "
+            "may be emailed.",
+            classification="destructive",
             mutating=True,
+            always_requires_approval=True,
+            customer_facing=True,
         ),
         IntegrationCapability(
             "update_ticket",
@@ -405,7 +441,10 @@ class FreshserviceAdapter(IntegrationAdapter):
         base = _freshservice_base(connector)
         tid = numeric_id(ticket_id, "ticket_id")
         fields = allowed_fields(
-            "freshservice.update_ticket", fields, _FRESHSERVICE_FIELDS
+            "freshservice.update_ticket",
+            fields,
+            _FRESHSERVICE_FIELDS,
+            connector.config.get("updatable_fields"),
         )
         async with connector_http_client(self._factory()) as client:
             r = await client.put(
@@ -470,7 +509,16 @@ def _asana_headers(
 # What update_task may change (M1-152): not its projects, its followers or
 # its parent.
 _ASANA_FIELDS = frozenset(
-    {"name", "notes", "completed", "assignee", "due_on", "due_at"}
+    {
+        "name",
+        "notes",
+        "completed",
+        "assignee",
+        "due_on",
+        "due_at",
+        "start_on",
+        "custom_fields",
+    }
 )
 
 
@@ -599,7 +647,12 @@ class AsanaAdapter(IntegrationAdapter):
     async def update_task(self, connector, auth, task_id: str, fields: dict[str, Any]):
         base = _asana_base(connector)
         tid = numeric_id(task_id, "task_id")
-        fields = allowed_fields("asana.update_task", fields, _ASANA_FIELDS)
+        fields = allowed_fields(
+            "asana.update_task",
+            fields,
+            _ASANA_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         async with connector_http_client(self._factory()) as client:
             r = await client.put(
                 f"{base}/tasks/{tid}",

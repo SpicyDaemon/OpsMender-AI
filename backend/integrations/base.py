@@ -53,19 +53,35 @@ class IntegrationCapability:
     customer_facing: bool = False
 
 
-def allowed_fields(label: str, fields: Any, allowed: frozenset[str]) -> dict[str, Any]:
+def listed(value: Any) -> set[str]:
+    """The names an admin listed, comma-separated, in a connector setting."""
+    if isinstance(value, (list, tuple)):
+        value = ",".join(str(item) for item in value)
+    return {name.strip() for name in str(value or "").split(",") if name.strip()}
+
+
+def allowed_fields(
+    label: str,
+    fields: Any,
+    allowed: frozenset[str],
+    extra: Any = None,
+) -> dict[str, Any]:
     """``fields`` when every key is one ``label`` may change, else a
     ValueError that names the others and the ones it may (M1-152). A fields
     object goes to the provider as it is, so a key outside the list would
     turn an update into something its label does not say: a public reply,
-    a replaced tag list, a trashed issue."""
+    a replaced tag list, a trashed issue. ``extra`` is the connector's
+    Additional updatable fields setting, where an admin adds names (an
+    instance's own mandatory fields); the model cannot."""
     if not isinstance(fields, dict) or not fields:
         raise ValueError("fields is required")
+    allowed = allowed | listed(extra)
     refused = sorted(str(name)[:60] for name in fields if name not in allowed)
     if refused:
         raise ValueError(
             f"{label} does not change {', '.join(refused[:5])}. It changes: "
-            f"{', '.join(sorted(allowed))}."
+            f"{', '.join(sorted(allowed))}. An admin can allow more fields "
+            "under Additional updatable fields."
         )
     return fields
 
@@ -385,6 +401,15 @@ class IntegrationAdapter(abc.ABC):
             call[name] = value
         return call
 
+    def pins(self, action: str) -> bool:
+        """Whether ``action`` reads its target before an operator is asked."""
+        return callable(getattr(self, f"pin_{action}", None))
+
+    def same_pin(self, name: str, given: Any, read: Any) -> bool:
+        """Whether a value the caller gave for a pinned argument names what
+        the reader read. Exact by default."""
+        return str(given) == str(read)
+
     async def pin(
         self,
         action: str,
@@ -404,9 +429,9 @@ class IntegrationAdapter(abc.ABC):
         changed. A failure means the action is not put to anyone. Actions
         without a reader return no data.
         """
-        reader = getattr(self, f"pin_{action}", None)
-        if not callable(reader):
+        if not self.pins(action):
             return IntegrationResult.success()
+        reader = getattr(self, f"pin_{action}")
         try:
             problem = self.check_arguments(action, parameters, connector)
             if problem:

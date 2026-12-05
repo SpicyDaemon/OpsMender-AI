@@ -13,6 +13,7 @@ from backend.integrations.base import (
     IntegrationCapability,
     IntegrationResult,
     allowed_fields,
+    listed,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -25,8 +26,12 @@ from backend.integrations.http import (
 from backend.integrations.registry import register_adapter
 
 
-# What update_record may change (M1-152). Not ``comments``, the journal the
-# caller sees, and not any other column of whatever table is named.
+# What create_record and update_record may set (M1-152): the common task
+# columns. Not ``comments``, the journal the caller sees, not the caller,
+# and not any other column of whatever table is named. These are the
+# incident table's names; an admin allows other columns, for another
+# allowed table or an instance's own mandatory fields, in the connector's
+# Additional updatable fields.
 _SERVICENOW_FIELDS = frozenset(
     {
         "state",
@@ -40,6 +45,11 @@ _SERVICENOW_FIELDS = frozenset(
         "work_notes",
         "close_code",
         "close_notes",
+        "hold_reason",
+        "category",
+        "subcategory",
+        "cmdb_ci",
+        "business_service",
     }
 )
 
@@ -98,11 +108,7 @@ class ServiceNowAdapter(IntegrationAdapter):
         any other is refused before a request."""
         default = str(connector.config.get("table") or "incident").strip()
         chosen = str(table or "").strip() or default
-        allowed = {default} | {
-            name.strip()
-            for name in str(connector.config.get("allowed_tables") or "").split(",")
-            if name.strip()
-        }
+        allowed = {default} | listed(connector.config.get("allowed_tables"))
         if chosen not in allowed:
             raise ValueError(
                 f"The table '{chosen[:80]}' is not one this connector may use. "
@@ -158,8 +164,12 @@ class ServiceNowAdapter(IntegrationAdapter):
         table: str | None = None,
         incident_id: str | None = None,
     ):
-        if not isinstance(fields, dict) or not fields:
-            raise ValueError("fields is required")
+        fields = allowed_fields(
+            "servicenow.create_record",
+            fields,
+            _SERVICENOW_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         table = self._table(connector, table)
         response, failure = await self._request(
             connector,
@@ -199,7 +209,12 @@ class ServiceNowAdapter(IntegrationAdapter):
         fields: dict[str, Any],
         table: str | None = None,
     ):
-        fields = allowed_fields("servicenow.update_record", fields, _SERVICENOW_FIELDS)
+        fields = allowed_fields(
+            "servicenow.update_record",
+            fields,
+            _SERVICENOW_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         table = self._table(connector, table)
         response, failure = await self._request(
             connector,

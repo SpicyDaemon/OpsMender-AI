@@ -14,6 +14,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    listed,
     unpinned,
 )
 from backend.integrations.http import (
@@ -351,8 +352,11 @@ class KubernetesAdapter(IntegrationAdapter):
     async def pin_delete_pod(
         self, connector, auth, pod: str, namespace: str | None = None, **_: Any
     ):
-        """The pod's UID, read before the approval (M1-152). A pod that no
-        controller will replace is refused: deleting it removes it for good."""
+        """The pod's UID, read before the approval (M1-152). A pod whose
+        controller is not known to replace it is refused: a bare pod or a
+        finished Job's pod is gone for good once deleted. An admin names
+        other owner kinds that replace their pods (an operator's own) in
+        the connector's Owners that replace their pods setting."""
         found = await self.get_pod(connector, auth, pod, namespace)
         if not found.ok:
             return found
@@ -366,16 +370,21 @@ class KubernetesAdapter(IntegrationAdapter):
             None,
         )
         kind = (controller or {}).get("kind")
-        if kind not in _REPLACING_CONTROLLERS:
-            owned = (
-                f"is owned by the {kind} '{controller.get('name')}'"
-                if kind
-                else "has no controller"
-            )
+        replacing = _REPLACING_CONTROLLERS | listed(
+            connector.config.get("replacing_owner_kinds")
+        )
+        if not kind:
             return IntegrationResult.failure(
-                f"The pod '{pod}' {owned}, which will not replace it: deleting "
-                "it removes it for good. Delete it outside OpsMender if that "
-                "is intended."
+                f"The pod '{pod}' has no controller, so nothing will replace "
+                "it: deleting it removes it for good. Delete it outside "
+                "OpsMender if that is intended."
+            )
+        if kind not in replacing:
+            return IntegrationResult.failure(
+                f"The pod '{pod}' is owned by the {kind} "
+                f"'{controller.get('name')}', and OpsMender does not know "
+                f"whether a {kind} replaces a deleted pod. If it does, an admin "
+                "can add it to the connector's Owners that replace their pods."
             )
         return IntegrationResult.success(uid=required(metadata.get("uid"), "pod UID"))
 

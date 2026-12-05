@@ -102,6 +102,7 @@ PINNED = {
     ("freshservice", "update_ticket"): {"fields": {"status": 2}},
     ("linear", "update_issue"): {"fields": {"title": "Fixture title"}},
     ("servicenow", "update_record"): {"fields": {"state": "2"}},
+    ("servicenow", "create_record"): {"fields": {"short_description": "x"}},
 }
 # ServiceNow uses only the tables its connector allows (M1-152).
 SWEEP_CONFIG = {"servicenow": {"allowed_tables": "table-first,second"}}

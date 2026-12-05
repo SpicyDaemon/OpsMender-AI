@@ -252,8 +252,9 @@ class WorkflowExecutor:
                     "step_id": step.id,
                     "description": step.description,
                     "tool_name": step.tool,
+                    # One set of parameters, the one that runs: the request
+                    # holds them as read for the approval (M1-152).
                     "tool_parameters": inputs,
-                    "inputs": inputs,
                     "safety_class": enforcement.classification,
                     "tier_override": step.tier_override,
                 }

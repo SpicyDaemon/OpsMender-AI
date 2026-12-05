@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import backend.integrations  # noqa: F401  (registers every adapter)
@@ -131,6 +131,21 @@ MERGES = [
         False,
     ),
     (
+        "bitbucket",
+        "merge_pull_request",
+        {"pull_request_id": 7},
+        {"edition": "data_center", "project": "OPS", "repo": "api"},
+        "/projects/OPS/repos/api/pull-requests/7",
+        lambda head: {
+            "fromRef": {"latestCommit": head},
+            "version": 3 if head == "c0ffee1" else 4,
+        },
+        ("POST", "/projects/OPS/repos/api/pull-requests/7/merge"),
+        "source_commit",
+        lambda body: None,
+        False,
+    ),
+    (
         "azure_devops",
         "merge_pull_request",
         {"pull_request_id": 7},
@@ -142,6 +157,11 @@ MERGES = [
         lambda body: (body.get("lastMergeSourceCommit") or {}).get("commitId"),
         False,
     ),
+]
+
+
+MERGE_IDS = [
+    case[0] + ("-data-center" if case[3].get("edition") else "") for case in MERGES
 ]
 
 
@@ -162,6 +182,9 @@ class _Repository:
             self.provider_checks,
         ) = case
         self.head = "c0ffee1"
+        # What a read reports, when a test makes it lag behind the head (a
+        # push between the adapter's last read and the merge).
+        self.shown: str | None = None
         self.merges: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -171,9 +194,15 @@ class _Repository:
             sent = self.sent_pin(_body(request))
             if self.provider_checks and sent != self.head:
                 return httpx.Response(409, json={"message": "Head branch was modified"})
+            version = self.answer(self.head).get("version")
+            if version is not None and request.url.params.get("version") != str(
+                version
+            ):
+                # Bitbucket Data Center refuses a stale pull request version.
+                return httpx.Response(409, json={"errors": [{"message": "stale"}]})
             return httpx.Response(200, json={"merged": True})
         if request.method == "GET" and request.url.path.endswith(self.pull_path):
-            return httpx.Response(200, json=self.answer(self.head))
+            return httpx.Response(200, json=self.answer(self.shown or self.head))
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
     def adapter(self):
@@ -183,7 +212,7 @@ class _Repository:
         return _connector(self.kind, self.config)
 
 
-@pytest.mark.parametrize("case", MERGES, ids=[f"{c[0]}" for c in MERGES])
+@pytest.mark.parametrize("case", MERGES, ids=MERGE_IDS)
 async def test_a_merge_sends_the_head_commit_read_for_its_approval(case):
     repository = _Repository(case)
     adapter, connector = repository.adapter(), repository.connector()
@@ -201,7 +230,7 @@ async def test_a_merge_sends_the_head_commit_read_for_its_approval(case):
         assert repository.sent_pin(_body(merge)) == asked[repository.pinned]
 
 
-@pytest.mark.parametrize("case", MERGES, ids=[f"{c[0]}" for c in MERGES])
+@pytest.mark.parametrize("case", MERGES, ids=MERGE_IDS)
 async def test_a_commit_pushed_after_the_approval_fails_the_merge(case):
     repository = _Repository(case)
     adapter, connector = repository.adapter(), repository.connector()
@@ -222,7 +251,39 @@ async def test_a_commit_pushed_after_the_approval_fails_the_merge(case):
         assert "c0ffee1" in result.error and "beef002" in result.error
 
 
-@pytest.mark.parametrize("case", MERGES, ids=[f"{c[0]}" for c in MERGES])
+async def test_a_data_center_merge_sends_the_version_it_read():
+    """Bitbucket Data Center refuses a merge whose pull request version is
+    stale, which also covers a push between the adapter's read and the
+    merge (Cloud has no such check: a known limit)."""
+    repository = _Repository(next(c for c in MERGES if c[3].get("edition")))
+    adapter, connector = repository.adapter(), repository.connector()
+    pinned = await adapter.pin(repository.action, connector, AUTH, repository.arguments)
+    asked = {**repository.arguments, **pinned.data}
+
+    assert (await adapter.safe_invoke(repository.action, connector, AUTH, asked)).ok
+    assert repository.merges[-1].url.params["version"] == "3"
+
+    repository.head, repository.shown = "beef002", "c0ffee1"
+    result = await adapter.safe_invoke(repository.action, connector, AUTH, asked)
+    assert not result.ok and "409" in result.error
+    assert repository.merges[-1].url.params["version"] == "3"
+
+
+@pytest.mark.parametrize(
+    ("given", "same"),
+    [
+        ("c0ffee1a2b3c", True),
+        ("C0FFEE1A2B3C" + "4" * 28, True),
+        ("c0ffee1a2b3d" + "4" * 28, False),
+        ("c0ffee", False),
+    ],
+)
+def test_a_bitbucket_cloud_commit_matches_its_full_hash(given, same):
+    adapter = get_adapter("bitbucket")
+    assert adapter.same_pin("source_commit", given, "c0ffee1a2b3c") is same
+
+
+@pytest.mark.parametrize("case", MERGES, ids=MERGE_IDS)
 async def test_a_merge_without_the_commit_read_for_its_approval_is_refused(case):
     repository = _Repository(case)
     result = await repository.adapter().safe_invoke(
@@ -386,6 +447,129 @@ async def test_an_action_of_another_tool_source_is_asked_as_it_was(
     assert repository.merges == []
 
 
+async def test_a_call_that_does_not_fit_a_pinned_action_says_so(factory, monkeypatch):
+    repository = _Repository(MERGES[0])
+    _, _, runtime, tool, _ = await _github_session(factory, monkeypatch, repository)
+    with pytest.raises(ApprovalNotAsked) as raised:
+        await runtime.pin_action(
+            {"tool_name": tool, "tool_parameters": {"pull_number": 7, "colour": "red"}}
+        )
+    assert "does not fit the action" in str(raised.value)
+    assert "could not be read" not in str(raised.value)
+
+
+async def test_unreadable_credentials_block_only_the_pinned_action(
+    factory, monkeypatch
+):
+    """The reviewer's case: a Tier 1 plan with a Jira create_issue (no
+    target to read) and a merge, on connectors whose stored credentials
+    cannot be decrypted. The session goes on: the create is asked as on
+    main, and its credentials are not touched before asking; the merge is
+    blocked with a reason that holds no secret."""
+    repository = _Repository(MERGES[0])
+    org_id, session, _, _, _ = await _github_session(factory, monkeypatch, repository)
+    async with factory() as db:
+        await IntegrationConnectorRepo.create(
+            db,
+            org_id,
+            kind="jira",
+            name="Jira",
+            base_url="https://acme.atlassian.net",
+            auth_type="basic",
+            auth={"email": "a@example.test", "api_token": "fixture-token"},
+            config={"project_key": "OPS"},
+            is_enabled=True,
+        )
+        await db.execute(
+            update(IntegrationConnector).values(auth_encrypted="not-a-ciphertext")
+        )
+        await db.commit()
+    decrypted: list[str] = []
+    real_decrypt = IntegrationConnectorRepo.decrypt_auth
+
+    def counting(row):
+        decrypted.append(row.kind)
+        return real_decrypt(row)
+
+    monkeypatch.setattr(
+        IntegrationConnectorRepo, "decrypt_auth", staticmethod(counting)
+    )
+    runtime = await IntegrationToolRuntime.create(factory, org_id)
+    by_action = {d.capability.action: d.name for d in runtime.descriptors}
+    service = ApprovalService(
+        factory,
+        org_id=org_id,
+        poll_interval_seconds=0.02,
+        pin_action=runtime.pin_action,
+    )
+    skill = merge_integration_skill(
+        SkillDefinition(version="1", environment="test", operations=[]),
+        runtime.descriptors,
+    )
+    gate = _build_tier_gate(1, skill, service)
+    create = {"tool_name": by_action["create_issue"], "tool_parameters": {}}
+    merge = {
+        "tool_name": by_action["merge_pull_request"],
+        "tool_parameters": {"pull_number": 7},
+    }
+
+    update_, _ = await asyncio.gather(
+        gate({"session_id": str(session.id), "plan": [create, merge]}),
+        _approve_once_asked(factory, org_id),
+    )
+
+    assert [a["tool_name"] for a in update_["approved_actions"]] == [
+        create["tool_name"]
+    ]
+    (blocked,) = update_["blocked_actions"]
+    assert blocked["tool_name"] == merge["tool_name"]
+    assert "credentials could not be read" in blocked["block_reason"]
+    assert "not-a-ciphertext" not in blocked["block_reason"]
+    assert decrypted == ["github"]
+    async with factory() as db:
+        assert len((await db.execute(select(ApprovalRequest))).scalars().all()) == 1
+
+
+async def test_a_workflow_step_request_shows_one_parameter_set_the_one_that_runs(
+    factory, monkeypatch, tmp_path
+):
+    repository = _Repository(MERGES[0])
+    org_id, session, runtime, tool, _ = await _github_session(
+        factory, monkeypatch, repository
+    )
+    base = loads(
+        '---\nversion: "1"\nenvironment: t\noperations: []\n---\n'
+        "## Workflow\n```yaml\nsteps:\n  - id: merge\n"
+        f"    description: Merge the fix\n    tool: {tool}\n"
+        "    inputs:\n      pull_number: 7\n```\n"
+    )
+    service = ApprovalService(
+        factory,
+        org_id=org_id,
+        poll_interval_seconds=0.02,
+        pin_action=runtime.pin_action,
+    )
+    executor = WorkflowExecutor(
+        mcp_session=object(),
+        skill_def=merge_integration_skill(base, runtime.descriptors),
+        audit_logger=AuditLogger(tmp_path / "audit.jsonl"),
+        tier=1,
+        approval_service=service,
+        tool_caller=runtime.call_tool,
+    )
+
+    result, request = await asyncio.gather(
+        executor.execute(session_id=str(session.id), incident={}),
+        _approve_once_asked(factory, org_id),
+    )
+
+    assert "inputs" not in request.action
+    assert request.action["tool_parameters"] == {"pull_number": 7, "sha": "c0ffee1"}
+    assert [o.status for o in result.outcomes] == ["completed"]
+    (merge,) = repository.merges
+    assert _body(merge)["sha"] == "c0ffee1"
+
+
 class _ApprovesWithPin:
     """An approval service whose stored request holds a parameter the plan
     did not, as one with a target read before asking does."""
@@ -443,25 +627,71 @@ async def test_a_workflow_step_runs_the_parameters_the_request_holds(tmp_path):
 # ─── Customer-facing actions: destructive, always asked, quiet ──────────────
 
 
-def test_no_customer_facing_action_is_below_destructive():
-    customer_facing = set()
+# The actions known to reach people outside the team, written down here and
+# not read from the flags under test, each with the reason.
+REACHES_OUTSIDE = {
+    # Posts on the public status page; with notifications, emails and texts
+    # every subscriber.
+    ("statuspage", "create_incident"),
+    # A public comment emails the ticket's requester.
+    ("zendesk", "public_comment_ticket"),
+    # A public note is shown to the requester.
+    ("freshservice", "public_comment_ticket"),
+    # The requester is an email the call names; Freshservice adds an unknown
+    # one as a contact and its notification rules may email them.
+    ("freshservice", "create_ticket"),
+}
+# Looked at and left off, with the reason: Jira comment_issue is sent as an
+# internal comment (see the test below); Zendesk create_ticket names no
+# requester (the API user is it); Zendesk and Freshservice update_ticket
+# take no comment field.
+
+
+def test_no_action_that_reaches_outside_the_team_is_below_destructive():
+    for kind, action in REACHES_OUTSIDE:
+        capability = next(
+            c for c in get_adapter(kind).capabilities if c.action == action
+        )
+        assert capability.classification == "destructive", (kind, action)
+        assert capability.mutating and capability.always_requires_approval
+        assert capability.customer_facing
+    flagged = {
+        (kind, c.action)
+        for kind in KINDS
+        if get_adapter(kind)
+        for c in get_adapter(kind).capabilities
+        if c.customer_facing
+    }
+    assert flagged == REACHES_OUTSIDE
+
+
+def test_the_flags_are_aligned_across_kinds():
     for kind in KINDS:
         adapter = get_adapter(kind)
         for capability in adapter.capabilities if adapter else ():
-            if capability.customer_facing:
-                customer_facing.add((kind, capability.action))
-                assert capability.classification == "destructive", capability
-                assert capability.mutating and capability.always_requires_approval
             if capability.classification == "destructive":
-                # Aligned across kinds (FW-22, IA-26): destructive always asks.
+                # FW-22, IA-26: destructive always asks.
                 assert capability.always_requires_approval, (kind, capability)
             if capability.mutating:
                 assert capability.classification != "safe", (kind, capability)
-    assert customer_facing == {
-        ("statuspage", "create_incident"),
-        ("zendesk", "public_comment_ticket"),
-        ("freshservice", "public_comment_ticket"),
-    }
+
+
+async def test_a_jira_comment_is_internal_on_a_service_management_request():
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(201, json={"id": "1"})
+
+    adapter = _mocked("jira", handler)
+    connector = _connector("jira", {"edition": "cloud"}, "https://acme.atlassian.net")
+    result = await adapter.safe_invoke(
+        "comment_issue", connector, AUTH, {"issue_key": "OPS-1", "body": "Looking"}
+    )
+    assert result.ok, result.error
+    assert _body(seen[-1])["properties"] == [
+        {"key": "sd.public.comment", "value": {"internal": True}}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -600,6 +830,42 @@ async def test_a_ticket_comment_is_private_and_a_public_one_is_its_own_action(
             {"comments": "Seen by the caller"},
             {"work_notes": "Internal"},
         ),
+        # On Hold needs a reason on the stock incident table.
+        (
+            "servicenow",
+            "update_record",
+            {"sys_id": "abc"},
+            {"caller_id": "someone"},
+            {"state": "3", "hold_reason": "1", "cmdb_ci": "db-1"},
+        ),
+        (
+            "servicenow",
+            "create_record",
+            {},
+            {"comments": "Seen by the caller"},
+            {"short_description": "x", "category": "database"},
+        ),
+        (
+            "freshservice",
+            "update_ticket",
+            {"ticket_id": 5},
+            {"tags": ["a"]},
+            {"category": "Hardware", "custom_fields": {"impact_area": "eu"}},
+        ),
+        (
+            "zendesk",
+            "update_ticket",
+            {"ticket_id": 5},
+            {"requester_id": 9},
+            {"custom_fields": [{"id": 1, "value": "x"}]},
+        ),
+        (
+            "azure_devops",
+            "update_work_item",
+            {"work_item_id": 8},
+            {"System.Tags": "a"},
+            {"System.State": "Active"},
+        ),
     ],
 )
 async def test_an_update_changes_only_the_fields_its_kind_allows(
@@ -619,7 +885,7 @@ async def test_an_update_changes_only_the_fields_its_kind_allows(
         )
 
     adapter = _mocked(kind, handler)
-    connector = _connector(kind)
+    connector = _connector(kind, {"organization": "acme", "project": "Ops"})
     result = await adapter.safe_invoke(
         action, connector, AUTH, {**arguments, "fields": refused}
     )
@@ -630,6 +896,36 @@ async def test_an_update_changes_only_the_fields_its_kind_allows(
     )
     assert result.ok, result.error
     assert len(seen) == 1
+
+    # An admin, not the model, lets the connector change more fields.
+    wider = _connector(
+        kind,
+        {
+            "organization": "acme",
+            "project": "Ops",
+            "updatable_fields": f" {next(iter(refused))}, u_other ",
+        },
+    )
+    result = await adapter.safe_invoke(
+        action, wider, AUTH, {**arguments, "fields": refused}
+    )
+    assert result.ok, result.error
+    assert len(seen) == 2
+
+
+def test_each_kind_with_a_fields_update_has_the_admin_setting():
+    from backend.integrations.registry import config_fields
+
+    for kind in (
+        "zendesk",
+        "freshservice",
+        "asana",
+        "linear",
+        "servicenow",
+        "azure_devops",
+    ):
+        assert "updatable_fields" in {f.name for f in config_fields(kind)}, kind
+    assert "replacing_owner_kinds" in {f.name for f in config_fields("kubernetes")}
 
 
 async def test_servicenow_uses_only_the_tables_its_connector_allows():
@@ -669,7 +965,7 @@ async def test_servicenow_uses_only_the_tables_its_connector_allows():
 # ─── Ansible: a launch the template would partly ignore is refused ──────────
 
 
-def _controller(prompts, survey=()):
+def _controller(prompts, survey=(), survey_status=200):
     seen: list[httpx.Request] = []
 
     def handler(request):
@@ -679,7 +975,10 @@ def _controller(prompts, survey=()):
             return httpx.Response(200, json=prompts)
         if path.endswith("/survey_spec/"):
             return httpx.Response(
-                200, json={"spec": [{"variable": name} for name in survey]}
+                survey_status,
+                json={"spec": [{"variable": name} for name in survey]}
+                if survey_status == 200
+                else {"detail": "You do not have permission."},
             )
         if path.endswith("/launch/") and request.method == "POST":
             return httpx.Response(201, json={"job": 19, "ignored_fields": {}})
@@ -699,6 +998,35 @@ async def test_a_limit_the_template_does_not_prompt_for_is_refused():
         "launch", connector, AUTH, {"template_id": 4, "limit": "web01"}
     )
     assert not result.ok and "limit" in result.error
+    assert _launched(seen) == []
+
+
+async def test_a_launch_the_template_would_ignore_is_not_put_to_anyone():
+    """The prompts are read when the approval is asked (pin_launch), so no
+    operator approves a launch that will be refused."""
+    adapter, connector, seen = _controller({"ask_limit_on_launch": False})
+    pinned = await adapter.pin(
+        "launch", connector, AUTH, {"template_id": 4, "limit": "web01"}
+    )
+    assert not pinned.ok and "limit" in pinned.error
+    assert _launched(seen) == []
+    adapter, connector, seen = _controller({"ask_limit_on_launch": True})
+    pinned = await adapter.pin(
+        "launch", connector, AUTH, {"template_id": 4, "limit": "web01"}
+    )
+    assert pinned.ok and pinned.data == {}
+
+
+@pytest.mark.parametrize("status", [403, 404])
+async def test_a_survey_that_cannot_be_read_refuses_the_variables_clearly(status):
+    adapter, connector, seen = _controller(
+        {"survey_enabled": True}, survey_status=status
+    )
+    result = await adapter.safe_invoke(
+        "launch", connector, AUTH, {"template_id": 4, "extra_vars": {"release": "1"}}
+    )
+    assert not result.ok
+    assert "survey could not be read" in result.error and str(status) in result.error
     assert _launched(seen) == []
 
 
@@ -842,7 +1170,7 @@ async def test_an_apply_without_the_run_read_for_its_approval_is_refused():
 # ─── delete_pod: pinned to the pod's UID, refused for a pod nobody replaces ─
 
 
-def _cluster(owners, uid="uid-1"):
+def _cluster(owners, uid="uid-1", config=None):
     state = {"uid": uid}
     deletes: list[httpx.Request] = []
 
@@ -868,7 +1196,8 @@ def _cluster(owners, uid="uid-1"):
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
     adapter = _mocked("kubernetes", handler)
-    return adapter, _connector("kubernetes", {"namespace": "shop"}), state, deletes
+    connector = _connector("kubernetes", {"namespace": "shop", **(config or {})})
+    return adapter, connector, state, deletes
 
 
 REPLICA = [{"kind": "ReplicaSet", "name": "ratings-7d9", "controller": True}]
@@ -904,3 +1233,30 @@ async def test_a_pod_no_controller_will_replace_is_not_put_to_anyone(owners, nam
     pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
     assert not pinned.ok and named in pinned.error
     assert deletes == []
+
+
+OPERATOR = [{"kind": "Cluster", "name": "pg-main", "controller": True}]
+
+
+async def test_an_operators_pod_is_refused_without_a_false_claim():
+    """OpsMender does not know whether an operator's controller replaces
+    its pods: the refusal says so, and does not say the pod is gone for
+    good."""
+    adapter, connector, _, deletes = _cluster(OPERATOR)
+    pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
+    assert not pinned.ok
+    assert "does not know whether a Cluster replaces" in pinned.error
+    assert "for good" not in pinned.error
+    assert deletes == []
+
+
+async def test_an_admin_names_the_owners_that_replace_their_pods():
+    adapter, connector, _, deletes = _cluster(
+        OPERATOR, config={"replacing_owner_kinds": "StrimziPodSet, Cluster"}
+    )
+    pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
+    assert pinned.ok and pinned.data == {"uid": "uid-1"}
+    result = await adapter.safe_invoke(
+        "delete_pod", connector, AUTH, {"pod": "ratings-1", **pinned.data}
+    )
+    assert result.ok and len(deletes) == 1

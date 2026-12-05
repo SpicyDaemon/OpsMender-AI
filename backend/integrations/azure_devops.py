@@ -11,6 +11,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    allowed_fields,
     unpinned,
 )
 from backend.integrations.http import (
@@ -22,6 +23,25 @@ from backend.integrations.http import (
     response_error,
 )
 from backend.integrations.registry import register_adapter
+
+
+# What a work item's fields object may set (M1-152). Not System.Tags,
+# which an update replaces. An admin allows more in the connector's
+# Additional updatable fields.
+_WORK_ITEM_FIELDS = frozenset(
+    {
+        "System.Title",
+        "System.Description",
+        "System.State",
+        "System.Reason",
+        "System.AssignedTo",
+        "System.AreaPath",
+        "System.IterationPath",
+        "System.History",
+        "Microsoft.VSTS.Common.Priority",
+        "Microsoft.VSTS.Common.Severity",
+    }
+)
 
 
 class AzureDevOpsAdapter(IntegrationAdapter):
@@ -329,7 +349,18 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         fields: dict[str, Any] | None = None,
     ):
         project = self._project(connector, project)
-        values = dict(fields or {})
+        values = (
+            dict(
+                allowed_fields(
+                    "azure_devops.create_work_item",
+                    fields,
+                    _WORK_ITEM_FIELDS,
+                    connector.config.get("updatable_fields"),
+                )
+            )
+            if fields
+            else {}
+        )
         values["System.Title"] = required(title, "title")
         if description is not None:
             values["System.Description"] = description
@@ -354,8 +385,12 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         project: str | None = None,
     ):
         project = self._project(connector, project)
-        if not isinstance(fields, dict) or not fields:
-            raise ValueError("fields is required")
+        fields = allowed_fields(
+            "azure_devops.update_work_item",
+            fields,
+            _WORK_ITEM_FIELDS,
+            connector.config.get("updatable_fields"),
+        )
         response, failure = await self._request(
             connector,
             auth,

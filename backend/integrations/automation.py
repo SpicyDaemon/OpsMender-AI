@@ -589,30 +589,12 @@ class AnsibleControllerAdapter(IntegrationAdapter):
         limit: str | None = None,
         job_tags: str | None = None,
     ):
-        payload: dict[str, Any] = {}
-        if extra_vars:
-            payload["extra_vars"] = extra_vars
-        if inventory is not None:
-            payload["inventory"] = inventory
-        if limit:
-            payload["limit"] = limit
-        if job_tags:
-            payload["job_tags"] = job_tags
-        ignored = await self._ignored_on_launch(connector, auth, template_id, payload)
-        if isinstance(ignored, IntegrationResult):
-            return ignored
-        if ignored:
-            # The controller drops a field its template does not prompt for
-            # and still launches: an approved limit of one host would run on
-            # the whole inventory (M1-152).
-            return IntegrationResult.failure(
-                f"Job template {int(template_id)} does not prompt on launch for "
-                f"{', '.join(ignored)}, so the controller would ignore "
-                f"{'it' if len(ignored) == 1 else 'them'} and run with the "
-                "template's own values. Nothing was launched. Enable "
-                "'Prompt on launch' for these fields on the template, or "
-                "launch without them."
-            )
+        payload = self._launch_payload(extra_vars, inventory, limit, job_tags)
+        # Checked when the approval is asked (pin_launch) and again here,
+        # in case the template changed in between.
+        refused = await self._launch_refusal(connector, auth, template_id, payload)
+        if refused:
+            return refused
         response, failure = await self._request(
             connector,
             auth,
@@ -622,11 +604,62 @@ class AnsibleControllerAdapter(IntegrationAdapter):
         )
         return failure or IntegrationResult.success(job=response.json())
 
+    async def pin_launch(
+        self,
+        connector,
+        auth,
+        template_id: int,
+        extra_vars: dict[str, Any] | str | None = None,
+        inventory: int | None = None,
+        limit: str | None = None,
+        job_tags: str | None = None,
+        **_: Any,
+    ):
+        """Read the template's launch prompts before the approval (M1-152),
+        so nobody is asked to approve a launch that would be refused. It
+        pins nothing."""
+        payload = self._launch_payload(extra_vars, inventory, limit, job_tags)
+        refused = await self._launch_refusal(connector, auth, template_id, payload)
+        return refused or IntegrationResult.success()
+
+    @staticmethod
+    def _launch_payload(extra_vars, inventory, limit, job_tags) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if extra_vars:
+            payload["extra_vars"] = extra_vars
+        if inventory is not None:
+            payload["inventory"] = inventory
+        if limit:
+            payload["limit"] = limit
+        if job_tags:
+            payload["job_tags"] = job_tags
+        return payload
+
+    async def _launch_refusal(
+        self, connector, auth, template_id: int, payload: dict[str, Any]
+    ) -> IntegrationResult | None:
+        """Why the launch is refused, or ``None``. The controller drops a
+        field its template does not prompt for and still launches: an
+        approved limit of one host would run on the whole inventory."""
+        ignored = await self._ignored_on_launch(connector, auth, template_id, payload)
+        if isinstance(ignored, IntegrationResult):
+            return ignored
+        if not ignored:
+            return None
+        return IntegrationResult.failure(
+            f"Job template {int(template_id)} does not prompt on launch for "
+            f"{', '.join(ignored)}, so the controller would ignore "
+            f"{'it' if len(ignored) == 1 else 'them'} and run with the "
+            "template's own values. Nothing was launched. Enable "
+            "'Prompt on launch' for these fields on the template, or "
+            "launch without them."
+        )
+
     async def _ignored_on_launch(
         self, connector, auth, template_id: int, payload: dict[str, Any]
     ) -> list[str] | IntegrationResult:
         """The launch fields the template would ignore, read from its launch
-        requirements just before the launch."""
+        requirements."""
         if not payload:
             return []
         path = f"/api/v2/job_templates/{int(template_id)}/launch/"
@@ -652,10 +685,17 @@ class AnsibleControllerAdapter(IntegrationAdapter):
                     f"/api/v2/job_templates/{int(template_id)}/survey_spec/",
                 )
                 if failure:
-                    return failure
+                    return IntegrationResult.failure(
+                        f"Job template {int(template_id)} takes extra_vars only "
+                        "as its survey's questions, and the survey could not "
+                        f"be read ({failure.error}), so the variables could "
+                        "not be checked. Nothing was launched."
+                    )
+                spec = response.json()
+                items = spec.get("spec") if isinstance(spec, dict) else None
                 survey = {
                     str(item.get("variable"))
-                    for item in response.json().get("spec") or []
+                    for item in items or []
                     if isinstance(item, dict)
                 }
             if names is None or not names <= survey:

@@ -645,15 +645,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `metadata.google.internal`, also written inside an IPv6 address) is
   refused. Before every call the host is resolved, with a 10 second limit,
   and refused if it points there; a direct connection then goes to the
-  address that was checked. Behind a proxy set in the environment
-  (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) the host is still resolved and
-  checked first when it can be, but the proxy performs the final
-  resolution, so the pin to the checked address applies to direct
-  connections only. A name OpsMender cannot resolve, or cannot resolve
-  within the limit, is passed to the proxy unchecked. A `NO_PROXY` host
-  takes the direct path, and the operating system's own proxy settings
-  are not used. Private
-  network and loopback addresses stay allowed. A kind that uses its
+  address that was checked. Behind an outbound proxy (from the environment
+  or, on macOS and Windows, the system proxy settings, as for OpsMender's
+  other outbound calls) the host is still resolved and checked first when
+  it can be, but the proxy performs the final resolution, so the pin to
+  the checked address applies to direct connections only. A name
+  OpsMender cannot resolve, or cannot resolve within the limit, is passed
+  to the proxy unchecked. Connector calls use the same proxy, or none, as
+  before, and a `NO_PROXY` host takes the direct path. Private network
+  and loopback addresses stay allowed. A kind that uses its
   provider's own address (Linear, Notion, Google Docs, New Relic, Asana)
   refuses one, and Bitbucket Data Center refuses a blank address instead
   of sending its token to Bitbucket Cloud. Every connector with an address

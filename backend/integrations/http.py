@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import re
 import socket
 import ssl
@@ -198,21 +199,81 @@ class _ResponseStream(httpx.AsyncByteStream):
                 await self._stream.aclose()
 
 
-def _environment_proxy(url: httpx.URL) -> str | None:
-    """The proxy the environment sets for this address, if any
-    (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``).
+def _proxy_mounts() -> dict[str, str | None]:
+    """The proxy for each address pattern, built exactly as httpx builds it
+    for a client (``httpx._utils.get_environment_proxies``), so connector
+    calls use the same outbound proxy, or none, as every other outbound
+    call: the environment (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``,
+    ``NO_PROXY``) or, on macOS and Windows, the system proxy settings."""
+    info = urllib.request.getproxies()
+    mounts: dict[str, str | None] = {}
+    for scheme in ("http", "https", "all"):
+        if info.get(scheme):
+            proxy = info[scheme]
+            mounts[f"{scheme}://"] = proxy if "://" in proxy else f"http://{proxy}"
+    for entry in (part.strip() for part in info.get("no", "").split(",")):
+        if entry == "*":
+            return {}
+        if not entry:
+            continue
+        if "://" in entry:
+            mounts[entry] = None
+        elif _ip_text(entry, ipaddress.IPv4Address):
+            mounts[f"all://{entry}"] = None
+        elif _ip_text(entry, ipaddress.IPv6Address):
+            mounts[f"all://[{entry}]"] = None
+        elif entry.lower() == "localhost":
+            mounts[f"all://{entry}"] = None
+        else:
+            mounts[f"all://*{entry}"] = None
+    return mounts
 
-    Only the environment decides, on every platform. The plain readers
-    (and httpx's, which uses them) fall back to the operating system's
-    proxy settings on macOS and Windows; connectors do not, so what the
-    documentation says is what happens.
-    """
-    proxies = urllib.request.getproxies_environment()
-    proxy = proxies.get(url.scheme) or proxies.get("all")
-    host = f"{url.host}:{url.port}" if url.port else url.host
-    if not proxy or urllib.request.proxy_bypass_environment(host, proxies):
-        return None
-    return proxy if "://" in proxy else f"http://{proxy}"
+
+def _ip_text(text: str, kind: type) -> bool:
+    try:
+        kind(text.split("/")[0])
+    except ValueError:
+        return False
+    return True
+
+
+def _pattern(key: str) -> tuple[tuple[int, int, int], Callable[[httpx.URL], bool]]:
+    """httpx's ``URLPattern`` for one mount key: its priority and its test."""
+    pattern = httpx.URL(key)
+    scheme = "" if pattern.scheme == "all" else pattern.scheme
+    host = "" if pattern.host == "*" else pattern.host
+    port = pattern.port
+    if not host:
+        host_regex = None
+    elif host.startswith("*."):
+        host_regex = re.compile(f"^.+\\.{re.escape(host[2:])}$")
+    elif host.startswith("*"):
+        host_regex = re.compile(f"^(.+\\.)?{re.escape(host[1:])}$")
+    else:
+        host_regex = re.compile(f"^{re.escape(host)}$")
+
+    def matches(url: httpx.URL) -> bool:
+        if scheme and scheme != url.scheme:
+            return False
+        if host_regex is not None and not host_regex.match(url.host):
+            return False
+        return port is None or port == url.port
+
+    return (0 if port is not None else 1, -len(host), -len(scheme)), matches
+
+
+def _outbound_proxy(url: httpx.URL) -> str | None:
+    """The outbound proxy for this address, or ``None`` for a direct
+    connection, chosen as httpx chooses it: the most specific matching
+    pattern wins, so a ``NO_PROXY`` entry beats a scheme's proxy."""
+    patterns = sorted(
+        ((*_pattern(key), proxy) for key, proxy in _proxy_mounts().items()),
+        key=lambda item: item[0],
+    )
+    for _, matches, proxy in patterns:
+        if matches(url):
+            return proxy
+    return None
 
 
 class ConnectorTransport(httpx.AsyncBaseTransport):
@@ -220,10 +281,13 @@ class ConnectorTransport(httpx.AsyncBaseTransport):
 
     A direct connection goes to the address that was resolved and checked
     (see ``_AddressGuard``), with the certificate checked against the host
-    name. Behind a proxy set in the environment the host is resolved and
-    checked here too, but the proxy performs the final resolution, so the
-    pin to the checked address applies to direct connections only. A host
-    that matches ``NO_PROXY`` takes the direct, pinned path.
+    name. Behind an outbound proxy (from the environment or, on macOS and
+    Windows, the system proxy settings, as for OpsMender's other outbound
+    calls) the host is resolved and checked here too when it can be, but
+    the proxy performs the final resolution, so the pin to the checked
+    address applies to direct connections only; a name that cannot be
+    resolved here goes to the proxy unchecked. A host that matches
+    ``NO_PROXY`` takes the direct, pinned path.
     """
 
     def __init__(self, ssl_context: ssl.SSLContext) -> None:
@@ -235,7 +299,7 @@ class ConnectorTransport(httpx.AsyncBaseTransport):
         self._proxied: dict[str, httpx.AsyncHTTPTransport] = {}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        proxy = _environment_proxy(request.url)
+        proxy = _outbound_proxy(request.url)
         if proxy is not None:
             timeout = request.extensions.get("timeout", {}).get("connect")
             await _checked_addresses(

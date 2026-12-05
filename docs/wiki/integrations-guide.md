@@ -27,16 +27,16 @@ infrastructure connectors at **Admin → Integrations**.
   refused on save, and before every call the host is resolved (within 10
   seconds) and refused if it points there; a direct connection then goes
   to the address that was checked, with the certificate still checked
-  against the host name. Behind a proxy set in the environment
-  (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) the host is checked the same
-  way when OpsMender can resolve it, but the proxy performs the final
-  resolution, so the pin to the checked address applies to direct
-  connections only. A name OpsMender cannot resolve, or cannot resolve
-  within the limit, is passed to the proxy unchecked. A host listed in
-  `NO_PROXY` connects directly, and the operating system's own proxy
-  settings are not used. A kind
-  that uses its provider's own address (Linear, Notion, Google Docs, New
-  Relic, Asana) takes no base URL. `opsmender doctor` lists the enabled
+  against the host name. Behind an outbound proxy (from the environment,
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, or, on macOS and Windows, the
+  system proxy settings, as for OpsMender's other outbound calls) the
+  host is checked the same way when OpsMender can resolve it, but the
+  proxy performs the final resolution, so the pin to the checked address
+  applies to direct connections only. A name OpsMender cannot resolve, or
+  cannot resolve within the limit, is passed to the proxy unchecked. A
+  host listed in `NO_PROXY` connects directly. A kind that uses its
+  provider's own address (Linear, Notion, Google Docs, New Relic, Asana)
+  takes no base URL. `opsmender doctor` lists the enabled
   connectors whose saved address these rules refuse.
 - Changing a connector's scheme, host or port, its kind, its
   authentication method or a Google service account's token URI drops its

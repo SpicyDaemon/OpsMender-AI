@@ -687,6 +687,7 @@ async def test_bitbucket_data_center_never_falls_back_to_cloud():
 
 
 async def test_a_name_that_resolves_to_a_metadata_address_is_refused(monkeypatch):
+    _no_proxy_environment(monkeypatch)
     connected: list[str] = []
 
     async def resolver(host, port):
@@ -754,9 +755,17 @@ def _resolver(table):
 
 
 def _no_proxy_environment(monkeypatch):
+    """No outbound proxy, whatever the machine running the tests has: the
+    proxy variables are cleared and the system proxy settings (macOS,
+    Windows) are not read, so a test sets the only proxy there is."""
+    import urllib.request
+
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setattr(
+        urllib.request, "getproxies", urllib.request.getproxies_environment
+    )
 
 
 async def _get(url, connector=None, auth=None):
@@ -832,28 +841,99 @@ async def test_a_no_proxy_host_takes_the_direct_pinned_path(monkeypatch):
     assert server.seen == [("/x", f"good.test:{port}", f"Bearer {TOKEN}")]
 
 
-async def test_an_operating_system_proxy_setting_is_not_used(monkeypatch):
-    """Only the environment picks a proxy. Python's plain proxy readers fall
-    back to the macOS and Windows system settings; with no proxy variable
-    set, a connector call still takes the direct path."""
+def _system_proxy(monkeypatch, proxy_url):
+    """A proxy set only in the macOS or Windows system settings, as
+    Python's proxy reader returns it."""
     import urllib.request
 
+    monkeypatch.setattr(
+        urllib.request, "getproxies", lambda: {"http": proxy_url, "https": proxy_url}
+    )
+
+
+async def test_a_system_settings_proxy_is_used_and_checked_first(monkeypatch):
+    """Connector calls use the same outbound proxy as every other call,
+    including one set only in the system settings: a metadata result is
+    still refused before anything is sent, and an allowed call goes
+    through the proxy."""
     _no_proxy_environment(monkeypatch)
     monkeypatch.setenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", "true")
     monkeypatch.setattr(
-        "backend.integrations.http._resolve", _resolver({"good.test": ["127.0.0.1"]})
+        "backend.integrations.http._resolve",
+        _resolver(
+            {"rebind.test": ["169.254.169.254"], "saas.example.test": ["10.9.8.7"]}
+        ),
     )
-    with _listener() as proxy, _listener() as server:
-        system = f"http://127.0.0.1:{proxy.server_address[1]}"
-        monkeypatch.setattr(
-            urllib.request, "getproxies", lambda: {"http": system, "https": system}
-        )
-        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
-        port = server.server_address[1]
-        response = await _get(f"http://good.test:{port}/x")
+    with _listener() as proxy:
+        _system_proxy(monkeypatch, f"http://127.0.0.1:{proxy.server_address[1]}")
+        with pytest.raises(ValueError, match="resolves to 169.254.169.254"):
+            await _get("http://rebind.test/meta")
+        assert proxy.seen == []
+        response = await _get("http://saas.example.test/api")
     assert response.status_code == 200
-    assert proxy.seen == []
-    assert server.seen == [("/x", f"good.test:{port}", f"Bearer {TOKEN}")]
+    assert proxy.seen == [
+        ("http://saas.example.test/api", "saas.example.test", f"Bearer {TOKEN}")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("variables", "url"),
+    [
+        ({"HTTP_PROXY": "http://proxy.corp:3128"}, "http://a.example.test/x"),
+        ({"HTTP_PROXY": "http://proxy.corp:3128"}, "https://a.example.test/x"),
+        ({"HTTPS_PROXY": "proxy.corp:3128"}, "https://a.example.test/x"),
+        ({"ALL_PROXY": "http://all.corp:1"}, "https://a.example.test/x"),
+        (
+            {"ALL_PROXY": "http://all.corp:1", "HTTPS_PROXY": "http://s.corp:2"},
+            "https://a.example.test/x",
+        ),
+        (
+            {"HTTPS_PROXY": "http://p.corp:1", "NO_PROXY": "example.test"},
+            "https://a.example.test/x",
+        ),
+        (
+            {"HTTPS_PROXY": "http://p.corp:1", "NO_PROXY": "example.test"},
+            "https://notexample.test/x",
+        ),
+        (
+            {"HTTPS_PROXY": "http://p.corp:1", "NO_PROXY": ".example.test"},
+            "https://example.test/x",
+        ),
+        (
+            {"HTTPS_PROXY": "http://p.corp:1", "NO_PROXY": "10.1.2.3,localhost"},
+            "https://10.1.2.3:8443/x",
+        ),
+        (
+            {"HTTPS_PROXY": "http://p.corp:1", "NO_PROXY": "::1"},
+            "https://[::1]:6443/x",
+        ),
+        (
+            {"HTTPS_PROXY": "http://p.corp:1", "NO_PROXY": "https://git.corp:8443"},
+            "https://git.corp:8443/x",
+        ),
+        ({"HTTPS_PROXY": "http://p.corp:1", "NO_PROXY": "*"}, "https://a.test/x"),
+    ],
+)
+def test_the_proxy_choice_is_the_one_httpx_makes(monkeypatch, variables, url):
+    """Connector calls pick the proxy, or none, exactly as httpx does for
+    the product's other outbound calls (compared with httpx's own reader,
+    so an httpx upgrade that changes the rules fails here)."""
+    from httpx._utils import URLPattern, get_environment_proxies
+
+    from backend.integrations.http import _outbound_proxy
+
+    _no_proxy_environment(monkeypatch)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    mounts = sorted(
+        ((URLPattern(key), proxy) for key, proxy in get_environment_proxies().items()),
+        key=lambda item: item[0],
+    )
+    target = httpx.URL(url)
+    expected = next(
+        (proxy for pattern, proxy in mounts if pattern.matches(target)), None
+    )
+    assert _outbound_proxy(target) == expected
 
 
 async def test_a_lookup_that_hangs_is_cut_off_with_an_address_error(monkeypatch):

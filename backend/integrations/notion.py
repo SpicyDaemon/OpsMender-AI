@@ -84,8 +84,15 @@ class NotionAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        # Pages are written under the defaults; Notion shows a page or a data
-        # source only to an integration it is shared with (M1-151).
+        # The integration's own user proves the key; then the defaults, which
+        # Notion shows only to an integration they are shared with (M1-151).
+        _, failure = await probe(
+            "Notion",
+            self._request(connector, auth, "GET", "/users/me"),
+            expect=lambda body: isinstance(body, dict) and body.get("object") == "user",
+        )
+        if failure:
+            return failure
         defaults = [
             (field, route, kind, label)
             for field, route, kind, label in (
@@ -112,12 +119,7 @@ class NotionAdapter(IntegrationAdapter):
             return IntegrationResult.success(
                 detail="Notion accepted the key, and the defaults are shared with it."
             )
-        _, failure = await probe(
-            "Notion",
-            self._request(connector, auth, "GET", "/users/me"),
-            expect=lambda body: isinstance(body, dict) and body.get("object") == "user",
-        )
-        return failure or IntegrationResult.success(
+        return IntegrationResult.success(
             detail="Notion accepted the key. No default page or data source is "
             "set, so none was checked."
         )

@@ -24,9 +24,13 @@ def _adapter(spaces: dict[str, dict], *, account_status: int = 200):
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         path = request.url.path
-        if path.endswith(("/spaces", "/space")):
+        if path.endswith("/user/current"):
+            # M1-151: the current user proves the credential; a space list
+            # answers an anonymous caller with the public spaces.
             if account_status != 200:
                 return httpx.Response(account_status, json={"message": "Unauthorized"})
+            return httpx.Response(200, json={"type": "known", "accountId": "1"})
+        if path.endswith(("/spaces", "/space")):
             return httpx.Response(200, json={"results": [{"id": "1", "name": "Other"}]})
         key = path.rsplit("/", 1)[-1]
         if key in spaces:
@@ -75,7 +79,7 @@ async def test_a_default_space_the_provider_does_not_have_is_not_healthy():
     # Only the configured space is named, never one the account can list.
     assert "Other" not in wrong.error
     assert [r.url.path for r in requests] == [
-        "/wiki/api/v2/spaces",
+        "/wiki/rest/api/user/current",
         "/wiki/api/v2/spaces/11111",
     ]
 
@@ -161,7 +165,10 @@ async def test_an_on_premises_space_is_checked_by_its_key():
     )
     assert result.ok is True
     assert result.data["detail"].endswith("Default space 'Operations' is readable.")
-    assert [r.url.path for r in requests] == ["/rest/api/space", "/rest/api/space/OPS"]
+    assert [r.url.path for r in requests] == [
+        "/rest/api/user/current",
+        "/rest/api/space/OPS",
+    ]
 
 
 @pytest.mark.parametrize(

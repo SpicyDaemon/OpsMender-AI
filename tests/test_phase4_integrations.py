@@ -48,7 +48,7 @@ async def test_bitbucket_cloud_repositories_issues_and_pull_requests():
         )
         path = request.url.path
         if path == "/2.0/user":
-            return httpx.Response(200, json={"display_name": "Admin"})
+            return httpx.Response(200, json={"uuid": "{u1}", "display_name": "Admin"})
         if path.endswith("/repositories/acme/api"):
             return httpx.Response(200, json={"full_name": "acme/api"})
         if path.endswith("/src/main/README.md"):
@@ -115,7 +115,7 @@ async def test_bitbucket_cloud_repositories_issues_and_pull_requests():
         item for item in adapter.capabilities if item.action == "merge_pull_request"
     )
     assert merge.always_requires_approval is True
-    assert len(seen) == 7
+    assert len(seen) == 8  # the test reads the account, then the repository
 
 
 async def test_jira_and_confluence_cloud_contracts_use_adf_and_storage():
@@ -126,7 +126,7 @@ async def test_jira_and_confluence_cloud_contracts_use_adf_and_storage():
         assert request.headers["authorization"].startswith("Basic ")
         path = request.url.path
         if path.endswith("/myself"):
-            return httpx.Response(200, json={"displayName": "Admin"})
+            return httpx.Response(200, json={"accountId": "a1", "displayName": "Admin"})
         if path.endswith("/project/OPS"):
             # The connection test reads the default project (M1-151).
             return httpx.Response(200, json={"id": "1", "key": "OPS"})
@@ -204,17 +204,18 @@ async def test_jira_and_confluence_cloud_contracts_use_adf_and_storage():
             {"ticket_id": "OPS-10", "new_status": "Done"},
         )
     ).ok
-    create_body = json.loads(jira_requests[1].content)
+    create_body = json.loads(jira_requests[2].content)
     assert create_body["fields"]["description"]["type"] == "doc"
-    comment_body = json.loads(jira_requests[2].content)
+    comment_body = json.loads(jira_requests[3].content)
     assert comment_body["body"]["content"][0]["type"] == "paragraph"
 
     confluence_requests: list[httpx.Request] = []
 
     async def confluence_handler(request: httpx.Request) -> httpx.Response:
         confluence_requests.append(request)
-        if request.url.path.endswith("/spaces"):
-            return httpx.Response(200, json={"results": []})
+        if request.url.path.endswith("/rest/api/user/current"):
+            # The connection test proves the account first (M1-151).
+            return httpx.Response(200, json={"type": "known", "accountId": "a1"})
         if request.url.path.endswith("/spaces/123"):
             # The connection test reads the configured default space (M1-141).
             return httpx.Response(200, json={"id": "123", "name": "Ops"})
@@ -268,6 +269,9 @@ async def test_azure_devops_repos_boards_and_approval_only_merge():
         path = request.url.path
         if path.endswith("/_apis/projects"):
             return httpx.Response(200, json={"value": []})
+        if path.endswith("/_apis/connectionData"):
+            # The connection test proves the token here first (M1-151).
+            return httpx.Response(200, json={"authenticatedUser": {"id": "u1"}})
         if path.endswith("/repositories/api"):
             return httpx.Response(200, json={"id": "repo-id", "name": "api"})
         if path.endswith("/items"):
@@ -510,7 +514,7 @@ async def test_linear_graphql_and_notion_document_contracts():
             {"issue_id": "i2", "fields": {"priority": 1}},
         )
     ).ok
-    assert linear_requests[3]["variables"]["input"]["teamId"] == "team-1"
+    assert linear_requests[4]["variables"]["input"]["teamId"] == "team-1"
 
     notion_requests: list[httpx.Request] = []
 
@@ -520,7 +524,7 @@ async def test_linear_graphql_and_notion_document_contracts():
         assert request.headers["notion-version"] == "2026-03-11"
         path = request.url.path
         if path.endswith("/users/me"):
-            return httpx.Response(200, json={"id": "bot"})
+            return httpx.Response(200, json={"object": "user", "id": "bot"})
         if path.endswith("/pages/parent-1") and request.method == "GET":
             # The connection test reads the default parent page (M1-151).
             return httpx.Response(200, json={"object": "page", "id": "parent-1"})
@@ -569,5 +573,5 @@ async def test_linear_graphql_and_notion_document_contracts():
             {"page_id": "page-2", "markdown": "Follow-up"},
         )
     ).ok
-    create_body = json.loads(notion_requests[2].content)
+    create_body = json.loads(notion_requests[3].content)
     assert create_body["parent"]["page_id"] == "parent-1"

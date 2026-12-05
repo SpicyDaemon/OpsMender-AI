@@ -19,6 +19,7 @@ from backend.integrations.http import (
     default_http_client,
     path_parts,
     path_segment,
+    status_text,
 )
 from backend.integrations.probe import judge
 from backend.integrations.registry import register_adapter
@@ -124,7 +125,7 @@ class GitLabAdapter(IntegrationAdapter):
             )
         except ValueError:
             detail = None
-        return f"GitLab HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        return status_text("GitLab", response) + (f": {detail}" if detail else "")
 
     async def _request(
         self,

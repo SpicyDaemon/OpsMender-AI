@@ -87,9 +87,30 @@ class LinearAdapter(IntegrationAdapter):
         return body.get("data", {}), None
 
     async def test_connection(self, connector, auth):
+        # The viewer proves the key. Read from the raw answer, so that an
+        # authentication error is told from a missing team whatever HTTP
+        # status carries it (M1-151).
+        async def viewer():
+            async with connector_http_client(self._factory()) as client:
+                return await client.post(
+                    self._endpoint(connector),
+                    headers=self._headers(connector, auth),
+                    json={"query": "query Viewer { viewer { id name } }"},
+                )
+
+        body, failure = await probe(
+            "Linear",
+            viewer(),
+            expect=lambda body: (
+                isinstance(body, dict)
+                and isinstance((body.get("data") or {}).get("viewer"), dict)
+            ),
+        )
+        if failure:
+            return failure
         team = str(connector.config.get("team_id") or "").strip()
         if team:
-            # Issues are created in the default team: read it (M1-151).
+            # Issues are created in the default team: read it.
             _, failure = await probe(
                 "Linear",
                 self._graphql(
@@ -106,16 +127,10 @@ class LinearAdapter(IntegrationAdapter):
             return failure or IntegrationResult.success(
                 detail=f"Linear accepted the key for team {team}."
             )
-        data, failure = await probe(
-            "Linear",
-            self._graphql(connector, auth, "query Viewer { viewer { id name } }"),
-            expect=lambda data: (
-                isinstance(data, dict) and isinstance(data.get("viewer"), dict)
-            ),
-        )
-        return failure or IntegrationResult.success(
-            detail=f"Linear accepted the key ({data['viewer'].get('name') or 'user'}). "
-            "No default team is set, so none was checked."
+        name = body["data"]["viewer"].get("name") or "user"
+        return IntegrationResult.success(
+            detail=f"Linear accepted the key ({name}). No default team is set, "
+            "so none was checked."
         )
 
     async def get_issue(self, connector, auth, issue_id: str):

@@ -12,7 +12,15 @@ provider answers like the provider would:
     and must have read that default;
 (d) a credential that cannot reach the default: the test must fail with the
     default named;
-(e) with no default configured, a working credential passes.
+(e) with no default configured, a working credential passes;
+(f) a provider that serves a wrong credential as an anonymous caller (Jira
+    does: Atlassian's trackers JRACLOUD-94680, JRASERVER-78126,
+    JRACLOUD-97088), so its default answers that caller 200 when public and
+    404 when not, while its account route refuses it or names it
+    anonymous: the test must fail and blame the credential, never the
+    default. A kind skips this case only with ``refuses_everywhere`` saying
+    how we know the provider answers a wrong credential 401 even there;
+    every other kind proves the credential on an account route first.
 
 The bodies follow the shapes the adapters and their older tests already
 assume; they are not checked against the providers. The routes that answer
@@ -62,6 +70,10 @@ class Kind:
     always_scoped: bool = False
     # How the provider says the default is missing.
     missing: httpx.Response | None = None
+    # Why this kind may read only its default: how we know the provider
+    # refuses a wrong credential with 401 even on a public default. Empty
+    # for a kind whose test proves the credential on its own route first.
+    refuses_everywhere: str = ""
 
 
 def _token(secret: str) -> dict[str, Any]:
@@ -88,6 +100,10 @@ KINDS = [
         default={"owner": "acme", "repo": "service"},
         default_route="/repos/acme/service",
         named="acme/service",
+        refuses_everywhere=(
+            "checked by the 2026-12-05 review: a bad token draws 401 on a "
+            "public repository too"
+        ),
     ),
     Kind(
         "gitlab",
@@ -105,6 +121,10 @@ KINDS = [
         default={"project": "acme/payments"},
         default_route="/projects/acme%2Fpayments",
         named="acme/payments",
+        refuses_everywhere=(
+            "GitLab's REST authentication docs: 'If authentication information "
+            "is not valid or is missing, GitLab returns ... 401'"
+        ),
     ),
     Kind(
         "gitea",
@@ -159,6 +179,9 @@ KINDS = [
         "pat",
         _token,
         {
+            "/acme/_apis/connectionData": {
+                "authenticatedUser": {"id": "u1", "providerDisplayName": "Ops"}
+            },
             "/acme/_apis/projects/Operations": {"id": "p1", "name": "Operations"},
             "/acme/_apis/projects": {"count": 1, "value": [{"name": "Operations"}]},
             "/Operations/_apis/git/repositories/service": {
@@ -170,6 +193,14 @@ KINDS = [
         default={"project": "Operations", "repository": "service"},
         default_route="/_apis/git/repositories/service",
         named="service",
+        public={
+            "/_apis/connectionData": {
+                "authenticatedUser": {
+                    "id": "a1",
+                    "descriptor": "Microsoft.TeamFoundation.UnauthenticatedIdentity",
+                }
+            }
+        },
     ),
     Kind(
         "jira",
@@ -192,6 +223,7 @@ KINDS = [
         "basic",
         lambda secret: {"username": "ops@example.test", "password": secret},
         {
+            "/wiki/rest/api/user/current": {"type": "known", "accountId": "a1"},
             "/wiki/api/v2/spaces/98765": {"id": "98765", "name": "INTG1"},
             "/wiki/api/v2/spaces": {"results": [{"id": "1"}]},
         },
@@ -200,6 +232,11 @@ KINDS = [
         default={"space_id": "98765"},
         default_route="/spaces/98765",
         named="98765",
+        public={
+            "/wiki/rest/api/user/current": {"type": "anonymous"},
+            # The public spaces, as an anonymous caller sees them.
+            "/wiki/api/v2/spaces": {"results": [{"id": "1"}]},
+        },
     ),
     Kind(
         "servicenow",
@@ -263,6 +300,10 @@ KINDS = [
         default={"job": "folder/service"},
         default_route="/job/folder/job/service/api/json",
         named="folder/service",
+        refuses_everywhere=(
+            "checked by the 2026-12-05 review: a bad token draws 401 with "
+            "anonymous read on"
+        ),
     ),
     Kind(
         "circleci",
@@ -282,11 +323,24 @@ KINDS = [
         "azure_pipelines",
         "pat",
         _token,
-        {"/acme/Operations/_apis/pipelines": {"count": 0, "value": []}},
+        {
+            "/acme/_apis/connectionData": {
+                "authenticatedUser": {"id": "u1", "providerDisplayName": "Ops"}
+            },
+            "/acme/Operations/_apis/pipelines": {"count": 0, "value": []},
+        },
         config={"organization": "acme"},
         default={"project": "Operations"},
         default_route="/Operations/_apis/pipelines",
         named="Operations",
+        public={
+            "/_apis/connectionData": {
+                "authenticatedUser": {
+                    "id": "a1",
+                    "descriptor": "Microsoft.TeamFoundation.UnauthenticatedIdentity",
+                }
+            }
+        },
         always_scoped=True,
     ),
     Kind(
@@ -302,6 +356,10 @@ KINDS = [
         default={"workspace_id": "ws-1"},
         default_route="/workspaces/ws-1",
         named="ws-1",
+        refuses_everywhere=(
+            "the HCP Terraform API docs: 'All requests must be authenticated "
+            "with a bearer token', an invalid one draws 401"
+        ),
     ),
     Kind(
         "argocd",
@@ -316,6 +374,11 @@ KINDS = [
         default={"application": "payments"},
         default_route="/applications/payments",
         named="payments",
+        refuses_everywhere=(
+            "not changed here (M1-145): Argo CD v3.6.1 answered a wrong token "
+            "401 in the 2026-11-05 live round, with anonymous access off; with "
+            "it on, see the known limits"
+        ),
         public={"/api/version": {"Version": "v3.6.1"}},
     ),
     Kind(
@@ -332,7 +395,7 @@ KINDS = [
         "statuspage",
         "api_key",
         _api_key,
-        {"/v1/pages/PG1": {"id": "PG1", "name": "Status"}},
+        {"/v1/pages/PG1": {"id": "PG1", "name": "Status"}, "/v1/pages": []},
         default={"page_id": "PG1"},
         default_route="/pages/PG1",
         named="PG1",
@@ -348,6 +411,10 @@ KINDS = [
         default={"namespace": "payments"},
         default_route="/namespaces/payments/pods",
         named="payments",
+        refuses_everywhere=(
+            "the Kubernetes authentication docs: a request with an invalid "
+            "bearer token gets 401, it is not made anonymous"
+        ),
         public={"/version": {"major": "1", "minor": "30", "gitVersion": "v1.30.0"}},
         always_scoped=True,
     ),
@@ -469,6 +536,53 @@ def _provider(item: Kind, *, missing_default: bool = False):
     return handler
 
 
+def _anonymous_default(item: Kind, *, public: bool):
+    """A provider that serves a wrong credential as an anonymous caller.
+
+    Its account and identity routes refuse that caller (or name it as
+    anonymous); the default answers it as it answers anyone: 200 when the
+    default is public, 404 when it is not.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not _wrong(request):
+            return _answer(item.routes, request) or httpx.Response(404, json={})
+        if item.default_route in _target(request):
+            answer = (
+                _answer(item.routes, request) or httpx.Response(200, json={})
+                if public
+                else httpx.Response(404, json={"message": "Not Found"})
+            )
+            # The marker ServiceNow sets for a caller who is not signed in;
+            # other providers ignore it.
+            answer.headers["X-Is-Logged-In"] = "false"
+            return answer
+        return _answer(item.public, request) or httpx.Response(
+            401, json={"message": "You are not authenticated."}
+        )
+
+    return handler
+
+
+# A kind whose test reads only its default must know the provider refuses a
+# wrong credential with 401 there too; every other kind proves the
+# credential first.
+ANONYMOUS_DEFAULT = [item.id for item in KINDS if item.default_route]
+
+
+@pytest.mark.parametrize("kind_id", ANONYMOUS_DEFAULT)
+@pytest.mark.parametrize("public", [True, False])
+async def test_a_wrong_credential_fails_on_a_default_anyone_may_read(kind_id, public):
+    item = BY_ID[kind_id]
+    if item.refuses_everywhere:
+        pytest.skip(item.refuses_everywhere)
+    result, _ = await _test(item, _anonymous_default(item, public=public), secret=WRONG)
+    assert result.ok is False, result.data
+    # The credential is blamed, never the default.
+    assert "credential" in result.error, result.error
+    assert item.named not in result.error, result.error
+
+
 def test_the_walk_covers_every_kind_with_an_adapter():
     adapters = {kind.kind for kind in list_kinds() if get_adapter(kind.kind)}
     assert {item.kind for item in KINDS} == adapters
@@ -503,7 +617,8 @@ async def test_a_page_answering_200_fails(kind_id, with_default):
 
     result, _ = await _test(item, sign_in_page, with_default=with_default)
     assert result.ok is False, result.data
-    assert "page" in result.error or "base URL" in result.error, result.error
+    # The address is blamed, not the credential or the default.
+    assert result.error.startswith("The base URL "), result.error
 
 
 @pytest.mark.parametrize("kind_id", SCOPED)
@@ -643,7 +758,27 @@ async def test_a_bitbucket_token_limited_to_the_repository_passes():
 
     result, requests = await _test(item, scoped)
     assert result.ok is True, result.error
-    assert [r.url.path for r in requests] == ["/2.0/repositories/acme/service"]
+    # The account's 403 says Bitbucket knows the token; the repository
+    # proves its reach.
+    assert [r.url.path for r in requests] == [
+        "/2.0/user",
+        "/2.0/repositories/acme/service",
+    ]
+
+    # Refused the account outright (401), a token reading a private
+    # repository is still known: an anonymous caller never reads one. On a
+    # public repository it cannot be told from a wrong credential.
+    for hidden, passes in ((True, True), (False, False)):
+
+        def refused(request, hidden=hidden):
+            if item.default_route in _target(request):
+                body = {**item.routes[item.default_route], "is_private": hidden}
+                return httpx.Response(200, json=body)
+            return httpx.Response(401, json={"error": {"message": "Unauthorized"}})
+
+        outcome, _ = await _test(item, refused)
+        assert outcome.ok is passes, outcome
+    assert "cannot tell it from a wrong credential" in outcome.error
 
     # Without a default repository the account is read, which such a token
     # may not do: the refusal says what to set.
@@ -652,4 +787,51 @@ async def test_a_bitbucket_token_limited_to_the_repository_passes():
     assert unscoped.error.endswith(
         "If this credential is limited to a repository or workspace, set the "
         "connector's default repository and test again."
+    )
+
+
+async def test_a_rate_limit_is_not_blamed_on_the_credential_or_the_default():
+    item = BY_ID["github"]
+
+    def limited(request):
+        return httpx.Response(
+            403,
+            headers={"X-RateLimit-Remaining": "0"},
+            json={"message": "API rate limit exceeded for user ID 1."},
+        )
+
+    result, _ = await _test(item, limited)
+    assert result.error == (
+        "GitHub is rate limiting this credential (GitHub HTTP 403 (rate "
+        "limited): API rate limit exceeded for user ID 1). Wait, and test "
+        "again: the credential and the default were not checked."
+    )
+    too_many, _ = await _test(
+        BY_ID["asana"], lambda request: httpx.Response(429, json={})
+    )
+    assert too_many.error.startswith("Asana is rate limiting this credential")
+
+
+@pytest.mark.parametrize("status", [200, 400])
+async def test_a_linear_authentication_error_blames_the_key_not_the_team(status):
+    item = BY_ID["linear"]
+
+    def unauthenticated(request):
+        return httpx.Response(
+            status,
+            json={
+                "errors": [
+                    {
+                        "message": "Authentication required, not authenticated",
+                        "extensions": {"type": "authentication error"},
+                    }
+                ]
+            },
+        )
+
+    result, _ = await _test(item, unauthenticated)
+    assert result.error == (
+        f"Linear rejected the credential (Linear HTTP {status}: Authentication "
+        "required, not authenticated). Check it, and the username or email "
+        "where one is needed, and save it again."
     )

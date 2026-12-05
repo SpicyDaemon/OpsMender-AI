@@ -22,6 +22,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.azure_devops import prove_identity
 from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
@@ -217,9 +218,16 @@ class CircleCIAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
+        # The account proves the token: whether a public project answers a
+        # wrong token as an anonymous caller is not confirmed (M1-151).
+        data, failure = await probe(
+            "CircleCI", self._request(connector, auth, "GET", "/me"), expect="id"
+        )
+        if failure:
+            return failure
         slug = str(connector.config.get("project_slug") or "").strip()
         if slug:
-            # Pipelines run in the default project: read it (M1-151).
+            # Pipelines run in the default project: read it.
             project = path_segment(slug, "project_slug", allow_slash=True)
             _, failure = await probe(
                 "CircleCI",
@@ -230,10 +238,7 @@ class CircleCIAdapter(IntegrationAdapter):
             return failure or IntegrationResult.success(
                 detail=f"CircleCI accepted the token for project {slug}."
             )
-        data, failure = await probe(
-            "CircleCI", self._request(connector, auth, "GET", "/me"), expect="id"
-        )
-        return failure or IntegrationResult.success(
+        return IntegrationResult.success(
             detail=f"CircleCI accepted the token ({data.get('login') or 'user'}). "
             "No default project is set, so none was checked."
         )
@@ -375,6 +380,18 @@ class AzurePipelinesAdapter(IntegrationAdapter):
 
     async def test_connection(self, connector, auth):
         project = self._project(connector)
+        # Ask for a 401 rather than the sign-in page (203) a token that is
+        # not accepted would otherwise draw, and prove the token on the
+        # connection data: a public project answers anyone (M1-151).
+        suppress = {"X-TFS-FedAuthRedirect": "Suppress"}
+        failure = await prove_identity(
+            "Azure Pipelines",
+            self._request(
+                connector, auth, "GET", "/_apis/connectionData", headers=suppress
+            ),
+        )
+        if failure:
+            return failure
         _, failure = await probe(
             "Azure Pipelines",
             self._request(
@@ -383,9 +400,7 @@ class AzurePipelinesAdapter(IntegrationAdapter):
                 "GET",
                 self._path(connector, None, ""),
                 params={"api-version": "7.1", "$top": 1},
-                # Ask for a 401 rather than the sign-in page (203) a token
-                # that is not accepted would otherwise draw (M1-151).
-                headers={"X-TFS-FedAuthRedirect": "Suppress"},
+                headers=suppress,
             ),
             expect="value",
             scope=f"project '{project}'",

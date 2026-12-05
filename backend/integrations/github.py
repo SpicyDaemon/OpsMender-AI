@@ -21,6 +21,7 @@ from backend.integrations.http import (
     default_http_client,
     path_segment,
     path_value,
+    status_text,
 )
 from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
@@ -159,7 +160,7 @@ class GitHubAdapter(IntegrationAdapter):
             detail = body.get("message") if isinstance(body, dict) else None
         except ValueError:
             detail = None
-        return f"GitHub HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        return status_text("GitHub", response) + (f": {detail}" if detail else "")
 
     async def _request(
         self,

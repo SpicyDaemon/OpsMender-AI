@@ -74,6 +74,14 @@ class StatuspageAdapter(IntegrationAdapter):
 
     async def test_connection(self, connector, auth):
         page = self._page(connector)
+        # The pages the key manages prove the key; then the page (M1-151).
+        _, failure = await probe(
+            "Statuspage",
+            self._request(connector, auth, "GET", "/pages"),
+            expect=lambda body: isinstance(body, list),
+        )
+        if failure:
+            return failure
         _, failure = await probe(
             "Statuspage",
             self._request(connector, auth, "GET", self._path(connector, None, "")),

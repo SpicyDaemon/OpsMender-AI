@@ -241,6 +241,9 @@ async def test_statuspage_reads_components_and_creates_incident():
         seen.append(request)
         assert request.headers["authorization"] == "OAuth status-token"
         path = request.url.path
+        if path.endswith("/pages"):
+            # The connection test proves the key on the page list (M1-151).
+            return httpx.Response(200, json=[{"id": "page-1"}])
         if path.endswith("/pages/page-1"):
             return httpx.Response(200, json={"id": "page-1"})
         if path.endswith("/components"):

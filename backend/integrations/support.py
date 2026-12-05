@@ -490,10 +490,15 @@ class AsanaAdapter(IntegrationAdapter):
         def found(body):
             return isinstance(body, dict) and isinstance(body.get("data"), dict)
 
+        # The account proves the token (M1-151).
+        data, failure = await probe(
+            "Asana", self._get(connector, auth, "/users/me"), expect=found
+        )
+        if failure:
+            return failure
         project = str(connector.config.get("project_id") or "").strip()
         if project:
-            # Tasks are listed and created in the default project: read it
-            # (M1-151).
+            # Tasks are listed and created in the default project: read it.
             _, failure = await probe(
                 "Asana",
                 self._get(
@@ -505,10 +510,7 @@ class AsanaAdapter(IntegrationAdapter):
             return failure or IntegrationResult.success(
                 detail=f"Asana accepted the token for project {project}."
             )
-        data, failure = await probe(
-            "Asana", self._get(connector, auth, "/users/me"), expect=found
-        )
-        return failure or IntegrationResult.success(
+        return IntegrationResult.success(
             detail=f"Asana accepted the token ({data['data'].get('name') or 'user'}). "
             "No default project is set, so none was checked."
         )

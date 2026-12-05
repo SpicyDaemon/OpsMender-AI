@@ -22,15 +22,23 @@ infrastructure connectors at **Admin → Integrations**.
   status, timestamp, and the last error. The probe is a read that needs the
   credential, and it passes only on the provider's own JSON answer: a
   rejected credential, a page from a proxy or a sign-in screen answering
-  200, and Azure DevOps' sign-in answer (HTTP 203) all fail. When the
-  connector has a default (repository, project, job, team, workspace,
-  namespace, table, page, application, space), **Test** reads that default,
-  so a credential limited to it passes and one that cannot reach it fails
-  with the default named; with no default it reads the account and says
-  none was checked. A rejected credential, a missing permission, a wrong
-  address, an untrusted certificate and an unreachable default each get
-  their own message. Kubernetes needs a token or request headers, and lists
-  one pod of the default namespace; Ansible reads the job templates rather
+  200, and Azure DevOps' sign-in answer (HTTP 203) all fail. Some providers
+  serve a wrong credential as an anonymous caller, who may read a public
+  repository or project, so **Test** first reads a route about the caller
+  (the account, the current user, Azure DevOps' connection data) and fails
+  on a refusal or an anonymous answer. GitHub, GitLab, Jenkins, Kubernetes
+  and Terraform Cloud refuse a wrong credential everywhere, so there it
+  reads only the default. When the connector has a default (repository,
+  project, job, team, workspace, namespace, table, page, application,
+  space), **Test** reads that default, so a credential that cannot reach it
+  fails with the default named; with no default it says none was checked.
+  A Bitbucket token limited to a repository may be refused the account: it
+  passes on a private repository, and on a public one it cannot be told
+  from a wrong credential. A rejected credential, a missing permission, a
+  rate limit, a wrong address, an untrusted certificate and an unreachable
+  default each get their own message. Kubernetes needs a token or request
+  headers, and lists one pod of the namespace (`default` when none is set);
+  Ansible reads the job templates rather
   than the ping route, which answers without a credential; Zendesk fails
   for an end user or the anonymous user; Freshservice reads the ticket
   list. Custom HTTP probes whatever path you name, so it still passes on

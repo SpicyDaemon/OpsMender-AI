@@ -20,8 +20,33 @@ from backend.integrations.http import (
     required,
     response_error,
 )
-from backend.integrations.probe import probe
+from backend.integrations.probe import probe, rejected
 from backend.integrations.registry import register_adapter
+
+
+async def prove_identity(provider: str, request) -> IntegrationResult | None:
+    """Why the connection data does not show a signed-in user, or ``None``.
+
+    A public project answers an anonymous caller, so reading it proves no
+    token; the connection data names the caller (M1-151).
+    """
+    data, failure = await probe(
+        provider,
+        request,
+        expect=lambda body: (
+            isinstance(body, dict) and isinstance(body.get("authenticatedUser"), dict)
+        ),
+    )
+    if failure:
+        return failure
+    user = data["authenticatedUser"]
+    marks = " ".join(
+        str(user.get(key) or "")
+        for key in ("descriptor", "subjectDescriptor", "providerDisplayName")
+    ).lower()
+    if not user.get("id") or "anonymous" in marks or "unauthenticated" in marks:
+        return rejected(provider, "it answered for an anonymous user")
+    return None
 
 
 class AzureDevOpsAdapter(IntegrationAdapter):
@@ -108,49 +133,45 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         # Ask for a 401 rather than the sign-in page (203) a token that is
         # not accepted would otherwise draw (M1-151).
         suppress = {"X-TFS-FedAuthRedirect": "Suppress"}
+        failure = await prove_identity(
+            "Azure DevOps",
+            self._request(
+                connector, auth, "GET", "/_apis/connectionData", headers=suppress
+            ),
+        )
+        if failure:
+            return failure
         project = str(connector.config.get("project") or "").strip()
         repository = str(connector.config.get("repository") or "").strip()
-        if project:
-            # Read the deepest default: it proves the token and its reach.
-            path = f"/_apis/projects/{path_segment(project, 'project')}"
-            scope = f"project '{project}'"
-            if repository:
-                path = (
-                    f"/{path_segment(project, 'project')}/_apis/git/repositories/"
-                    f"{path_segment(repository, 'repository')}"
-                )
-                scope = f"repository '{repository}' of project '{project}'"
-            _, failure = await probe(
-                "Azure DevOps",
-                self._request(
-                    connector,
-                    auth,
-                    "GET",
-                    path,
-                    params={"api-version": "7.1"},
-                    headers=suppress,
-                ),
-                expect="id",
-                scope=scope,
+        if not project:
+            return IntegrationResult.success(
+                detail="Azure DevOps accepted the token. No default project is "
+                "set, so none was checked."
             )
-            return failure or IntegrationResult.success(
-                detail=f"Azure DevOps accepted the token for the {scope}."
+        # Read the deepest default: the token must reach it.
+        path = f"/_apis/projects/{path_segment(project, 'project')}"
+        scope = f"project '{project}'"
+        if repository:
+            path = (
+                f"/{path_segment(project, 'project')}/_apis/git/repositories/"
+                f"{path_segment(repository, 'repository')}"
             )
+            scope = f"repository '{repository}' of project '{project}'"
         _, failure = await probe(
             "Azure DevOps",
             self._request(
                 connector,
                 auth,
                 "GET",
-                "/_apis/projects",
-                params={"api-version": "7.1", "$top": 1},
+                path,
+                params={"api-version": "7.1"},
                 headers=suppress,
             ),
-            expect="value",
+            expect="id",
+            scope=scope,
         )
         return failure or IntegrationResult.success(
-            detail="Azure DevOps accepted the token. No default project is set, "
-            "so none was checked."
+            detail=f"Azure DevOps accepted the token for the {scope}."
         )
 
     async def get_repository(

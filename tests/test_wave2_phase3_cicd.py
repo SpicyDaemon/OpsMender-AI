@@ -162,6 +162,9 @@ async def test_azure_pipelines_reads_runs_and_queues_pipeline():
         expected = base64.b64encode(b":ado-token").decode()
         assert request.headers["authorization"] == f"Basic {expected}"
         path = request.url.path
+        if path.endswith("/_apis/connectionData"):
+            # The connection test proves the token here first (M1-151).
+            return httpx.Response(200, json={"authenticatedUser": {"id": "u1"}})
         if path.endswith("/_apis/pipelines") and request.method == "GET":
             return httpx.Response(200, json={"value": [{"id": 8, "name": "Deploy"}]})
         if path.endswith("/_apis/pipelines/8") and request.method == "GET":

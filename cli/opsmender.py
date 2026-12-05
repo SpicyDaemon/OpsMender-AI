@@ -575,13 +575,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # -- check subcommand --------------------------------------------------------
 
 
-async def _check_server(server_cfg, timeout: float = 10.0) -> tuple[str, bool, str]:
+async def _check_server(
+    server_cfg, timeout: float = 10.0, *, pool=None, org_id=None
+) -> tuple[str, bool, str]:
     """Try to connect to one MCP server and list its tools.
+
+    With *org_id*, the server is a workspace server and opens through
+    *pool*, as a session opens it.
 
     Returns (server_name, success, detail_message).
     """
     try:
-        async with connect(server_cfg) as session:
+        async with (
+            connect(server_cfg)
+            if org_id is None
+            else pool.connect(org_id, server_cfg.name)
+        ) as session:
             tools = await list_tools(session)
             tool_names = [t.name for t in tools]
             return (
@@ -594,11 +603,12 @@ async def _check_server(server_cfg, timeout: float = 10.0) -> tuple[str, bool, s
 
 
 async def _run_check(cfg: Config) -> int:
-    """Validate config and test connectivity to all configured MCP servers.
+    """Validate config and test connectivity to the MCP servers `run` uses.
 
-    Servers are resolved through :class:`MCPServerPool` so newly added DB
-    entries appear without a restart.  Env-defined servers act as fallback
-    only when the database is unreachable.
+    These are the active servers of the instance's workspace, resolved
+    through :class:`MCPServerPool` as `opsmender run` resolves them (M1-183).
+    The environment's servers are checked instead when the workspace has
+    none, or when there is no reachable database or no workspace.
     """
     session_factory = None
     engine = None
@@ -610,7 +620,25 @@ async def _run_check(cfg: Config) -> int:
 
     pool = MCPServerPool(session_factory, env_fallback=cfg.mcp_servers)
     try:
-        servers = await pool.list_servers(active_only=True)
+        # The workspace, looked up as `run` looks it up.
+        org_id: uuid.UUID | None = None
+        if session_factory is not None:
+            try:
+                async with session_factory() as db:
+                    org = (
+                        await db.execute(
+                            select(Organization)
+                            .order_by(Organization.created_at)
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    org_id = org.id if org is not None else None
+            except Exception:
+                org_id = None
+        servers = await pool.list_servers(org_id, active_only=True)
+        if not servers:
+            servers = await pool.list_servers(None, active_only=True)
+        environment = await pool.list_servers(None, active_only=True)
         print(f"Config OK: {len(servers)} MCP server(s) available\n")
 
         if not servers:
@@ -623,7 +651,10 @@ async def _run_check(cfg: Config) -> int:
 
         all_ok = True
         for server in servers:
-            name, ok, detail = await _check_server(server)
+            # A workspace server opens through the pool, which adds a stored
+            # OAuth token, as in `run`; an environment server as configured.
+            server_org = None if any(server is env for env in environment) else org_id
+            name, ok, detail = await _check_server(server, pool=pool, org_id=server_org)
             status = "OK" if ok else "FAIL"
             print(f"  [{status}] {name} ({server.transport}): {detail}")
             if not ok:

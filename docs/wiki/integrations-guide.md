@@ -32,7 +32,9 @@ infrastructure connectors at **Admin → Integrations**.
   page and space scopes, or an Asana grant without the user scope) may be
   refused that route; with a default set, **Test** then passes if the
   default's read succeeds, and with none it says the credential lacks a
-  scope rather than calling it wrong.
+  scope rather than calling it wrong. An Azure DevOps token refused the
+  connection data passes only on a private project: a public project
+  answers anyone, so its read proves nothing.
   GitHub, GitLab, Jenkins, Kubernetes and Terraform Cloud refuse a wrong
   credential everywhere, so there it reads only the default (for Jenkins
   this is not confirmed). When the connector has a default (repository,

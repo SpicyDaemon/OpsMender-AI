@@ -182,7 +182,11 @@ KINDS = [
             "/acme/_apis/connectionData": {
                 "authenticatedUser": {"id": "u1", "providerDisplayName": "Ops"}
             },
-            "/acme/_apis/projects/Operations": {"id": "p1", "name": "Operations"},
+            "/acme/_apis/projects/Operations": {
+                "id": "p1",
+                "name": "Operations",
+                "visibility": "private",
+            },
             "/acme/_apis/projects": {"count": 1, "value": [{"name": "Operations"}]},
             "/Operations/_apis/git/repositories/service": {
                 "id": "r1",
@@ -328,6 +332,11 @@ KINDS = [
         {
             "/acme/_apis/connectionData": {
                 "authenticatedUser": {"id": "u1", "providerDisplayName": "Ops"}
+            },
+            "/acme/_apis/projects/Operations": {
+                "id": "p1",
+                "name": "Operations",
+                "visibility": "private",
             },
             "/acme/Operations/_apis/pipelines": {"count": 0, "value": []},
         },
@@ -894,3 +903,72 @@ async def test_without_a_default_a_scope_mismatch_is_not_called_a_wrong_credenti
         "needs (Jira HTTP 401: Unauthorized; scope does not match). Grant the "
         "scope, or set the connector's default so Test reads that instead."
     )
+
+
+ANONYMOUS_AZURE = {
+    "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "descriptor": "System:PublicAccess;aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "providerDisplayName": "Anonymous",
+}
+
+
+def _azure(identity: httpx.Response | None, visibility: str | None):
+    """An Azure DevOps organization: how the connection data answers this
+    token, and the project's visibility on every other route (``None``:
+    every other route answers 401, as the connection data does)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/_apis/connectionData"):
+            if identity is None:
+                return httpx.Response(401, json={"message": "Unauthorized"})
+            return httpx.Response(identity.status_code, json=identity.json())
+        if visibility is None:
+            return httpx.Response(401, json={"message": "Unauthorized"})
+        if path.endswith("/_apis/pipelines"):
+            return httpx.Response(200, json={"count": 0, "value": []})
+        return httpx.Response(
+            200, json={"id": "p1", "name": "Operations", "visibility": visibility}
+        )
+
+    return handler
+
+
+@pytest.mark.parametrize("kind_id", ["azure_devops", "azure_pipelines"])
+@pytest.mark.parametrize("status", [401, 403])
+async def test_azure_refused_the_connection_data_needs_a_private_project(
+    kind_id, status
+):
+    """With the connection data refused, a public project's 200 may be an
+    anonymous answer and proves nothing; a private project answers no
+    anonymous caller."""
+    item = BY_ID[kind_id]
+    provider = "Azure DevOps" if kind_id == "azure_devops" else "Azure Pipelines"
+    refused = httpx.Response(status, json={"message": "Unauthorized"})
+    public, _ = await _test(item, _azure(refused, "public"))
+    assert public.ok is False
+    assert public.error.startswith(
+        f"{provider} could not prove the token: it may not read the connection "
+        "data, and the project 'Operations' is public"
+    )
+    private, requests = await _test(item, _azure(refused, "private"))
+    assert private.ok is True, private.error
+    assert any(r.url.path.endswith("/_apis/projects/Operations") for r in requests)
+
+
+@pytest.mark.parametrize("kind_id", ["azure_devops", "azure_pipelines"])
+async def test_azure_wrong_tokens_as_a_public_organization_answers_them(kind_id):
+    """Observed on a public organization: a malformed token is served as an
+    anonymous caller on every route, and a well formed wrong PAT draws 401
+    on every route. Both fail as a rejected credential."""
+    item = BY_ID[kind_id]
+    anonymous = httpx.Response(
+        200,
+        json={"authenticatedUser": ANONYMOUS_AZURE, "authorizedUser": ANONYMOUS_AZURE},
+    )
+    served, _ = await _test(item, _azure(anonymous, "public"), secret=WRONG)
+    assert served.ok is False
+    assert "rejected the credential" in served.error
+    refused, _ = await _test(item, _azure(None, None), secret=WRONG)
+    assert refused.ok is False
+    assert "rejected the credential" in refused.error

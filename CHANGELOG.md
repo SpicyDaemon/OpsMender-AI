@@ -111,11 +111,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marked `X-Is-Logged-In: false`. A credential granted only what the
   connector's calls need may be refused that route: a 403, Atlassian's
   "scope does not match", or on Azure DevOps any 401 or 403, is then left
-  to the default's read, which must succeed, and with no default set it
-  is reported as a missing scope, not a wrong credential. The test reads
-  only the default where the provider is known or believed to refuse a
-  wrong credential with 401 even on a public default (GitHub, GitLab,
-  Jenkins, Kubernetes, Terraform Cloud). With a default set it then
+  to the default's read, which must succeed (on Azure DevOps the project
+  must also be private, since a public one answers anyone), and with no
+  default set it is reported as a missing scope, not a wrong credential.
+  The test reads only the default where the provider is known or believed
+  to refuse a wrong credential with 401 even on a public default (GitHub,
+  GitLab, Jenkins, Kubernetes, Terraform Cloud). With a default set it then
   reads that default (repository, project, job, team, workspace,
   namespace, table or page), so a credential that cannot reach it fails
   with the default named. Kubernetes needs a token or request headers and

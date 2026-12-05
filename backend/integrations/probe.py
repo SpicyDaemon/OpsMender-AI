@@ -183,9 +183,9 @@ async def probe(
     then succeed. Such a refusal returns neither a body nor a failure:
     "scope" takes only a refusal that says the scope does not match,
     "refusal" also any 403 (for a provider that answers a wrong credential
-    with 401, not 403), "any" also a 401 (for a provider that answers a
-    wrong credential as an anonymous caller, which the identity read then
-    shows). A rate limit is never one.
+    with 401, not 403), "any" also a 401 (Azure DevOps, whose caller must
+    then prove itself another way, see ``azure_devops.prove_private_project``).
+    A rate limit is never one.
     """
     try:
         result = await request

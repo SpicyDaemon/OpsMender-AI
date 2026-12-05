@@ -22,7 +22,10 @@ from backend.integrations.http import (
     required,
     response_error,
 )
-from backend.integrations.azure_devops import prove_identity
+from backend.integrations.azure_devops import (
+    prove_identity,
+    prove_private_project,
+)
 from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
@@ -384,13 +387,28 @@ class AzurePipelinesAdapter(IntegrationAdapter):
         # not accepted would otherwise draw, and prove the token on the
         # connection data: a public project answers anyone (M1-151).
         suppress = {"X-TFS-FedAuthRedirect": "Suppress"}
-        failure = await prove_identity(
+        failure, proven = await prove_identity(
             "Azure Pipelines",
             self._request(
                 connector, auth, "GET", "/_apis/connectionData", headers=suppress
             ),
             limited=True,
         )
+        if not failure and not proven:
+            # Refused the connection data: only a private project proves the
+            # token was not served as an anonymous caller.
+            failure = await prove_private_project(
+                "Azure Pipelines",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/_apis/projects/{path_segment(project, 'project')}",
+                    params={"api-version": "7.1"},
+                    headers=suppress,
+                ),
+                project,
+            )
         if failure:
             return failure
         _, failure = await probe(

@@ -50,6 +50,19 @@ class TerraformCloudAdapter(IntegrationAdapter):
             mutating=True,
             always_requires_approval=True,
         ),
+        # A run that apply can confirm later (M1-195). Queuing it changes
+        # the workspace's run queue and may hold its lock until the run is
+        # applied or discarded, so it is asked like an apply.
+        IntegrationCapability(
+            "create_run",
+            "Queue a Terraform run that plans and then waits for confirmation "
+            "(auto-apply off). It takes the workspace's run queue and may "
+            "lock the workspace until it is applied or discarded. Confirm it "
+            "later with apply and the run_id this returns.",
+            classification="destructive",
+            mutating=True,
+            always_requires_approval=True,
+        ),
     )
 
     def __init__(self, *, http_client_factory: HttpClientFactory | None = None):
@@ -213,6 +226,105 @@ class TerraformCloudAdapter(IntegrationAdapter):
             connector, auth, "POST", "/runs", json=payload
         )
         return failure or IntegrationResult.success(run=response.json().get("data"))
+
+    async def create_run(
+        self,
+        connector,
+        auth,
+        workspace_id: str | None = None,
+        message: str | None = None,
+        workspace_name: str | None = None,
+    ):
+        workspace_id = required(
+            workspace_id or connector.config.get("workspace_id"), "workspace_id"
+        )
+        if not workspace_name:
+            return unpinned("terraform_cloud.create_run", "workspace")
+        # Read again just before queuing: still in the connector's
+        # organization, and still not applying runs by itself.
+        _, refused = await self._runnable_workspace(connector, auth, workspace_id)
+        if refused:
+            return refused
+        payload = {
+            "data": {
+                "type": "runs",
+                "attributes": {
+                    "message": message or "Queued through OpsMender",
+                    # Not speculative, so apply can confirm it; never applied
+                    # without that confirmation.
+                    "plan-only": False,
+                    "auto-apply": False,
+                },
+                "relationships": {
+                    "workspace": {"data": {"type": "workspaces", "id": workspace_id}}
+                },
+            }
+        }
+        response, failure = await self._request(
+            connector, auth, "POST", "/runs", json=payload
+        )
+        if failure:
+            return failure
+        data = response.json().get("data") or {}
+        return IntegrationResult.success(
+            run_id=data.get("id"),
+            workspace_id=workspace_id,
+            status=(data.get("attributes") or {}).get("status"),
+            # Terraform plans the run, then waits: nothing is applied until
+            # an approved apply confirms this run.
+            needs_confirmation=True,
+            run=data,
+        )
+
+    async def pin_create_run(
+        self, connector, auth, workspace_id: str | None = None, **_: Any
+    ):
+        """The workspace the run is queued in, read before the approval
+        (M1-195), and named on it. A workspace outside the connector's
+        organization, or one that applies runs by itself, is refused."""
+        workspace_id = required(
+            workspace_id or connector.config.get("workspace_id"), "workspace_id"
+        )
+        name, refused = await self._runnable_workspace(connector, auth, workspace_id)
+        if refused:
+            return refused
+        return IntegrationResult.success(workspace_id=workspace_id, workspace_name=name)
+
+    async def _runnable_workspace(self, connector, auth, workspace_id):
+        """The workspace's name when a run may be queued there, or the
+        refusal."""
+        response, failure = await self._request(
+            connector,
+            auth,
+            "GET",
+            f"/workspaces/{path_segment(workspace_id, 'workspace_id')}",
+        )
+        if failure:
+            return None, failure
+        data = response.json().get("data") or {}
+        attributes = data.get("attributes") or {}
+        relationships = data.get("relationships") or {}
+        organization = (
+            (relationships.get("organization") or {}).get("data") or {}
+        ).get("id")
+        configured = self._organization(connector)
+        shown = str(workspace_id)[:80]
+        if organization != configured:
+            return None, IntegrationResult.failure(
+                f"Workspace {shown} belongs to the organization "
+                f"'{str(organization)[:80]}', not '{configured}', the connector's "
+                "organization; no run was queued."
+            )
+        if attributes.get("auto-apply") is not False:
+            # On such a workspace queuing the run would be the apply, with
+            # no second approval.
+            return None, IntegrationResult.failure(
+                f"Workspace {shown} applies runs automatically (its auto-apply "
+                "setting is on or not reported), so a run queued there could "
+                "apply without a second approval; no run was queued. Use plan "
+                "for a speculative plan, or turn auto-apply off on the workspace."
+            )
+        return str(attributes.get("name") or workspace_id), None
 
     async def apply(
         self,

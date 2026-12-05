@@ -493,6 +493,10 @@ class BitbucketAdapter(IntegrationAdapter):
 
 
 _INTERNAL_COMMENT = {"key": "sd.public.comment", "value": {"internal": True}}
+# The same property marking a comment public (M1-195): on a Jira Service
+# Management request the customer sees it; elsewhere it is an ordinary
+# comment.
+_PUBLIC_COMMENT = {"key": "sd.public.comment", "value": {"internal": False}}
 
 
 def _adf(text: str) -> dict[str, Any]:
@@ -519,6 +523,18 @@ class JiraAdapter(IntegrationAdapter):
         IntegrationCapability("list_transitions", "List issue transitions."),
         IntegrationCapability(
             "transition_issue", "Transition an issue.", "caution", True
+        ),
+        # A reply the customer of a Jira Service Management request sees,
+        # and may be emailed (M1-195): its own action, destructive and
+        # always asked. comment_issue stays internal.
+        IntegrationCapability(
+            "public_comment_issue",
+            "Add a public comment to an issue; on a Jira Service Management "
+            "request the customer sees it and may be emailed.",
+            classification="destructive",
+            mutating=True,
+            always_requires_approval=True,
+            customer_facing=True,
         ),
     )
 
@@ -667,6 +683,21 @@ class JiraAdapter(IntegrationAdapter):
             # comment is internal (M1-152). Other projects keep it as an
             # ordinary comment property.
             json={"body": value, "properties": [_INTERNAL_COMMENT]},
+        )
+        return failure or IntegrationResult.success(comment=response.json())
+
+    async def public_comment_issue(self, connector, auth, issue_key: str, body: str):
+        text = required(body, "body")
+        value = _adf(text) if self._cloud(connector) else text
+        response, failure = await self._request(
+            connector,
+            auth,
+            "POST",
+            f"/issue/{_issue_key(issue_key)}/comment",
+            # The issue comment route with the property, not the Service
+            # Management request route, so that on any other project the
+            # comment is an ordinary comment instead of a refusal.
+            json={"body": value, "properties": [_PUBLIC_COMMENT]},
         )
         return failure or IntegrationResult.success(comment=response.json())
 

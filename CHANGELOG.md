@@ -55,6 +55,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only, with control characters shown as escapes. The masking is pattern
   matching; troubleshooting lists what it misses and the file's other
   limits.
+- Three connector actions an approval can now ask for. Statuspage
+  `update_incident` posts an update to an incident of the configured page,
+  with a new status (investigating, identified, monitoring, or resolved to
+  close it) and an optional body; Jira `public_comment_issue` adds a
+  comment the customer of a Jira Service Management request sees (an
+  ordinary comment on any other project), while `comment_issue` stays
+  internal; Terraform Cloud `create_run` queues a run that plans and then
+  waits for confirmation, with auto-apply off, whose `run_id` a later
+  `apply` confirms (`plan` stays speculative). All three are destructive
+  and always ask an operator; the Statuspage and Jira actions are marked
+  customer-facing. As with the other pinned actions, the target is read
+  before anyone is asked: the Statuspage approval names the incident, its
+  current status and whether subscribers will be told (only with
+  `deliver_notifications` true, sent as false otherwise), and an incident
+  whose status changed since, or one of another page or a scheduled
+  maintenance, is refused; the Terraform approval names the workspace, and
+  a workspace outside the connector's organization, or one whose own
+  auto-apply setting is on (where queuing the run would be the apply), is
+  refused when asked and again before the run is queued.
 
 ### Changed
 

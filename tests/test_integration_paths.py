@@ -24,6 +24,8 @@ IDENTIFIERS = {
     "parent_id": ("321", "322"),
     "ticket_id": ("321", "322"),
     "task_id": ("321", "322"),
+    # A Statuspage incident's statuses are a fixed list (M1-195).
+    "status": ("investigating", "resolved"),
 }
 TRAVERSAL = (
     ".",
@@ -101,6 +103,10 @@ PINNED = {
     ("azure_devops", "merge_pull_request"): {"last_merge_source_commit": "abc123"},
     ("kubernetes", "delete_pod"): {"uid": "uid-1"},
     ("terraform_cloud", "apply"): {"run_workspace_id": "ws-1"},
+    # M1-195: the incident's status and the run's workspace, read when the
+    # approval was asked.
+    ("statuspage", "update_incident"): {"current_status": "investigating"},
+    ("terraform_cloud", "create_run"): {"workspace_name": "api-prod"},
     ("zendesk", "update_ticket"): {"fields": {"status": "open"}},
     ("freshservice", "update_ticket"): {"fields": {"status": 2}},
     ("linear", "update_issue"): {"fields": {"title": "Fixture title"}},
@@ -109,6 +115,8 @@ PINNED = {
 }
 # ServiceNow uses only the tables its connector allows (M1-152).
 SWEEP_CONFIG = {"servicenow": {"allowed_tables": "table-first,second"}}
+# An incident update goes to the configured page only (M1-195).
+ACTION_CONFIG = {("statuspage", "update_incident"): {"page_id": "page-first"}}
 
 
 @pytest.mark.parametrize(("kind", "action"), ACTIONS)
@@ -117,7 +125,7 @@ async def test_action_path_arguments_are_confined(kind, action):
     contract = adapter.arguments_for(action, _connector(kind))
     baseline = {arg.name: _sample(arg) for arg in contract if arg.required}
     baseline.update(PINNED.get((kind, action), {}))
-    config = SWEEP_CONFIG.get(kind)
+    config = ACTION_CONFIG.get((kind, action)) or SWEEP_CONFIG.get(kind)
     # This action permits an empty JSON object at the contract boundary,
     # but requires a field before it can construct a provider request.
     if action == "update_work_item":

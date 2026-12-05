@@ -1122,3 +1122,147 @@ async def test_an_approved_delete_sends_the_grace_period_the_request_showed(
     (delete,) = deletes
     assert delete.url.params["gracePeriodSeconds"] == "45"
     assert _body(delete)["preconditions"] == {"uid": "uid-1"}
+
+
+# ─── Second review: invisible characters, UTF-16 length, shown pins, 422 ───
+
+
+INVISIBLE = [
+    "\u202e",  # right-to-left override (the reviewer's probe)
+    "\u2066",  # left-to-right isolate
+    "\u2067",  # right-to-left isolate
+    "\u2068",  # first strong isolate
+    "\u2069",  # pop directional isolate
+    "\u200e",  # left-to-right mark
+    "\u200f",  # right-to-left mark
+    "\u061c",  # Arabic letter mark
+    "\u200d",  # zero-width joiner
+    "\u200b",  # zero-width space
+    "\x07",  # a control character
+]
+
+
+def test_a_direction_override_cannot_make_a_value_read_as_another():
+    # Shown as "into main" by Slack, Discord and Telegram on f9d5600f.
+    text = _format_approval_list([_listed({"base_branch": "\u202eniam"})])
+    assert "\u202e" not in text
+    assert text.splitlines()[1].endswith(": `into niam`")
+
+
+@pytest.mark.parametrize("mark", INVISIBLE)
+def test_no_invisible_character_reaches_the_chat_list(mark):
+    import unicodedata
+
+    text = _format_approval_list(
+        [
+            _listed(
+                {"owner": f"ac{mark}me", "repo": f"a{mark}pi", "base_branch": "@here"},
+                tool=f"integration__git{mark}hub__merge_pull_request__x",
+            )
+        ]
+    )
+    line = text.splitlines()[1]
+    assert "action `integration__github__merge_pull_request__x`" in line
+    assert line.endswith(": `acme/api into @\u200bhere`")
+    # The only invisible character left is the zero-width space the list
+    # puts after an "@" itself.
+    for index, ch in enumerate(text):
+        if unicodedata.category(ch) in {"Cf", "Cc"} and ch != "\n":
+            assert ch == "\u200b" and text[index - 1] == "@"
+
+
+def test_the_chat_list_limit_is_counted_in_utf16_code_units():
+    face = "\U0001f600" * 60
+    values = {
+        name: face
+        for name in (
+            "project",
+            "repo",
+            "pull_number",
+            "sha",
+            "base_branch",
+            "merge_strategy",
+            "pod",
+            "namespace",
+            "grace_period_seconds",
+            "run_id",
+            "run_workspace_name",
+            "run_workspace_id",
+        )
+    }
+    for count in (2, 5, 14):
+        text = _format_approval_list([_listed(values)] * count)
+        assert len(text.encode("utf-16-le")) // 2 <= 1900, count
+        lines = text.splitlines()[1:]
+        if lines[-1].startswith("... and "):
+            assert len(lines) - 1 + int(lines[-1].split()[2]) == count
+        else:
+            assert len(lines) == count
+
+
+# Every pin that only describes the target to the approver, with the action
+# that carries it and why the action does not act on it. A new shown pin
+# fails here until it is listed with its reason.
+SHOWN_PINS = {
+    ("terraform_cloud", "apply", "run_workspace_name"): (
+        "the run's workspace id is what is checked; the name is display only"
+    ),
+    ("zendesk", "update_ticket", "customer_facing"): (
+        "a mark for the approver; the ticket receives only fields"
+    ),
+    ("freshservice", "update_ticket", "customer_facing"): (
+        "a mark for the approver; the ticket receives only fields"
+    ),
+}
+
+
+def test_a_shown_pin_is_never_a_value_an_action_runs_on():
+    import inspect
+
+    from backend.integrations.registry import get_adapter
+
+    declared = set()
+    for kind in {key[0] for key in SHOWN_PINS} | {
+        kind
+        for kind in _ADAPTERS
+        if getattr(get_adapter(kind), "shown_pins", frozenset())
+    }:
+        adapter = get_adapter(kind)
+        for capability in adapter.capabilities:
+            method = getattr(adapter, capability.action, None)
+            if not callable(method):
+                continue
+            taken = set(inspect.signature(method).parameters) & adapter.shown_pins
+            for name in taken:
+                declared.add((kind, capability.action, name))
+                # Named in the signature and nowhere else in the method.
+                source = inspect.getsource(method)
+                assert source.count(name) == 1, (kind, capability.action, name)
+    assert declared == set(SHOWN_PINS)
+
+
+async def test_a_restart_refused_for_another_uid_with_422_says_it_was_recreated():
+    deployment = _Deployment()
+    real = deployment.handler
+
+    def immutable(request):
+        if request.method == "PATCH":
+            deployment.patches.append(request)
+            return httpx.Response(
+                422,
+                json={
+                    "message": 'Deployment.apps "ratings" is invalid: '
+                    "metadata.uid: Invalid value: field is immutable"
+                },
+            )
+        return real(request)
+
+    deployment.handler = immutable
+    result = await deployment.adapter().safe_invoke(
+        "restart_deployment",
+        _connector("kubernetes", {"namespace": "shop"}),
+        AUTH,
+        {"deployment": "ratings", "namespace": "shop", "uid": "uid-d1"},
+    )
+    assert not result.ok and "now another object" in result.error
+    assert "422" in result.error and len(deployment.patches) == 1

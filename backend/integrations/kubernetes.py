@@ -347,10 +347,17 @@ class KubernetesAdapter(IntegrationAdapter):
         namespace = self._namespace(connector, namespace)
         # Read again just before the restart: a deployment paused or
         # recreated since the approval is not restarted (M1-192). The patch
-        # carries the UID, so the API server refuses (409) another object
-        # under the name. Kubernetes answers 409 to a conflicting write too:
-        # then the deployment is read and checked once more and the patch
-        # sent once more.
+        # also carries the UID, which the API server is expected to refuse
+        # for another object under the name, with 409 or 422; which one is
+        # not confirmed. A 409 is not expected from a concurrent write (the
+        # server applies a patch again on its own), but if one comes the
+        # deployment is read and checked once more and the patch sent once
+        # more; a second 409 fails the call. Not caught: a pause made in the
+        # moment between the read and the patch.
+        recreated = (
+            f"The deployment '{deployment}' is now another object, not the one "
+            "approved; it was not restarted. Ask for the restart again."
+        )
         for _ in range(2):
             metadata, failure = await self._restartable(
                 connector, auth, deployment, namespace
@@ -359,9 +366,7 @@ class KubernetesAdapter(IntegrationAdapter):
                 return failure
             if metadata.get("uid") != uid:
                 return IntegrationResult.failure(
-                    f"The deployment '{deployment}' is now another object (UID "
-                    f"{str(metadata.get('uid'))[:40]}), not the one approved; it "
-                    "was not restarted. Ask for the restart again."
+                    f"{recreated} (UID now {str(metadata.get('uid'))[:40]})"
                 )
             restarted_at = datetime.now(timezone.utc).isoformat()
             response, failure = await self._request(
@@ -388,7 +393,10 @@ class KubernetesAdapter(IntegrationAdapter):
                 return IntegrationResult.success(
                     deployment=response.json(), restarted_at=restarted_at
                 )
-            if not (failure.error or "").startswith("Kubernetes HTTP 409"):
+            error = failure.error or ""
+            if error.startswith("Kubernetes HTTP 422") and "uid" in error.lower():
+                return IntegrationResult.failure(f"{recreated} ({error[:200]})")
+            if not error.startswith("Kubernetes HTTP 409"):
                 return failure
         return IntegrationResult.failure(
             f"The deployment '{deployment}' kept changing while OpsMender "

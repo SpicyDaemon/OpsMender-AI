@@ -761,10 +761,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `restart_deployment` reads the deployment before anyone is asked and
   carries its UID: a paused deployment, which takes the restart and rolls
   nothing out, is refused, and the deployment is read again before the
-  restart, whose patch carries the UID. If Kubernetes answers the patch
-  with 409 (a write in between), the deployment is read and checked once
-  more and the patch sent once more; a second 409 fails the call, saying
-  the restart was not made. An Azure DevOps completion now reports what
+  restart, whose patch also carries the UID (Kubernetes is expected to
+  refuse it for another deployment under the name, with 409 or 422; not
+  confirmed). If Kubernetes answers the patch with 409, the deployment is
+  read and checked once more and the patch sent once more; a second 409
+  fails the call, saying the restart was not made. A pause made in the
+  moment between that read and the patch is not caught. An Azure DevOps
+  completion now reports what
   Azure did: `merged: true` only when the pull request reads completed,
   otherwise `merged: false` with the status and merge status Azure gave,
   `completion_queued: true` only when its merge status is queued (a
@@ -782,11 +785,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was read for each request (repository, pull request, short commit and
   base branch; namespace and pod or deployment; the Terraform run and
   workspace) as named values, masked like other tool text and shown in a
-  code span with backticks, `<`, `>` and `@` replaced, so a value cannot
-  mention a channel, form a link or change the formatting on any chat
-  platform (the tool name likewise). The list stays under 1,900
-  characters: facts are shortened first, then the last requests are
-  counted as "and N more". A Zendesk or Freshservice `update_ticket` that
+  code span, with invisible characters (direction overrides, isolates,
+  joiners, controls) dropped and backticks, `<`, `>` and `@` replaced, so
+  a value cannot mention a channel, form a link, read as something else
+  or change the formatting on any chat platform (the tool name likewise).
+  The list stays under 1,900 UTF-16 code units, as Discord and Telegram
+  count: facts are shortened first, then the last requests are counted as
+  "and N more". A Zendesk or Freshservice `update_ticket` that
   sets solved, closed or resolved, which the requester may be emailed
   about, carries `customer_facing: true` on its request; its safety class
   and when it is asked do not change. That mark and the workspace name are

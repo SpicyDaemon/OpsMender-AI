@@ -7,6 +7,7 @@ audit logging, and command handlers.
 from __future__ import annotations
 
 import asyncio
+import unicodedata
 import uuid
 from dataclasses import dataclass
 
@@ -141,15 +142,27 @@ def _format_session_list(sessions) -> str:
 # reads the same on every platform: Telegram's renderer and Discord would
 # show an entity as typed. An ``&`` alone forms nothing once ``<`` and ``>``
 # cannot appear.
-_CHAT_UNSAFE = str.maketrans({"`": "'", "<": "‹", ">": "›", "@": "@​"})
-# Discord refuses a message over 2,000 characters; the list stays under it.
+_CHAT_UNSAFE = str.maketrans({"`": "'", "<": "\u2039", ">": "\u203a", "@": "@\u200b"})
+# Invisible characters a value could use to read as something else: format
+# characters (a right-to-left override, isolates, joiners, marks), controls,
+# surrogates, private use and unassigned code points. Dropped before the
+# replacement above adds its own zero-width space after an ``@``.
+_INVISIBLE = frozenset({"Cf", "Cc", "Cs", "Co", "Cn"})
+# Discord refuses a message over 2,000 characters, counted in UTF-16 code
+# units as Telegram counts its 4,096; the list stays under it.
 _CHAT_LIMIT = 1900
 
 
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _chat_text(value: object, limit: int) -> str:
-    """``value`` on one line, masked like any tool text, made inert for
-    every chat platform and cut to ``limit``."""
-    text, _ = redact_value(" ".join(str(value).split()))
+    """``value`` on one line, without invisible characters, masked like any
+    tool text, made inert for every chat platform and cut to ``limit``."""
+    text = " ".join(str(value).split())
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in _INVISIBLE)
+    text, _ = redact_value(text)
     text = str(text).translate(_CHAT_UNSAFE)
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
@@ -252,13 +265,13 @@ def _format_approval_list(requests) -> str:
     # message over the platform's limit is refused or cut silently.
     for facts_limit in (None, 120, 40):
         lines = [_approval_line(request, facts_limit) for request in requests]
-        if len("\n".join([header, *lines])) <= _CHAT_LIMIT:
+        if _utf16_units("\n".join([header, *lines])) <= _CHAT_LIMIT:
             return "\n".join([header, *lines])
     shown: list[str] = []
     for index, line in enumerate(lines):
         rest = len(lines) - index - 1
         more = f"... and {rest} more; see Approvals in OpsMender." if rest else ""
-        if len("\n".join([header, *shown, line, more])) > _CHAT_LIMIT:
+        if _utf16_units("\n".join([header, *shown, line, more])) > _CHAT_LIMIT:
             more = f"... and {len(lines) - index} more; see Approvals in OpsMender."
             return "\n".join([header, *shown, more])
         shown.append(line)

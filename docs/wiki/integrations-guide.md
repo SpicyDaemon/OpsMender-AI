@@ -174,10 +174,13 @@ approved call sends exactly it:
 - `restart_deployment` carries the deployment's namespace and UID. A paused
   deployment (`spec.paused`) takes the restart and rolls nothing out, so it
   is not put to anyone; the deployment is read again before the restart,
-  and the patch carries the UID, so Kubernetes refuses it for another
-  deployment under the name. A 409 from a write in between makes the
-  connector read and check the deployment once more and send the patch
-  once more; a second 409 fails the call, saying the restart was not made.
+  and the patch also carries the UID, which Kubernetes is expected to
+  refuse for another deployment under the name (with 409 or 422; which one
+  is not confirmed, and a 422 that names the UID is reported as a
+  recreated deployment). A 409 makes the connector read and check the
+  deployment once more and send the patch once more; a second 409 fails
+  the call, saying the restart was not made. A pause made in the moment
+  between the connector's last read and the patch is not caught.
 - A Terraform apply carries the run's workspace, by id and by name. A run of
   a workspace outside the connector's organization, or one that cannot be
   applied, is not put to anyone, and the run is read again before the
@@ -643,11 +646,13 @@ Telegram currently supports incident lookup, session status, and approval comman
   a Terraform run and its workspace's name and id; `customer-facing` for a
   ticket update that may email the requester. Only these named values are
   shown, masked like other tool text, never a whole parameter object. They
-  are shown in a code span with backticks, `<`, `>` and `@` replaced by
-  lookalike characters, so a value the model or a provider wrote cannot
-  mention a channel, form a link or change the formatting on any chat
-  platform. The list stays under 1,900 characters: the facts are shortened
-  first, then the last requests are counted as "and N more".
+  are shown in a code span, with invisible characters (direction
+  overrides, isolates, joiners, controls) dropped and backticks, `<`, `>`
+  and `@` replaced by lookalike characters, so a value the model or a
+  provider wrote cannot mention a channel, form a link, read as something
+  else or change the formatting on any chat platform. The list stays under
+  1,900 UTF-16 code units, as Discord and Telegram count: the facts are
+  shortened first, then the last requests are counted as "and N more".
 - `/approve <approval-id>` approves a pending request.
 - `/reject <approval-id>` rejects a pending request.
 - `/chat <session-id> <message>` relays a message into the target session's

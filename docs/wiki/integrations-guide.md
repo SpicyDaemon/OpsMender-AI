@@ -447,13 +447,15 @@ health, sync state, and managed-resource diff reads are safe. Sync and rollback
 always require Operator Approval.
 
 **Test** first reads the session's user info, which Argo CD answers whatever
-the token, and fails as a rejected credential when it says the caller is not
-logged in: with anonymous access on, Argo CD serves a wrong token as the
-anonymous user, who may read applications. A server with authentication
-turned off (`server.disable.auth`) logs nobody in, so **Test** fails there.
-It then reads the default application with the token, or lists the
-applications the token can see when no default is set, and accepts only Argo
-CD's own answer. A rejected token, an application the token may not read and
+the token and which says whether the token was signed in. It then reads the
+default application with the token, or lists the applications the token can
+see when no default is set, and accepts only Argo CD's own answer. A token
+Argo CD refuses there fails with Argo CD's reason (an expired token, an
+invalid session). A token that was not signed in but was served anyway fails
+as not proven: with anonymous access on, Argo CD serves a wrong token as the
+anonymous user, who may read applications, and a server with authentication
+turned off (`server.disable.auth`) signs nobody in, so **Test** cannot prove
+a token there. A rejected token, an application the token may not read and
 an address that is not Argo CD's API (the web interface, a proxy) each get
 their own message. A scoped account needs `get` on its applications (and
 `sync` to synchronize them) in Argo CD's RBAC policy.

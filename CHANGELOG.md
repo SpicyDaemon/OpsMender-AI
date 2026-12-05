@@ -132,18 +132,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator's Test changes a connector's health.
 - Azure DevOps, Azure Pipelines and Argo CD now prove the credential
   outside Test as well. Azure DevOps answers a token it does not accept
-  with its sign-in page and HTTP 203 unless asked for a 401, and only Test
-  asked: a session's `get_file` with an expired token returned the sign-in
-  page as the file, and the other actions failed on reading it. Every
+  with its sign-in page and HTTP 203 unless asked for a 401 (this rests on
+  community reports, not on Microsoft's reference), and only Test asked: a
+  session's `get_file` with an expired token could return the sign-in page
+  as the file, and the other actions could fail on reading it. Every
   Azure DevOps and Azure Pipelines request now asks for a 401, and a 203
   fails any action as a rejected credential, with the message Test gives,
   "rejected the credential (... HTTP 203: it answered with its sign-in
   page)"; an HTML file in a repository, answered 200, is still returned as
   the file. Argo CD's Test passed a wrong token when the server has
-  anonymous access on, since Argo CD then serves it as the anonymous user;
-  Test now first reads the session's user info and fails as a rejected
-  credential when it says the caller is not logged in. A server with
-  authentication turned off logs nobody in, so its Test now fails. A
+  anonymous access on, since Argo CD then serves it as the anonymous user.
+  Test now first reads the session's user info, which says whether the
+  token was signed in, then the application as before: a token Argo CD
+  refuses there still fails with Argo CD's reason (an expired token, an
+  invalid session), and a token served without being signed in fails as
+  not proven. A server with authentication turned off signs nobody in, so
+  its Test now fails. A
   Kubernetes connector with custom authentication passed Test with headers
   that carry no credential (Accept, Content-Type, User-Agent, impersonation
   headers, an authenticating proxy's group and extra headers) where the

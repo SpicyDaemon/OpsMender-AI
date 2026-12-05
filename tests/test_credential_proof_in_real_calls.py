@@ -8,7 +8,8 @@ header and read a 203 as a rejected credential in Test only, so a real
 other actions failed on parsing it. Argo CD with anonymous access on serves a
 wrong token as the anonymous user, who may read applications; its user info
 route answers whatever the token, with ``loggedIn`` only for a token it
-accepted (Argo CD's ``server/session`` and ``server/server.go``). A
+signed in, and gives no reason for one it did not (Argo CD's
+``server/session`` and ``server/server.go``). A
 Kubernetes connector with custom auth took any request header as a
 credential.
 """
@@ -165,26 +166,53 @@ async def test_a_real_html_file_is_returned_as_the_file():
     assert requests[0].headers["X-TFS-FedAuthRedirect"] == "Suppress"
 
 
-# Argo CD with anonymous access on.
+# Argo CD: the user info says whether the token was signed in; the
+# application read says why not, when Argo CD refuses it.
 
 GOOD = "fake-argocd-token"
+NOT_SIGNED_IN = (
+    "Argo CD did not sign the token in and served the request as it serves "
+    "one without a credential, which it does when anonymous access is on or "
+    "authentication is turned off on the server: the token is not proven. "
+    "Create a new token and save it in the connector; on a server with "
+    "authentication turned off, Test cannot prove a token."
+)
 
 
-def _argocd(anonymous_userinfo: dict):
+def _argocd(anonymous_userinfo: dict, *, anonymous_access: bool = True):
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         known = request.headers.get("authorization") == f"Bearer {GOOD}"
         if request.url.path == "/api/v1/session/userinfo":
+            # Answered whatever the token, anonymous access on or off.
             if known:
                 return httpx.Response(
                     200, json={"loggedIn": True, "username": "ops", "iss": "argocd"}
                 )
             return httpx.Response(200, json=anonymous_userinfo)
+        if not known and not anonymous_access:
+            return httpx.Response(
+                401,
+                json={
+                    "error": "token is expired",
+                    "code": 16,
+                    "message": "token is expired",
+                },
+            )
         # The anonymous user's role may read the applications.
         if request.url.path == "/api/v1/applications/payments":
             return httpx.Response(200, json={"metadata": {"name": "payments"}})
+        if request.url.path.startswith("/api/v1/applications/"):
+            return httpx.Response(
+                403,
+                json={
+                    "error": "permission denied",
+                    "code": 7,
+                    "message": "permission denied",
+                },
+            )
         return httpx.Response(200, json={"items": [{"metadata": {"name": "a"}}]})
 
     adapter = ArgoCDAdapter(
@@ -205,21 +233,41 @@ def _argocd_connector(**config) -> IntegrationConnector:
     )
 
 
-@pytest.mark.parametrize("config", [{"application": "payments"}, {}])
+@pytest.mark.parametrize(
+    ("config", "read"),
+    [
+        ({"application": "payments"}, "/api/v1/applications/payments"),
+        # The anonymous role may not read this one: still not its fault.
+        ({"application": "billing"}, "/api/v1/applications/billing"),
+        ({}, "/api/v1/applications"),
+    ],
+)
 @pytest.mark.parametrize("anonymous", [{}, {"loggedIn": False}])
-async def test_argocd_with_anonymous_access_fails_a_wrong_token(config, anonymous):
+async def test_argocd_with_anonymous_access_fails_a_wrong_token(
+    config, read, anonymous
+):
     adapter, requests = _argocd(anonymous)
     result = await adapter.safe_invoke(
         "test_connection", _argocd_connector(**config), {"token": "wrong"}
     )
     assert result.ok is False
-    assert result.error == (
-        "Argo CD rejected the credential (its user info says the caller is not "
-        "logged in). Check it, and the username or email where one is needed, "
-        "and save it again."
+    assert result.error == NOT_SIGNED_IN
+    assert [r.url.path for r in requests] == ["/api/v1/session/userinfo", read]
+
+
+@pytest.mark.parametrize("config", [{"application": "payments"}, {}])
+async def test_argocd_says_why_it_refused_a_token_with_anonymous_access_off(config):
+    adapter, requests = _argocd({}, anonymous_access=False)
+    result = await adapter.safe_invoke(
+        "test_connection", _argocd_connector(**config), {"token": "expired"}
     )
-    # Decided before any application is read.
-    assert [r.url.path for r in requests] == ["/api/v1/session/userinfo"]
+    assert result.ok is False
+    assert result.error == (
+        "Argo CD rejected the token (Argo CD HTTP 401: token is expired). "
+        "Create a new token and save it in the connector."
+    )
+    assert len(requests) == 2
+    assert requests[0].url.path == "/api/v1/session/userinfo"
 
 
 async def test_argocd_proves_the_token_before_reading_the_application():

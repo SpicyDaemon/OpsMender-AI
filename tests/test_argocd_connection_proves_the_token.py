@@ -115,12 +115,16 @@ async def test_a_bad_token_fails_although_the_version_route_would_answer():
         )
         assert result.ok is False
         assert result.error == (
-            "Argo CD rejected the credential (its user info says the caller is "
-            "not logged in). Check it, and the username or email where one is "
-            "needed, and save it again."
+            "Argo CD rejected the token (Argo CD HTTP 401: invalid session). "
+            "Create a new token and save it in the connector."
         )
-    # The token-free version route is never what decides.
-    assert all(r.url.path == "/api/v1/session/userinfo" for r in requests)
+    # The token-free version routes are never what decides.
+    assert [r.url.path for r in requests] == [
+        "/api/v1/session/userinfo",
+        "/api/v1/applications/intg1-bookinfo",
+        "/api/v1/session/userinfo",
+        "/api/v1/applications",
+    ]
 
 
 async def test_a_refusal_of_the_user_info_keeps_its_message():

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.deps import get_current_session_factory
 from backend.api.routes.ws import publish
+from backend.agent.hygiene import redact_value
 from backend.api.schemas import WSMessage
 from backend.bots.connectors.base import InboundMessage
 from backend.bots.rate_limit import rate_limiter, resolve_per_minute
@@ -131,6 +132,77 @@ def _format_session_list(sessions) -> str:
     return "\n".join(lines)
 
 
+def _fact(parameters: dict, *names: str, limit: int = 60) -> str:
+    """The first of ``names`` the parameters hold as a plain value, on one
+    line, masked like any tool text and cut to ``limit``; "" when none."""
+    for name in names:
+        value = parameters.get(name)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        text, _ = redact_value(" ".join(str(value).split()))
+        text = str(text).replace("`", "'")
+        if text:
+            return text if len(text) <= limit else text[: limit - 3] + "..."
+    return ""
+
+
+def _pinned_facts(action: dict) -> str:
+    """What a chat approver needs to know the target, from the parameters
+    the request holds, which carry what was read before asking (M1-152,
+    M1-192): the repository, pull request, short commit and base branch;
+    the pod or deployment and its namespace; the Terraform run and its
+    workspace's name. Named values only, never a whole parameter object."""
+    parameters = action.get("tool_parameters")
+    if not isinstance(parameters, dict):
+        return ""
+    facts: list[str] = []
+    repository = "/".join(
+        part
+        for part in (
+            _fact(parameters, "owner", "workspace", "project"),
+            _fact(parameters, "repo", "repository"),
+        )
+        if part
+    )
+    if repository:
+        facts.append(repository)
+    pull = _fact(parameters, "pull_number", "merge_request_iid", "pull_request_id")
+    if pull:
+        facts.append(f"#{pull}")
+    commit = _fact(
+        parameters, "sha", "head_commit_id", "source_commit", "last_merge_source_commit"
+    )
+    if commit:
+        facts.append(f"at {commit[:7]}")
+    base = _fact(parameters, "base_branch")
+    if base:
+        facts.append(f"into {base}")
+    strategy = _fact(parameters, "merge_strategy")
+    if strategy:
+        facts.append(f"({strategy})")
+    target = _fact(parameters, "pod", "deployment")
+    if target:
+        namespace = _fact(parameters, "namespace")
+        facts.append(f"{namespace}/{target}" if namespace else target)
+    grace = _fact(parameters, "grace_period_seconds")
+    if grace:
+        facts.append(f"grace {grace}s")
+    run = _fact(parameters, "run_id")
+    if run:
+        workspace = _fact(parameters, "run_workspace_name")
+        workspace_id = _fact(parameters, "run_workspace_id")
+        if workspace and workspace_id:
+            workspace = f"{workspace} ({workspace_id})"
+        facts.append(
+            f"run {run} in workspace {workspace or workspace_id}"
+            if workspace or workspace_id
+            else f"run {run}"
+        )
+    if parameters.get("customer_facing") is True:
+        facts.append("customer-facing")
+    return " ".join(facts)
+
+
 def _format_approval_list(requests) -> str:
     if not requests:
         return "No pending approvals."
@@ -140,6 +212,9 @@ def _format_approval_list(requests) -> str:
             request.action.get("tool_name") or request.action.get("name") or "action"
         )
         line = f"- `{request.id}` session `{request.session_id}` action `{tool_name}`"
+        facts = _pinned_facts(request.action)
+        if facts:
+            line += f": {facts}"
         # A request of a later planning round was planned from what the
         # session's tools returned (M1-166): say so where it can be approved.
         if (getattr(request, "evidence", None) or {}).get("source") == "tool_results":

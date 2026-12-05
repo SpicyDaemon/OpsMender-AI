@@ -12,6 +12,7 @@ from backend.integrations.base import (
     IntegrationCapability,
     IntegrationResult,
     allowed_fields,
+    retargeted,
     unpinned,
 )
 from backend.integrations.http import (
@@ -43,6 +44,29 @@ _WORK_ITEM_FIELDS = frozenset(
         "Microsoft.VSTS.Common.Severity",
     }
 )
+
+
+# Azure DevOps' completion merge strategies. With none sent, Azure DevOps
+# makes a no-fast-forward merge (its documented default).
+_MERGE_STRATEGIES = {
+    name.lower(): name for name in ("noFastForward", "squash", "rebase", "rebaseMerge")
+}
+
+
+def _merge_strategy(squash: bool, merge_strategy: str | None) -> str | None:
+    """The strategy the caller named, or ``None`` to send none (M1-192).
+    ``squash`` is the older way to name ``squash``."""
+    if merge_strategy is None or not str(merge_strategy).strip():
+        return "squash" if squash else None
+    strategy = _MERGE_STRATEGIES.get(str(merge_strategy).strip().lower())
+    if strategy is None:
+        raise ValueError(
+            f"merge_strategy must be one of {', '.join(_MERGE_STRATEGIES.values())}, "
+            f"not {str(merge_strategy)[:40]!r}."
+        )
+    if squash and strategy != "squash":
+        raise ValueError(f"squash and merge_strategy {strategy} name different merges.")
+    return strategy
 
 
 async def prove_identity(
@@ -365,29 +389,40 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         last_merge_source_commit: str | None = None,
         delete_source_branch: bool = False,
         squash: bool = False,
+        base_branch: str | None = None,
+        merge_strategy: str | None = None,
     ):
         path = self._pull_request_path(connector, pull_request_id, project, repository)
         if not last_merge_source_commit:
             return unpinned("azure_devops.merge_pull_request", "source commit")
-        # The source commit is read again just before completing, and sent
-        # as lastMergeSourceCommit: a commit pushed after the approval stops
-        # the merge here.
-        current, failure = await self._source_commit(connector, auth, path)
+        if not base_branch:
+            return unpinned("azure_devops.merge_pull_request", "target branch")
+        strategy = _merge_strategy(squash, merge_strategy)
+        # The pull request is read again just before completing: a commit
+        # pushed, or a target branch changed, after the approval stops the
+        # merge here. The source commit is also sent as
+        # lastMergeSourceCommit.
+        current, failure = await self._pull_request(connector, auth, path)
         if failure:
             return failure
-        if current != last_merge_source_commit:
+        if current["commit"] != last_merge_source_commit:
             return IntegrationResult.failure(
-                f"The pull request's source commit is now {current[:40]}, not "
-                f"{last_merge_source_commit[:40]} as approved; it was not "
-                "completed. Ask for the merge again."
+                f"The pull request's source commit is now "
+                f"{current['commit'][:40]}, not {last_merge_source_commit[:40]} "
+                "as approved; it was not completed. Ask for the merge again."
             )
+        moved = retargeted(current["base"], base_branch)
+        if moved:
+            return moved
+        options: dict[str, Any] = {"deleteSourceBranch": bool(delete_source_branch)}
+        if strategy:
+            # Sent only as the approval showed it; without one Azure DevOps
+            # uses its own default (a no-fast-forward merge).
+            options["mergeStrategy"] = strategy
         payload: dict[str, Any] = {
             "status": "completed",
             "lastMergeSourceCommit": {"commitId": last_merge_source_commit},
-            "completionOptions": {
-                "deleteSourceBranch": bool(delete_source_branch),
-                "mergeStrategy": "squash" if squash else "noFastForward",
-            },
+            "completionOptions": options,
         }
         response, failure = await self._request(
             connector,
@@ -397,7 +432,53 @@ class AzureDevOpsAdapter(IntegrationAdapter):
             params={"api-version": "7.1"},
             json=payload,
         )
-        return failure or IntegrationResult.success(merge=response.json())
+        if failure:
+            return failure
+        return await self._completion(connector, auth, path, response.json())
+
+    async def _completion(self, connector, auth, path, body):
+        """What completing did. Azure DevOps completes a pull request
+        asynchronously: a 200 on the update can answer "active" with the
+        merge queued, and a merge can fail on conflicts or a policy after
+        it. The pull request is read again when the update's answer is not
+        "completed", and the result says merged only when it is (M1-192)."""
+        if not isinstance(body, dict) or body.get("status") != "completed":
+            response, failure = await self._request(
+                connector, auth, "GET", path, params={"api-version": "7.1"}
+            )
+            if failure:
+                return IntegrationResult.failure(
+                    "Azure DevOps accepted the completion, but the pull request "
+                    f"could not be read again to see whether it merged: "
+                    f"{failure.error}"
+                )
+            body = response.json()
+        status = str(body.get("status") or "")
+        merge_status = str(body.get("mergeStatus") or "")
+        state = {
+            "pull_request_id": body.get("pullRequestId"),
+            "status": status,
+            "merge_status": merge_status,
+        }
+        if status == "completed":
+            return IntegrationResult.success(merged=True, **state)
+        if merge_status in {"conflicts", "rejectedByPolicy", "failure"} or (
+            status == "abandoned"
+        ):
+            reason = str(body.get("mergeFailureMessage") or "")[:300]
+            return IntegrationResult.failure(
+                f"Azure DevOps did not complete the pull request: status "
+                f"{status or 'unknown'}, merge {merge_status or 'not set'}"
+                + (f" ({reason})" if reason else "")
+                + "."
+            )
+        return IntegrationResult.success(
+            merged=False,
+            completion_queued=True,
+            detail="Azure DevOps queued the completion; the pull request is "
+            "not merged yet. Read it again to see whether it completed.",
+            **state,
+        )
 
     async def pin_merge_pull_request(
         self,
@@ -406,13 +487,32 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         pull_request_id: int,
         project: str | None = None,
         repository: str | None = None,
+        squash: bool = False,
+        merge_strategy: str | None = None,
         **_: Any,
     ):
-        """The pull request's source commit, read before the approval
-        (M1-152)."""
+        """The pull request's source commit and target branch, read before
+        the approval (M1-152, M1-192), with the repository and the merge
+        strategy the completion sends."""
+        strategy = _merge_strategy(squash, merge_strategy)
         path = self._pull_request_path(connector, pull_request_id, project, repository)
-        current, failure = await self._source_commit(connector, auth, path)
-        return failure or IntegrationResult.success(last_merge_source_commit=current)
+        current, failure = await self._pull_request(connector, auth, path)
+        if failure:
+            return failure
+        pinned = {
+            "project": self._project(connector, project),
+            "repository": self._repo(connector, repository),
+            "last_merge_source_commit": current["commit"],
+            "base_branch": current["base"],
+        }
+        if strategy:
+            pinned["merge_strategy"] = strategy
+        return IntegrationResult.success(**pinned)
+
+    def same_pin(self, name, given, read):
+        if name == "merge_strategy":
+            return str(given).strip().lower() == str(read).lower()
+        return super().same_pin(name, given, read)
 
     def _pull_request_path(self, connector, pull_request_id, project, repository):
         project = self._project(connector, project)
@@ -422,14 +522,20 @@ class AzureDevOpsAdapter(IntegrationAdapter):
             f"{path_segment(repository, 'repository')}/pullrequests/{int(pull_request_id)}"
         )
 
-    async def _source_commit(self, connector, auth, path):
+    async def _pull_request(self, connector, auth, path):
+        """The pull request's source commit and target branch."""
         response, failure = await self._request(
             connector, auth, "GET", path, params={"api-version": "7.1"}
         )
         if failure:
             return None, failure
-        commit = (response.json().get("lastMergeSourceCommit") or {}).get("commitId")
-        return required(commit, "source commit"), None
+        body = response.json()
+        commit = (body.get("lastMergeSourceCommit") or {}).get("commitId")
+        target = str(body.get("targetRefName") or "").removeprefix("refs/heads/")
+        return {
+            "commit": required(commit, "source commit"),
+            "base": required(target, "target branch"),
+        }, None
 
     async def get_work_item(
         self, connector, auth, work_item_id: int, project: str | None = None

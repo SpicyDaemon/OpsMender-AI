@@ -198,7 +198,9 @@ class StatuspageAdapter(IntegrationAdapter):
             return unpinned("statuspage.update_incident", "incident's status")
         # Read again just before the update: still an open incident of the
         # page the approver saw, in the status the approver saw.
-        incident, failure = await self._incident(connector, auth, incident_id)
+        incident, failure = await self._incident(
+            connector, auth, incident_id, requested=status
+        )
         if failure:
             return failure
         page = str(connector.config.get("page_id") or "").strip()
@@ -255,7 +257,9 @@ class StatuspageAdapter(IntegrationAdapter):
         refused = _update_refusal(status, body)
         if refused:
             return refused
-        incident, failure = await self._incident(connector, auth, incident_id)
+        incident, failure = await self._incident(
+            connector, auth, incident_id, requested=status
+        )
         if failure:
             return failure
         refused = _unchanged_refusal(status, body, incident["status"])
@@ -268,7 +272,7 @@ class StatuspageAdapter(IntegrationAdapter):
             deliver_notifications=bool(deliver_notifications),
         )
 
-    async def _incident(self, connector, auth, incident_id):
+    async def _incident(self, connector, auth, incident_id, requested=None):
         """An open incident of the configured page, or the refusal."""
         page = str(connector.config.get("page_id") or "").strip()
         if not page:
@@ -298,6 +302,11 @@ class StatuspageAdapter(IntegrationAdapter):
                 f"configured page '{page}'; it is not updated."
             )
         status = str(data.get("status") or "")
+        if status == "resolved" and requested == "resolved":
+            # Someone resolved it first: what was asked is already done.
+            return None, IntegrationResult.failure(
+                f"Incident {shown} is already resolved; nothing was sent."
+            )
         if status not in _OPEN_STATUSES:
             return None, IntegrationResult.failure(
                 f"Incident {shown} is '{status[:40]}'. "

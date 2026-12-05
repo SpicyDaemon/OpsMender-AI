@@ -499,7 +499,8 @@ _INTERNAL_COMMENT = {"key": "sd.public.comment", "value": {"internal": True}}
 # comment.
 _PUBLIC_COMMENT = {"key": "sd.public.comment", "value": {"internal": False}}
 # Jira's default limit on a comment's text (Cloud cannot change it; Data
-# Center can), checked before anyone is asked.
+# Center can), checked before anyone is asked. Counted in UTF-16 code units
+# on the assumption that Jira counts as Java strings do; not confirmed.
 _COMMENT_LIMIT = 32_767
 
 
@@ -700,7 +701,7 @@ class JiraAdapter(IntegrationAdapter):
         issue_summary: str | None = None,
         issue_project: str | None = None,
     ):
-        text = bounded(required(body, "body"), "body", _COMMENT_LIMIT)
+        text = bounded(required(body, "body"), "body", _COMMENT_LIMIT, utf16=True)
         _issue_key(issue_key)
         if not issue_id:
             return unpinned("jira.public_comment_issue", "issue")
@@ -725,7 +726,7 @@ class JiraAdapter(IntegrationAdapter):
         """The issue's id, summary and project, read before the approval
         (M1-195), so the approver sees which request the customer reply
         goes to. An issue that cannot be read is not put to anyone."""
-        bounded(required(body, "body"), "body", _COMMENT_LIMIT)
+        bounded(required(body, "body"), "body", _COMMENT_LIMIT, utf16=True)
         response, failure = await self._request(
             connector,
             auth,

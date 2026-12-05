@@ -240,7 +240,7 @@ class TerraformCloudAdapter(IntegrationAdapter):
         message: str | None = None,
         workspace_name: str | None = None,
         workspace_organization: str | None = None,
-        workspace_locked: bool | None = None,
+        workspace_locked: bool | str | None = None,
         current_run: str | None = None,
     ):
         workspace_id = required(
@@ -285,10 +285,18 @@ class TerraformCloudAdapter(IntegrationAdapter):
             connector, auth, "POST", "/runs", json=payload
         )
         if failure:
+            hint = ""
+            if str(failure.error).startswith(
+                ("Terraform Cloud HTTP 401", "Terraform Cloud HTTP 403")
+            ):
+                # A refusal of the token: one cause it can have.
+                hint = (
+                    " If the connector uses an organization API token: HCP "
+                    "Terraform does not let organization tokens start runs; "
+                    "use a team or user token."
+                )
             return IntegrationResult.failure(
-                f"{failure.error}. No run was queued. If the connector uses an "
-                "organization API token: HCP Terraform does not let "
-                "organization tokens start runs; use a team or user token."
+                f"{failure.error}. No run was queued.{hint}"
             )
         data = response.json().get("data") or {}
         return IntegrationResult.success(
@@ -330,20 +338,7 @@ class TerraformCloudAdapter(IntegrationAdapter):
             return refused
         current = workspace["current_run"]
         if current:
-            # Its status says whether the new run waits behind it; a run
-            # that cannot be read is shown as such, not refused.
-            response, failure = await self._request(
-                connector, auth, "GET", f"/runs/{path_segment(current, 'run_id')}"
-            )
-            status = (
-                "status not read"
-                if failure
-                else ((response.json().get("data") or {}).get("attributes") or {}).get(
-                    "status"
-                )
-                or "status not reported"
-            )
-            current = f"{current} ({status})"
+            current = f"{current} ({await self._run_status(connector, auth, current)})"
         return IntegrationResult.success(
             workspace_id=workspace_id,
             workspace_name=workspace["name"],
@@ -351,6 +346,21 @@ class TerraformCloudAdapter(IntegrationAdapter):
             workspace_locked=workspace["locked"],
             current_run=current or "none",
         )
+
+    async def _run_status(self, connector, auth, run_id) -> str:
+        """The status of the workspace's current run, which says whether the
+        new run waits behind it. Any failure of this one read is shown as
+        "status not read", with no provider text, and never refuses."""
+        try:
+            response, failure = await self._request(
+                connector, auth, "GET", f"/runs/{path_segment(run_id, 'run_id')}"
+            )
+            if failure:
+                return "status not read"
+            status = response.json()["data"]["attributes"].get("status")
+        except Exception:  # noqa: BLE001 - shown, never refused
+            return "status not read"
+        return str(status) if status else "status not reported"
 
     async def _runnable_workspace(self, connector, auth, workspace_id):
         """The workspace as read when a run may be queued there, or the
@@ -394,7 +404,13 @@ class TerraformCloudAdapter(IntegrationAdapter):
         return {
             "name": str(attributes.get("name") or workspace_id),
             "organization": organization,
-            "locked": bool(attributes.get("locked")),
+            # Shown as read: a workspace that does not report it is not
+            # shown as unlocked.
+            "locked": (
+                attributes["locked"]
+                if isinstance(attributes.get("locked"), bool)
+                else "not reported"
+            ),
             "current_run": str(current) if current else None,
         }, None
 

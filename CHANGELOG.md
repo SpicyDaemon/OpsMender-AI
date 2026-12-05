@@ -79,9 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is one whose own auto-apply setting is on or not reported (the run asks
   Terraform not to apply by itself, but that every Terraform Enterprise
   version honours this is not confirmed), when asked and again before the
-  run is queued. A refused queue names the organization token, which
-  cannot start runs. A Statuspage update is at most 20,000 characters, a
-  Jira public comment 32,767 and a Terraform run message 2,000.
+  run is queued. A queue refused with 401 or 403 names the organization
+  token, which cannot start runs. A Statuspage update is at most 20,000
+  characters, a Jira public comment 32,767 UTF-16 code units (an emoji
+  counts twice) and a Terraform run message 2,000 characters.
 
 ### Changed
 

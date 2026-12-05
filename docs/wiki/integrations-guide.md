@@ -150,8 +150,10 @@ approved call sends exactly it:
   the connector's organization, or one that cannot be applied, is not put to
   anyone, and the run is read again before the apply.
 - A Terraform `create_run` carries the workspace's id, name and
-  organization, whether it is locked, and its current run with that run's
-  status, so the approver knows whether the new run will wait. It queues a
+  organization, whether it is locked ("not reported" when Terraform does
+  not say), and its current run with that run's status ("status not read"
+  when that read fails, which never blocks the approval), so the approver
+  knows whether the new run will wait. It queues a
   run that plans and then waits for confirmation (auto-apply off). The
   result gives its `run_id`; `apply` can confirm it only once `get_run`
   shows it planned and confirmable, so an apply straight away is refused.
@@ -169,8 +171,9 @@ approved call sends exactly it:
   told. An incident of another page, a resolved one (OpsMender does not
   reopen a resolved incident), a scheduled maintenance, or an update that
   keeps the status and gives no body is not put to anyone, and an incident
-  whose status changed after the approval is not updated. Resolving does
-  not change the incident's components.
+  whose status changed after the approval is not updated (one resolved
+  by someone else first is reported as already resolved, with nothing
+  sent). Resolving does not change the incident's components.
 - A Jira `public_comment_issue` carries the issue's id, summary and
   project, read before anyone is asked; the comment goes to that issue id,
   so a key moved to another issue since cannot retarget it. An issue that

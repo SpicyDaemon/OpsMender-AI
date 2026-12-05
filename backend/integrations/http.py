@@ -420,14 +420,20 @@ def required(value: Any, name: str) -> str:
     return text
 
 
-def bounded(value: Any, name: str, limit: int) -> Any:
+def bounded(value: Any, name: str, limit: int, *, utf16: bool = False) -> Any:
     """``value`` when its text is at most ``limit`` characters, else a
     ValueError saying so: a call is refused before anyone is asked about
-    it, not cut short or sent to the provider to fail (M1-195)."""
-    if value is not None and len(str(value)) > limit:
-        raise ValueError(
-            f"{name} is {len(str(value)):,} characters; at most {limit:,} are taken."
-        )
+    it, not cut short or sent to the provider to fail (M1-195). With
+    ``utf16`` the characters are counted as UTF-16 code units, as a
+    provider written in Java or JavaScript counts them: a character outside
+    the Basic Multilingual Plane, such as an emoji, counts twice."""
+    if value is None:
+        return value
+    text = str(value)
+    size = len(text.encode("utf-16-le")) // 2 if utf16 else len(text)
+    if size > limit:
+        unit = "UTF-16 code units" if utf16 else "characters"
+        raise ValueError(f"{name} is {size:,} {unit}; at most {limit:,} are taken.")
     return value
 
 

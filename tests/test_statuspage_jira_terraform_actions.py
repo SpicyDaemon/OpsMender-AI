@@ -276,6 +276,25 @@ async def test_an_incident_whose_status_changed_since_the_approval_is_not_update
     assert page.updates() == []
 
 
+async def test_an_incident_resolved_by_someone_else_first_says_so():
+    page = _StatusPage()
+    page.incident["status"] = "monitoring"
+    adapter = _mocked("statuspage", page.handler)
+    connector = _connector("statuspage", PAGE)
+    asked = {"incident_id": "inc-1", "status": "resolved", "body": "Fixed."}
+    pinned = await adapter.pin("update_incident", connector, AUTH, asked)
+    assert pinned.ok, pinned.error
+    page.incident["status"] = "resolved"
+
+    result = await adapter.safe_invoke(
+        "update_incident", connector, AUTH, {**asked, **pinned.data}
+    )
+    assert not result.ok
+    assert "already resolved; nothing was sent" in result.error
+    assert "reopen" not in result.error
+    assert page.updates() == []
+
+
 async def test_a_status_the_model_named_that_is_not_the_incidents_is_not_asked(
     factory, monkeypatch
 ):
@@ -620,6 +639,30 @@ async def test_a_public_comment_over_the_limit_is_refused_before_anyone_is_asked
     assert issues.seen == []
 
 
+@pytest.mark.parametrize(
+    ("body", "allowed"),
+    [
+        # An emoji is one code point but two UTF-16 code units, which is
+        # what the limit is counted in.
+        ("a" + "\U0001f600" * 16_383, True),  # 32,767 units
+        ("\U0001f600" * 16_384, False),  # 32,768 units, 16,384 code points
+        ("\U0001f600" * 20_000, False),  # 40,000 units, 20,000 code points
+    ],
+    ids=["32767-units", "32768-units", "40000-units"],
+)
+async def test_the_public_comment_limit_counts_as_jira_does(body, allowed):
+    issues = _Issues()
+    pinned = await _mocked("jira", issues.handler).pin(
+        "public_comment_issue",
+        _connector("jira", {"edition": "cloud"}),
+        JIRA_AUTH,
+        {"issue_key": "OPS-1", "body": body},
+    )
+    assert pinned.ok is allowed, pinned.error
+    if not allowed:
+        assert "UTF-16 code units" in pinned.error and issues.seen == []
+
+
 async def test_a_data_center_public_comment_is_plain_text_and_public():
     seen: list[httpx.Request] = []
 
@@ -680,6 +723,9 @@ class _Workspaces:
         self.confirmable = True
         self.locked = False
         self.current_run = None
+        # How the current run's read answers: "json", "refused" (a 500 with
+        # provider text), "text" (a 200 that is not JSON) or "connection".
+        self.current_run_answer = "json"
         self.create_status = 201
         self.seen: list[httpx.Request] = []
 
@@ -692,22 +738,29 @@ class _Workspaces:
                 relationships["current-run"] = {
                     "data": {"id": self.current_run, "type": "runs"}
                 }
+            attributes = {"name": "api-prod", "auto-apply": self.auto_apply}
+            if self.locked is not None:
+                attributes["locked"] = self.locked
             return httpx.Response(
                 200,
                 json={
                     "data": {
                         "id": "ws-1",
                         "type": "workspaces",
-                        "attributes": {
-                            "name": "api-prod",
-                            "auto-apply": self.auto_apply,
-                            "locked": self.locked,
-                        },
+                        "attributes": attributes,
                         "relationships": relationships,
                     }
                 },
             )
         if request.method == "GET" and path.endswith("/runs/run-old"):
+            if self.current_run_answer == "connection":
+                raise httpx.ConnectError("provider-secret-detail", request=request)
+            if self.current_run_answer == "text":
+                return httpx.Response(200, text="<html>provider-secret-detail</html>")
+            if self.current_run_answer == "refused":
+                return httpx.Response(
+                    500, json={"errors": [{"title": "provider-secret-detail"}]}
+                )
             return httpx.Response(
                 200,
                 json={"data": {"id": "run-old", "attributes": {"status": "planning"}}},
@@ -715,7 +768,8 @@ class _Workspaces:
         if request.method == "POST" and path.endswith("/runs"):
             if self.create_status != 201:
                 return httpx.Response(
-                    self.create_status, json={"errors": [{"status": "404"}]}
+                    self.create_status,
+                    json={"errors": [{"status": str(self.create_status)}]},
                 )
             return httpx.Response(
                 201,
@@ -903,25 +957,86 @@ async def test_the_approval_shows_a_locked_workspace_and_the_run_it_waits_behind
     assert len(terraform.created()) == 1
 
 
-async def test_a_run_terraform_refuses_to_queue_names_the_organization_token():
+@pytest.mark.parametrize("answer", ["refused", "text", "connection"])
+async def test_a_current_run_that_cannot_be_read_is_shown_not_refused(answer):
     terraform = _Workspaces()
-    terraform.create_status = 404
+    terraform.current_run = "run-old"
+    terraform.current_run_answer = answer
+    adapter = _mocked("terraform_cloud", terraform.handler)
+    pinned = await adapter.pin(
+        "create_run", _connector("terraform_cloud", TERRAFORM), AUTH, {}
+    )
+    assert pinned.ok, pinned.error
+    # No provider text reaches the approval.
+    assert pinned.data["current_run"] == "run-old (status not read)"
+    assert "provider-secret-detail" not in json.dumps(pinned.data)
+
+
+async def test_a_lock_the_workspace_does_not_report_is_not_shown_as_unlocked(
+    factory, monkeypatch
+):
+    terraform = _Workspaces()
+    terraform.locked = None
+    org_id, session, runtime, tool, gate = await _session(
+        factory,
+        monkeypatch,
+        "terraform_cloud",
+        TERRAFORM,
+        {"api_key": "fixture-token"},
+        _mocked("terraform_cloud", terraform.handler),
+        "create_run",
+    )
+    stored = await _asked_and_approved(factory, org_id, session, gate, tool, {})
+    assert stored["workspace_locked"] == "not reported"
+    # The approved call takes what the approval showed.
+    call = await runtime.call_tool(None, tool, stored)
+    assert not call.isError, _result(call)
+    assert len(terraform.created()) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "named"), [(401, True), (403, True), (409, False), (422, False)]
+)
+async def test_only_a_refused_token_names_the_organization_token(status, named):
+    terraform = _Workspaces()
+    terraform.create_status = status
     adapter = _mocked("terraform_cloud", terraform.handler)
     connector = _connector("terraform_cloud", TERRAFORM)
     pinned = await adapter.pin("create_run", connector, AUTH, {})
     result = await adapter.safe_invoke("create_run", connector, AUTH, pinned.data)
     assert not result.ok
-    assert "404" in result.error and "organization tokens" in result.error
+    assert str(status) in result.error and "No run was queued" in result.error
+    assert ("organization tokens" in result.error) is named
 
 
-async def test_an_organization_changed_on_the_connector_after_the_approval_gets_no_run():
+async def test_a_connector_organization_change_is_refused_by_the_older_check():
+    """The connector's organization changed, the workspace's did not: the
+    read before queuing refuses a workspace outside the connector's
+    organization, before the check of the approved organization."""
     terraform = _Workspaces()
     adapter = _mocked("terraform_cloud", terraform.handler)
     connector = _connector("terraform_cloud", TERRAFORM)
     pinned = await adapter.pin("create_run", connector, AUTH, {})
     connector.config = {**TERRAFORM, "organization": "other"}
     result = await adapter.safe_invoke("create_run", connector, AUTH, pinned.data)
-    assert not result.ok and "'other'" in result.error
+    assert not result.ok and "not 'other', the connector's" in result.error
+    assert terraform.created() == []
+
+
+async def test_a_workspace_moved_with_the_connector_to_another_organization_gets_no_run():
+    """Both the connector and the workspace now name another organization
+    than the approval showed: only the check of the approved organization
+    can refuse it."""
+    terraform = _Workspaces()
+    adapter = _mocked("terraform_cloud", terraform.handler)
+    connector = _connector("terraform_cloud", TERRAFORM)
+    pinned = await adapter.pin("create_run", connector, AUTH, {})
+    assert pinned.data["workspace_organization"] == "acme"
+    connector.config = {**TERRAFORM, "organization": "other"}
+    terraform.organization = "other"
+    result = await adapter.safe_invoke("create_run", connector, AUTH, pinned.data)
+    assert not result.ok
+    assert "now in the organization 'other', not 'acme' as approved" in result.error
     assert terraform.created() == []
 
 

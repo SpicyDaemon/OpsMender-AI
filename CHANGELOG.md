@@ -641,6 +641,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   template can copy an earlier output into them. Later steps still
   receive the real output through their templates, and the audit log is
   unchanged.
+- `opsmender config --json` no longer prints secrets. It printed every
+  setting as set: the JWT secret, the bootstrap admin password, the SMTP
+  password, the chat OAuth client secrets, the SAML private key, the audit
+  archive's access keys, an MCP server's token, environment and secret
+  arguments, and every URL with its password. A set secret now reads
+  `[masked]` and an unset one stays `null`; in an MCP server's arguments,
+  the value of a flag named like a secret (`--token x`, `--api-key=x`) is
+  masked; a URL keeps its scheme, host, port and path, with its user name,
+  password and query replaced by `[masked]`. The other settings print as
+  before. The text form of `opsmender config` masks an MCP server's URL
+  the same way.
 
 ## [1.3.0] - 2026-11-01
 

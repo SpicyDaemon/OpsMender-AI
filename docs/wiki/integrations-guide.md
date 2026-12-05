@@ -49,6 +49,42 @@ the GitLab project `platform/api`, the file `src/app.py`, or the Jenkins
 job `release/build`. Enter the names as written and let the connector
 encode the URL.
 
+### What an approval shows is what runs
+
+Some actions have a target that can change between the approval and the
+call. Before anyone is asked, OpsMender reads that target and adds what it
+read to the request's parameters, so the approval card shows it and the
+approved call sends exactly it:
+
+- A merge (GitHub, GitLab, Gitea, Bitbucket, Azure DevOps) carries the pull
+  request's head commit. A commit pushed after the approval stops the merge:
+  GitHub, GitLab and Gitea refuse it themselves; for Bitbucket and Azure
+  DevOps the connector reads the head again just before merging.
+- `delete_pod` carries the pod's UID, and Kubernetes refuses to delete a new
+  pod that has since taken the name. A pod that no ReplicaSet, StatefulSet,
+  DaemonSet or ReplicationController owns (a bare pod, a Job's pod) is not
+  put to anyone: deleting it removes it for good.
+- A Terraform apply carries the run's workspace. A run of a workspace outside
+  the connector's organization, or one that cannot be applied, is not put to
+  anyone, and the run is read again before the apply.
+
+If the target cannot be read, nobody is asked and the action is recorded as
+blocked with the reason. Such an action never runs without the value read
+for its approval.
+
+Actions that reach people outside the team are destructive, always ask an
+operator, and are quiet by default: a Statuspage incident notifies
+subscribers only with `deliver_notifications` set to true, and a Zendesk or
+Freshservice `comment_ticket` is a private note. A public comment is its own
+action, `public_comment_ticket`. CI triggers and Kubernetes remediation also
+always ask.
+
+An update that takes a `fields` object changes only the fields its kind
+allows, and names them when it refuses: Zendesk and Freshservice tickets
+(status, priority, subject, assignment; not a comment or the tags), Asana
+tasks, Linear issues (not `trashed`, the team or the parent) and ServiceNow
+records (not `comments`, which the caller sees).
+
 ### Using integrations without an MCP server
 
 MCP is optional when a Service's active native integration connectors already
@@ -207,7 +243,9 @@ token needs no email.
 
 Enter the instance URL and set the Default table (usually `incident`). Basic
 authentication asks for Username and Password; OAuth asks for Access token.
-Capabilities read, create, and update Table API records. Wave 1 does not
+Capabilities read, create, and update Table API records in the default table
+and in the tables listed under **Allowed tables** (comma-separated); any other
+table is refused before a request. Wave 1 does not
 perform continuous state synchronization. Wave 3 adds it: enable
 **Bi-directional ticket sync**, map OpsMender statuses to ServiceNow state
 values (defaults `1`, `2`, `6`), set **Ticket-sync webhook token** in Credentials,
@@ -236,7 +274,8 @@ credential object as `ca_cert`. Common config:
 
 Read capabilities cover pods, recent logs, events, and deployments. Deployment
 rollout restart and pod deletion are mutating tools: they are blocked in Tier 0
-and Tier 2, and require Operator Approval in Tier 1.
+and Tier 2, and always require Operator Approval in Tier 1. Pod deletion reads
+the pod first and is refused for a pod that no controller replaces.
 
 This connector needs no MCP server. OpsMender does not ship or recommend a
 Kubernetes MCP package: an earlier example named one that the npm registry
@@ -278,7 +317,9 @@ requires approval.
 The hosted default is `https://app.terraform.io/api/v2`; Terraform Enterprise
 may use a custom API v2 base. Store `{"api_key":"..."}` and configure
 `{"organization":"acme","workspace_id":"ws-..."}`. Workspace/run reads are
-safe. Plan and apply always require Operator Approval.
+safe. Plan and apply always require Operator Approval. An apply is limited to
+runs of the configured organization's workspaces, and its result says the
+apply was queued, not that it finished.
 
 ### Argo CD
 
@@ -310,7 +351,11 @@ session that meets the same certificate still reports the raw error.
 Enter the AWX or Ansible Automation Controller URL. Use
 `{"token":"..."}` or Basic credentials
 `{"username":"...","password":"..."}`. Job-template and job reads are safe;
-template launch always requires Operator Approval.
+template launch always requires Operator Approval. The controller ignores a
+launch field the template does not prompt for and runs with the template's
+own value, so a launch with `limit`, `inventory`, `job_tags` or `extra_vars`
+is refused unless the template has **Prompt on launch** for it (variables may
+also be the questions of its survey).
 
 ### Gitea
 
@@ -330,8 +375,9 @@ structure and export text or binary formats through Drive.
 ### Statuspage
 
 Store `{"api_key":"..."}` and configure `{"page_id":"..."}`. Component and
-incident reads are safe. Creating a public incident is a mutating capability
-that requires Operator Approval.
+incident reads are safe. Creating a public incident is destructive and always
+requires Operator Approval. It posts only to the configured page and notifies
+subscribers only when `deliver_notifications` is true.
 
 ## 2. Incident Ingest Adapters
 

@@ -625,6 +625,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   template can copy an earlier output into them. Later steps still
   receive the real output through their templates, and the audit log is
   unchanged.
+- What an approval shows is what runs. A merge (GitHub, GitLab, Gitea,
+  Bitbucket, Azure DevOps), `delete_pod` and a Terraform apply read their
+  target before anyone is asked, and the request carries what was read:
+  the head commit, the pod's UID, the run's workspace. The approved call
+  sends exactly those parameters, so a commit pushed after the approval,
+  a pod recreated under the same name or a run moved elsewhere fails the
+  call instead of being acted on; a target that cannot be read is blocked
+  and nobody is asked. `delete_pod` is refused for a pod that no
+  controller replaces, and an apply for a run outside the connector's
+  organization; an apply now says it was queued. A Statuspage incident
+  and a public ticket comment are destructive and always asked: the
+  incident notifies subscribers only when asked to and posts only to the
+  configured page, a Zendesk or Freshservice `comment_ticket` is a private
+  note, and a public one is the new `public_comment_ticket`. An Ansible
+  launch with a field the template does not prompt for is refused, since
+  the controller would run with the template's own value (a limit of one
+  host on the whole inventory). A `fields` update changes only the fields
+  its kind allows (Zendesk, Freshservice, Asana, Linear, ServiceNow), and
+  ServiceNow uses only its default table and the new **Allowed tables**.
+  CI triggers, Kubernetes remediation and every destructive action now
+  always ask.
 
 ## [1.3.0] - 2026-11-01
 

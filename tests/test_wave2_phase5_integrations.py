@@ -149,10 +149,10 @@ async def test_gitea_repository_issue_and_pull_request_shape():
             "merge_pull_request",
             connector,
             auth,
-            {"pull_number": 5, "merge_style": "squash"},
+            {"pull_number": 5, "merge_style": "squash", "head_commit_id": "abc"},
         )
     ).ok
-    assert json.loads(seen[-1].content) == {"Do": "squash"}
+    assert json.loads(seen[-1].content) == {"Do": "squash", "head_commit_id": "abc"}
     commit_link = await adapter.safe_invoke(
         "link_commit_to_incident",
         connector,
@@ -288,7 +288,8 @@ def test_phase5_mutations_use_tier_policy():
     for adapter, action, always in (
         (GiteaAdapter(), "create_issue", False),
         (GiteaAdapter(), "merge_pull_request", True),
-        (StatuspageAdapter(), "create_incident", False),
+        # A public status post always asks (M1-152; it was False here).
+        (StatuspageAdapter(), "create_incident", True),
     ):
         capability = next(
             item for item in adapter.capabilities if item.action == action

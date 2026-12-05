@@ -178,10 +178,12 @@ async def test_zendesk_update_ticket():
 
 
 async def test_zendesk_comment_ticket():
+    """A comment is a private note; a public one is its own action
+    (M1-152). This test sent ``public=True`` to comment_ticket before."""
+    comments: list[dict] = []
+
     async def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        assert body["ticket"]["comment"]["body"] == "Noted"
-        assert body["ticket"]["comment"]["public"] is True
+        comments.append(json.loads(request.content)["ticket"]["comment"])
         return httpx.Response(200, json={"ticket": {"id": 5}})
 
     transport = httpx.MockTransport(handler)
@@ -193,10 +195,15 @@ async def test_zendesk_comment_ticket():
         "zendesk", auth_type="basic", base_url="https://acme.zendesk.com"
     )
     auth = {"email": "a@b.com", "token": "tok"}
-    result = await ZendeskAdapter(http_client_factory=factory).comment_ticket(
-        connector, auth, ticket_id=5, body="Noted", public=True
-    )
-    assert result.ok
+    adapter = ZendeskAdapter(http_client_factory=factory)
+    assert (await adapter.comment_ticket(connector, auth, ticket_id=5, body="Noted")).ok
+    assert (
+        await adapter.public_comment_ticket(connector, auth, ticket_id=5, body="Hi")
+    ).ok
+    assert comments == [
+        {"body": "Noted", "public": False},
+        {"body": "Hi", "public": True},
+    ]
 
 
 async def test_zendesk_link_ticket_to_incident():

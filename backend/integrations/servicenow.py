@@ -12,6 +12,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    allowed_fields,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -22,6 +23,25 @@ from backend.integrations.http import (
     response_error,
 )
 from backend.integrations.registry import register_adapter
+
+
+# What update_record may change (M1-152). Not ``comments``, the journal the
+# caller sees, and not any other column of whatever table is named.
+_SERVICENOW_FIELDS = frozenset(
+    {
+        "state",
+        "impact",
+        "urgency",
+        "priority",
+        "assigned_to",
+        "assignment_group",
+        "short_description",
+        "description",
+        "work_notes",
+        "close_code",
+        "close_notes",
+    }
+)
 
 
 class ServiceNowAdapter(IntegrationAdapter):
@@ -73,7 +93,23 @@ class ServiceNowAdapter(IntegrationAdapter):
 
     @staticmethod
     def _table(connector: IntegrationConnector, table: str | None) -> str:
-        return required(table or connector.config.get("table") or "incident", "table")
+        """The table a call reads or writes: the connector's default table,
+        or one of its allowed tables (M1-152). The model names the table, so
+        any other is refused before a request."""
+        default = str(connector.config.get("table") or "incident").strip()
+        chosen = str(table or "").strip() or default
+        allowed = {default} | {
+            name.strip()
+            for name in str(connector.config.get("allowed_tables") or "").split(",")
+            if name.strip()
+        }
+        if chosen not in allowed:
+            raise ValueError(
+                f"The table '{chosen[:80]}' is not one this connector may use. "
+                f"Allowed: {', '.join(sorted(allowed))}. An admin adds tables "
+                "under Allowed tables."
+            )
+        return required(chosen, "table")
 
     async def _request(self, connector, auth, method, path, **kwargs):
         async with connector_http_client(self._factory()) as client:
@@ -163,8 +199,7 @@ class ServiceNowAdapter(IntegrationAdapter):
         fields: dict[str, Any],
         table: str | None = None,
     ):
-        if not isinstance(fields, dict) or not fields:
-            raise ValueError("fields is required")
+        fields = allowed_fields("servicenow.update_record", fields, _SERVICENOW_FIELDS)
         table = self._table(connector, table)
         response, failure = await self._request(
             connector,

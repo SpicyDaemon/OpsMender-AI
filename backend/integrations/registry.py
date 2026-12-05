@@ -515,6 +515,15 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
     "servicenow": (
         _config("table", "Default table", placeholder="incident", default="incident"),
         _config(
+            "allowed_tables",
+            "Allowed tables",
+            helper=(
+                "Comma-separated tables the AI may read and change besides the "
+                "default table. Leave blank to allow only the default table."
+            ),
+            placeholder="problem,change_request",
+        ),
+        _config(
             "ticket_sync_enabled",
             "Ticket sync",
             kind="select",

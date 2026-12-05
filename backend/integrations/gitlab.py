@@ -13,6 +13,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    unpinned,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -384,20 +385,44 @@ class GitLabAdapter(IntegrationAdapter):
         sha: str | None = None,
     ):
         project = self._project(connector, project)
-        payload = {}
-        if sha:
-            payload["sha"] = sha
+        if not sha:
+            return unpinned("gitlab.merge_merge_request", "head commit")
+        # GitLab refuses the merge (409) when the source branch's head is no
+        # longer this commit.
         response, failure = await self._request(
             connector,
             auth,
             "PUT",
             f"/projects/{path_segment(project, 'project', allow_slash=True)}/merge_requests/"
             f"{int(merge_request_iid)}/merge",
-            json_body=payload,
+            json_body={"sha": sha},
         )
         if failure:
             return failure
         return IntegrationResult.success(merge=response.json())
+
+    async def pin_merge_merge_request(
+        self,
+        connector,
+        auth,
+        merge_request_iid: int,
+        project: str | None = None,
+        **_: Any,
+    ):
+        """The merge request's head commit, read before the approval (M1-152)."""
+        project = self._project(connector, project)
+        response, failure = await self._request(
+            connector,
+            auth,
+            "GET",
+            f"/projects/{path_segment(project, 'project', allow_slash=True)}/merge_requests/"
+            f"{int(merge_request_iid)}",
+        )
+        if failure:
+            return failure
+        return IntegrationResult.success(
+            sha=_required(response.json().get("sha"), "head commit")
+        )
 
     async def link_commit_to_incident(
         self,

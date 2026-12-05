@@ -61,6 +61,9 @@ async def test_bitbucket_cloud_repositories_issues_and_pull_requests():
             return httpx.Response(201, json={"id": 3})
         if path.endswith("/pullrequests/3/merge"):
             return httpx.Response(200, json={"state": "MERGED"})
+        if path.endswith("/pullrequests/3"):
+            # The merge reads the source commit again first (M1-152).
+            return httpx.Response(200, json={"source": {"commit": {"hash": "abc123"}}})
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
     adapter = BitbucketAdapter(
@@ -108,14 +111,14 @@ async def test_bitbucket_cloud_repositories_issues_and_pull_requests():
             "merge_pull_request",
             connector,
             auth,
-            {"pull_request_id": 3},
+            {"pull_request_id": 3, "source_commit": "abc123"},
         )
     ).ok
     merge = next(
         item for item in adapter.capabilities if item.action == "merge_pull_request"
     )
     assert merge.always_requires_approval is True
-    assert len(seen) == 7
+    assert len(seen) == 8
 
 
 async def test_jira_and_confluence_cloud_contracts_use_adf_and_storage():
@@ -275,6 +278,11 @@ async def test_azure_devops_repos_boards_and_approval_only_merge():
             )
         if path.endswith("/pullrequests") and request.method == "POST":
             return httpx.Response(201, json={"pullRequestId": 7})
+        if path.endswith("/pullrequests/7") and request.method == "GET":
+            # The merge reads the source commit again first (M1-152).
+            return httpx.Response(
+                200, json={"lastMergeSourceCommit": {"commitId": "c0ffee"}}
+            )
         if path.endswith("/pullrequests/7"):
             return httpx.Response(200, json={"status": "completed"})
         if "/workitems/$Task" in path:
@@ -324,7 +332,11 @@ async def test_azure_devops_repos_boards_and_approval_only_merge():
             "merge_pull_request",
             connector,
             auth,
-            {"pull_request_id": 7, "squash": True},
+            {
+                "pull_request_id": 7,
+                "squash": True,
+                "last_merge_source_commit": "c0ffee",
+            },
         )
     ).ok
     assert (

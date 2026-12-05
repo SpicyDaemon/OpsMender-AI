@@ -15,6 +15,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    unpinned,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -393,9 +394,11 @@ class GitHubAdapter(IntegrationAdapter):
         merge_method: str = "merge",
     ):
         owner, repo = self._repo(connector, owner, repo)
-        payload = {"merge_method": merge_method}
-        if sha:
-            payload["sha"] = sha
+        if not sha:
+            return unpinned("github.merge_pull_request", "head commit")
+        # GitHub refuses the merge (409) when the head is no longer this
+        # commit, so a commit pushed after the approval is never merged.
+        payload = {"merge_method": merge_method, "sha": sha}
         response, failure = await self._request(
             connector,
             auth,
@@ -406,6 +409,28 @@ class GitHubAdapter(IntegrationAdapter):
         if failure:
             return failure
         return IntegrationResult.success(merge=response.json())
+
+    async def pin_merge_pull_request(
+        self,
+        connector,
+        auth,
+        pull_number: int,
+        owner: str | None = None,
+        repo: str | None = None,
+        **_: Any,
+    ):
+        """The pull request's head commit, read before the approval (M1-152)."""
+        owner, repo = self._repo(connector, owner, repo)
+        response, failure = await self._request(
+            connector,
+            auth,
+            "GET",
+            f"/repos/{path_segment(owner, 'owner')}/{path_segment(repo, 'repo')}/pulls/{int(pull_number)}",
+        )
+        if failure:
+            return failure
+        head = (response.json().get("head") or {}).get("sha")
+        return IntegrationResult.success(sha=_required(head, "head commit"))
 
     async def link_commit_to_incident(
         self,

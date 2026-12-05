@@ -14,6 +14,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    unpinned,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -53,6 +54,14 @@ def _object_name(value: Any, name: str) -> str:
     return text
 
 
+# Controllers that create a new pod when one of theirs is deleted. A Job's
+# pod (a finished Job makes no new one), a bare pod or a pod of another kind
+# of owner is not replaced (M1-152).
+_REPLACING_CONTROLLERS = frozenset(
+    {"ReplicaSet", "StatefulSet", "DaemonSet", "ReplicationController"}
+)
+
+
 class KubernetesAdapter(IntegrationAdapter):
     kind = "kubernetes"
     argument_fallbacks = {"namespace": "default"}
@@ -69,12 +78,16 @@ class KubernetesAdapter(IntegrationAdapter):
             "Trigger a deployment rollout restart.",
             classification="caution",
             mutating=True,
+            always_requires_approval=True,
         ),
         IntegrationCapability(
             "delete_pod",
-            "Delete a pod so its controller may replace it.",
+            "Delete a pod so its controller replaces it. A pod that no "
+            "ReplicaSet, StatefulSet, DaemonSet or ReplicationController "
+            "owns is refused.",
             classification="destructive",
             mutating=True,
+            always_requires_approval=True,
         ),
     )
 
@@ -308,13 +321,18 @@ class KubernetesAdapter(IntegrationAdapter):
         pod: str,
         namespace: str | None = None,
         grace_period_seconds: int | None = None,
+        uid: str | None = None,
     ):
+        if not uid:
+            return unpinned("kubernetes.delete_pod", "pod UID")
         namespace = self._namespace(connector, namespace)
         params = (
             {"gracePeriodSeconds": max(int(grace_period_seconds), 0)}
             if grace_period_seconds is not None
             else None
         )
+        # The UID precondition makes the API server refuse (409) to delete
+        # another pod that has since taken this name.
         response, failure = await self._request(
             connector,
             auth,
@@ -322,8 +340,44 @@ class KubernetesAdapter(IntegrationAdapter):
             f"/api/v1/namespaces/{_object_name(namespace, 'namespace')}/pods/"
             f"{_object_name(pod, 'pod')}",
             params=params,
+            json={
+                "apiVersion": "v1",
+                "kind": "DeleteOptions",
+                "preconditions": {"uid": uid},
+            },
         )
         return failure or IntegrationResult.success(deletion=response.json())
+
+    async def pin_delete_pod(
+        self, connector, auth, pod: str, namespace: str | None = None, **_: Any
+    ):
+        """The pod's UID, read before the approval (M1-152). A pod that no
+        controller will replace is refused: deleting it removes it for good."""
+        found = await self.get_pod(connector, auth, pod, namespace)
+        if not found.ok:
+            return found
+        metadata = (found.data.get("pod") or {}).get("metadata") or {}
+        controller = next(
+            (
+                owner
+                for owner in metadata.get("ownerReferences") or []
+                if isinstance(owner, dict) and owner.get("controller")
+            ),
+            None,
+        )
+        kind = (controller or {}).get("kind")
+        if kind not in _REPLACING_CONTROLLERS:
+            owned = (
+                f"is owned by the {kind} '{controller.get('name')}'"
+                if kind
+                else "has no controller"
+            )
+            return IntegrationResult.failure(
+                f"The pod '{pod}' {owned}, which will not replace it: deleting "
+                "it removes it for good. Delete it outside OpsMender if that "
+                "is intended."
+            )
+        return IntegrationResult.success(uid=required(metadata.get("uid"), "pod UID"))
 
 
 register_adapter(KubernetesAdapter())

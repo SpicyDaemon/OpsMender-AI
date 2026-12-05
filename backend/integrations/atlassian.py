@@ -14,6 +14,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    unpinned,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -343,17 +344,69 @@ class BitbucketAdapter(IntegrationAdapter):
         workspace: str | None = None,
         project: str | None = None,
         repo: str | None = None,
+        source_commit: str | None = None,
     ):
+        path = self._pull_request_path(
+            connector, pull_request_id, workspace, project, repo
+        )
+        if not source_commit:
+            return unpinned("bitbucket.merge_pull_request", "source commit")
+        # Bitbucket's merge call takes no expected commit, so the source
+        # commit is read again just before the merge: a commit pushed after
+        # the approval stops it here. A push in the moment between this read
+        # and the merge is not caught.
+        current, failure = await self._source_commit(connector, auth, path)
+        if failure:
+            return failure
+        if current != source_commit:
+            return IntegrationResult.failure(
+                f"The pull request's source commit is now {current[:40]}, not "
+                f"{source_commit[:40]} as approved; it was not merged. Ask "
+                "for the merge again."
+            )
+        response, failure = await self._request(
+            connector, auth, "POST", f"{path}/merge"
+        )
+        return failure or IntegrationResult.success(merge=response.json())
+
+    async def pin_merge_pull_request(
+        self,
+        connector,
+        auth,
+        pull_request_id: int,
+        workspace: str | None = None,
+        project: str | None = None,
+        repo: str | None = None,
+        **_: Any,
+    ):
+        """The pull request's source commit, read before the approval
+        (M1-152)."""
+        path = self._pull_request_path(
+            connector, pull_request_id, workspace, project, repo
+        )
+        current, failure = await self._source_commit(connector, auth, path)
+        return failure or IntegrationResult.success(source_commit=current)
+
+    def _pull_request_path(self, connector, pull_request_id, workspace, project, repo):
         scope, repo = self._scope(connector, workspace, project, repo)
-        path = (
+        return (
             f"/repositories/{path_segment(scope, 'workspace')}/{path_segment(repo, 'repo')}/pullrequests/"
-            f"{int(pull_request_id)}/merge"
+            f"{int(pull_request_id)}"
             if self._edition(connector) == "cloud"
             else f"/projects/{path_segment(scope, 'project')}/repos/{path_segment(repo, 'repo')}/pull-requests/"
-            f"{int(pull_request_id)}/merge"
+            f"{int(pull_request_id)}"
         )
-        response, failure = await self._request(connector, auth, "POST", path)
-        return failure or IntegrationResult.success(merge=response.json())
+
+    async def _source_commit(self, connector, auth, path):
+        response, failure = await self._request(connector, auth, "GET", path)
+        if failure:
+            return None, failure
+        body = response.json()
+        if self._edition(connector) == "cloud":
+            commit = ((body.get("source") or {}).get("commit") or {}).get("hash")
+        else:
+            commit = (body.get("fromRef") or {}).get("latestCommit")
+        return required(commit, "source commit"), None
 
 
 def _adf(text: str) -> dict[str, Any]:

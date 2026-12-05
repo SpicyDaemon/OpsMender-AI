@@ -908,6 +908,9 @@ async def _run_session_workflow_inner(
             timeout_seconds=config.sessions.approval_hold_ttl_seconds,
             publisher=lambda sid, event: publish(sid, WSMessage(**event)),
             status_notifier=notify_session_status,
+            # A connector action's target is read before anyone is asked,
+            # and the request names what was read (M1-152).
+            pin_action=integration_runtime.pin_action,
         )
 
         incident_description = _build_incident_description(incident, pending_messages)

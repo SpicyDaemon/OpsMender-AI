@@ -11,6 +11,7 @@ from backend.integrations.base import (
     IntegrationAdapter,
     IntegrationCapability,
     IntegrationResult,
+    unpinned,
 )
 from backend.integrations.http import (
     connector_http_client,
@@ -266,9 +267,14 @@ class GiteaAdapter(IntegrationAdapter):
         merge_style: str = "merge",
         title: str | None = None,
         message: str | None = None,
+        head_commit_id: str | None = None,
     ):
         owner, repo = self._repo(connector, owner, repo)
-        payload: dict[str, Any] = {"Do": merge_style}
+        if not head_commit_id:
+            return unpinned("gitea.merge_pull_request", "head commit")
+        # Gitea refuses the merge (409, "head out of date") when the head is
+        # no longer this commit.
+        payload: dict[str, Any] = {"Do": merge_style, "head_commit_id": head_commit_id}
         if title:
             payload["MergeTitleField"] = title
         if message:
@@ -283,6 +289,28 @@ class GiteaAdapter(IntegrationAdapter):
         return failure or IntegrationResult.success(
             merged=True, status_code=response.status_code
         )
+
+    async def pin_merge_pull_request(
+        self,
+        connector,
+        auth,
+        pull_number: int,
+        owner: str | None = None,
+        repo: str | None = None,
+        **_: Any,
+    ):
+        """The pull request's head commit, read before the approval (M1-152)."""
+        owner, repo = self._repo(connector, owner, repo)
+        response, failure = await self._request(
+            connector,
+            auth,
+            "GET",
+            f"/repos/{path_segment(owner, 'owner')}/{path_segment(repo, 'repo')}/pulls/{int(pull_number)}",
+        )
+        if failure:
+            return failure
+        head = (response.json().get("head") or {}).get("sha")
+        return IntegrationResult.success(head_commit_id=required(head, "head commit"))
 
     async def link_commit_to_incident(
         self,

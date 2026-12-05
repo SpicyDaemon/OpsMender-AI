@@ -28,11 +28,16 @@ class StatuspageAdapter(IntegrationAdapter):
         IntegrationCapability("list_components", "List page components."),
         IntegrationCapability("list_incidents", "List page incidents."),
         IntegrationCapability("get_incident", "Read an incident."),
+        # A public post that can notify every subscriber of the page
+        # (M1-152): destructive, always asked, and quiet unless asked.
         IntegrationCapability(
             "create_incident",
-            "Create a public status incident.",
-            classification="caution",
+            "Create a public status incident on the configured page. "
+            "Subscribers are notified only with deliver_notifications true.",
+            classification="destructive",
             mutating=True,
+            always_requires_approval=True,
+            customer_facing=True,
         ),
     )
 
@@ -116,8 +121,15 @@ class StatuspageAdapter(IntegrationAdapter):
         status: str = "investigating",
         impact_override: str | None = None,
         component_ids: list[str] | None = None,
-        deliver_notifications: bool = True,
+        deliver_notifications: bool = False,
     ):
+        configured = str(connector.config.get("page_id") or "").strip()
+        if page_id and configured and str(page_id).strip() != configured:
+            # A public post goes to the connector's own page only (M1-152).
+            return IntegrationResult.failure(
+                f"statuspage.create_incident posts only to the configured page "
+                f"'{configured}', not '{str(page_id)[:80]}'."
+            )
         incident: dict[str, Any] = {
             "name": required(name, "name"),
             "body": required(body, "body"),

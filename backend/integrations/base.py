@@ -47,6 +47,37 @@ class IntegrationCapability:
     classification: str = "safe"
     mutating: bool = False
     always_requires_approval: bool = False
+    # Reaches people outside the team (a status page's subscribers, a
+    # ticket's requester). Such an action is destructive and always asks an
+    # operator (M1-152).
+    customer_facing: bool = False
+
+
+def allowed_fields(label: str, fields: Any, allowed: frozenset[str]) -> dict[str, Any]:
+    """``fields`` when every key is one ``label`` may change, else a
+    ValueError that names the others and the ones it may (M1-152). A fields
+    object goes to the provider as it is, so a key outside the list would
+    turn an update into something its label does not say: a public reply,
+    a replaced tag list, a trashed issue."""
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError("fields is required")
+    refused = sorted(str(name)[:60] for name in fields if name not in allowed)
+    if refused:
+        raise ValueError(
+            f"{label} does not change {', '.join(refused[:5])}. It changes: "
+            f"{', '.join(sorted(allowed))}."
+        )
+    return fields
+
+
+def unpinned(label: str, what: str) -> "IntegrationResult":
+    """The refusal of a call whose target was not read when the approval was
+    asked: without the value the approver saw, the provider cannot refuse a
+    target that changed since (M1-152)."""
+    return IntegrationResult.failure(
+        f"{label} runs only with the {what} read when the approval was asked; "
+        "none was given. Ask for the action again."
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -330,6 +361,16 @@ class IntegrationAdapter(abc.ABC):
         problem = self.check_arguments(action, parameters, connector)
         if problem:
             return IntegrationResult.failure(problem)
+        return await method(
+            connector, auth, **self._call_arguments(action, parameters, connector)
+        )
+
+    def _call_arguments(
+        self,
+        action: str,
+        parameters: dict[str, Any],
+        connector: IntegrationConnector,
+    ) -> dict[str, Any]:
         types_by_name = {
             item.name: item.type for item in self.arguments_for(action, connector)
         }
@@ -342,7 +383,44 @@ class IntegrationAdapter(abc.ABC):
             if isinstance(value, float) and types_by_name.get(name) == "integer":
                 value = int(value)
             call[name] = value
-        return await method(connector, auth, **call)
+        return call
+
+    async def pin(
+        self,
+        action: str,
+        connector: IntegrationConnector,
+        auth: dict[str, Any],
+        parameters: dict[str, Any],
+    ) -> IntegrationResult:
+        """Read an action's target before an operator is asked (M1-152).
+
+        An adapter whose action has a target that can change between the
+        approval and the call (a pull request's head commit, a pod's UID, a
+        run's workspace) defines ``pin_<action>``. It reads the target with
+        the call's own arguments and returns, as data, the arguments that
+        name what it read. The approval request carries them, so the
+        operator sees them, and the call sends them, so the provider (or the
+        adapter, where the provider has no such check) refuses a target that
+        changed. A failure means the action is not put to anyone. Actions
+        without a reader return no data.
+        """
+        reader = getattr(self, f"pin_{action}", None)
+        if not callable(reader):
+            return IntegrationResult.success()
+        try:
+            problem = self.check_arguments(action, parameters, connector)
+            if problem:
+                return IntegrationResult.failure(problem)
+            result = await reader(
+                connector, auth, **self._call_arguments(action, parameters, connector)
+            )
+        except Exception as exc:  # noqa: BLE001 - reported, never asked
+            return IntegrationResult.failure(str(exc) or type(exc).__name__)
+        if not isinstance(result, IntegrationResult):
+            return IntegrationResult.failure(
+                f"{self.kind}.{action} could not read its target"
+            )
+        return result
 
     async def safe_invoke(
         self,

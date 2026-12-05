@@ -30,7 +30,7 @@ from typing import Any
 from backend.agent.llm import LLM
 from backend.agent.state import IncidentState
 from backend.agent.writing_style import PLAIN_WRITING
-from backend.approvals import ApprovalNotAsked, ApprovalService
+from backend.approvals import ApprovalNotAsked, ApprovalService, asked_parameters
 from backend.agent.grounding import (
     EXCERPT_CHARS_PER_CALL,
     EXCERPT_CHARS_PER_SESSION,
@@ -1614,9 +1614,15 @@ def _build_tier_gate(
                 if req_status == "rejected":
                     rejected_now.append(rejected_record(resolution.request.action))
                 if req_status == "approved":
+                    # The call runs with the parameters the request holds:
+                    # with a target read before asking, they name what the
+                    # operator saw (M1-152).
                     approved.append(
                         {
                             **action,
+                            "tool_parameters": asked_parameters(
+                                resolution.request, action.get("tool_parameters")
+                            ),
                             "approval_request_id": str(resolution.request.id),
                         }
                     )

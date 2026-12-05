@@ -646,6 +646,12 @@ REACHES_OUTSIDE = {
     # Posts on the public status page; with notifications, emails and texts
     # every subscriber.
     ("statuspage", "create_incident"),
+    # Posts an update (or the close) of that public incident; with
+    # notifications, emails and texts every subscriber (M1-195).
+    ("statuspage", "update_incident"),
+    # Shown to the customer of a Jira Service Management request, who may be
+    # emailed (M1-195).
+    ("jira", "public_comment_issue"),
     # A public comment emails the ticket's requester.
     ("zendesk", "public_comment_ticket"),
     # A public note is shown to the requester.

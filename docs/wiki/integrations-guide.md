@@ -149,6 +149,38 @@ approved call sends exactly it:
 - A Terraform apply carries the run's workspace. A run of a workspace outside
   the connector's organization, or one that cannot be applied, is not put to
   anyone, and the run is read again before the apply.
+- A Terraform `create_run` carries the workspace's id, name and
+  organization, whether it is locked ("not reported" when Terraform does
+  not say), and its current run with that run's status ("status not read"
+  when that read fails, which never blocks the approval), so the approver
+  knows whether the new run will wait. It queues a
+  run that plans and then waits for confirmation (auto-apply off). The
+  result gives its `run_id`; `apply` can confirm it only once `get_run`
+  shows it planned and confirmable, so an apply straight away is refused.
+  A workspace outside the connector's organization is not put to anyone.
+  As a safeguard, neither is one whose own auto-apply setting is on or not
+  reported: HCP Terraform documents that the run's own auto-apply off
+  wins, but that every Terraform Enterprise version honours it is not
+  confirmed. The workspace is read again before the run is queued.
+  Queuing a run changes the workspace's run queue and may lock it until
+  the run is applied or discarded, so `create_run` is destructive and
+  always asked; `plan` stays a speculative plan that cannot be applied.
+  An organization API token cannot start runs; use a team or user token.
+- A Statuspage `update_incident` carries the configured page, the
+  incident's status and name as read, and whether subscribers will be
+  told. An incident of another page, a resolved one (OpsMender does not
+  reopen a resolved incident), a scheduled maintenance, or an update that
+  keeps the status and gives no body is not put to anyone, and an incident
+  whose status changed after the approval is not updated (one resolved
+  by someone else first is reported as already resolved, with nothing
+  sent). Resolving does not change the incident's components.
+- A Jira `public_comment_issue` carries the issue's id, summary and
+  project, read before anyone is asked; the comment goes to that issue id,
+  so a key moved to another issue since cannot retarget it. An issue that
+  cannot be read is not put to anyone.
+- The approval shows a comment's or an update's text as it was given:
+  Jira Data Center wiki markup and Statuspage formatting are not rendered
+  there.
 - An Ansible launch reads which fields the job template prompts for. A
   launch with a `limit`, `inventory`, `job_tags` or `extra_vars` the
   template would ignore is not put to anyone, and the check runs again
@@ -161,15 +193,16 @@ an action never runs without the value read for its approval. A workflow
 step's request shows one set of parameters, the one that runs.
 
 Actions that reach people outside the team are destructive, always ask an
-operator, and are quiet by default: a Statuspage incident notifies
-subscribers only with `deliver_notifications` set to true, a Zendesk or
-Freshservice `comment_ticket` is a private note and a public comment is its
-own action, `public_comment_ticket`. A Freshservice `create_ticket` names
-its requester by email, so it is in the same class. Every Jira
-`comment_issue` is sent as an internal comment; OpsMender has no action for
-a customer-visible comment on a Jira Service Management request yet, and an
-instance's own automation rules can still notify customers from internal
-comments.
+operator, and are quiet by default: a Statuspage incident, and each update
+of it (`update_incident`, which also resolves it), notifies subscribers only
+with `deliver_notifications` set to true, a Zendesk or Freshservice
+`comment_ticket` is a private note and a public comment is its own action,
+`public_comment_ticket`. A Freshservice `create_ticket` names its requester
+by email, so it is in the same class. Every Jira `comment_issue` is sent as
+an internal comment; a reply the customer of a Jira Service Management
+request sees is its own action, `public_comment_issue` (on any other
+project it is an ordinary comment). An instance's own automation rules can
+still notify customers from internal comments.
 
 An update that takes a `fields` object changes only the standard fields of
 its kind, and names them when it refuses: Zendesk and Freshservice tickets
@@ -322,10 +355,10 @@ token needs no email.
 
 - Jira config commonly includes `{"project_key":"OPS","issue_type":"Task"}`.
   It can read/create/comment on issues and list/apply transitions. Every
-  `comment_issue` is sent as an internal comment, so on a Jira Service
-  Management request OpsMender cannot post a customer-visible comment yet;
-  an instance's own automation rules can still notify customers from
-  internal comments.
+  `comment_issue` is sent as an internal comment. A customer-visible
+  comment on a Jira Service Management request is `public_comment_issue`,
+  which is destructive and always requires Operator Approval. An instance's
+  own automation rules can still notify customers from internal comments.
   For two-way incident lifecycle mirroring, enable **Bi-directional ticket
   sync**, map `open` / `in_progress` / `resolved` to Jira status names or
   transition IDs, and set **Ticket-sync webhook secret** in Credentials. Configure
@@ -425,9 +458,14 @@ requires approval.
 The hosted default is `https://app.terraform.io/api/v2`; Terraform Enterprise
 may use a custom API v2 base. Store `{"api_key":"..."}` and configure
 `{"organization":"acme","workspace_id":"ws-..."}`. Workspace/run reads are
-safe. Plan and apply always require Operator Approval. An apply is limited to
-runs of the configured organization's workspaces, and its result says the
-apply was queued, not that it finished.
+safe. Plan, create run and apply always require Operator Approval. A plan
+is speculative and cannot be applied; `create_run` queues a run that waits
+for confirmation (refused, as a safeguard, on a workspace whose auto-apply
+is on or not reported), and an apply confirms it once it is planned.
+`create_run` needs a team or user token: an organization token cannot
+start runs. An apply is limited to runs of the configured
+organization's workspaces, and its result says the apply was queued, not
+that it finished.
 
 ### Argo CD
 
@@ -484,7 +522,12 @@ structure and export text or binary formats through Drive.
 Store `{"api_key":"..."}` and configure `{"page_id":"..."}`. Component and
 incident reads are safe. Creating a public incident is destructive and always
 requires Operator Approval. It posts only to the configured page and notifies
-subscribers only when `deliver_notifications` is true.
+subscribers only when `deliver_notifications` is true. Updating or resolving
+an incident of the configured page (`update_incident`) is the same: always
+asked, quiet unless `deliver_notifications` is true, and the approval names
+the page, the incident and its current status. A resolved incident is not
+reopened or updated, and resolving does not change the incident's
+components.
 
 ## 2. Incident Ingest Adapters
 

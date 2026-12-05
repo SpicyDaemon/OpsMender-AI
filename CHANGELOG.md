@@ -648,16 +648,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   asked: a Statuspage incident (it notifies subscribers only when asked to
   and posts only to the configured page), the new `public_comment_ticket`
   (Zendesk, Freshservice) and Freshservice `create_ticket` (the requester
-  is an email the call names). A Jira comment is sent as internal, so on a
-  Service Management request it no longer reaches the customer. A
-  `fields` object changes only the standard fields of its kind (Zendesk,
-  Freshservice, Asana, Linear, ServiceNow create and update, Azure DevOps
-  work items), plus the names an admin lists under each connector's new
-  **Additional updatable fields**; ServiceNow uses only its default table
-  and the new **Allowed tables**. The capability flags were aligned (every
-  destructive action and the CI triggers and Kubernetes remediation are
-  marked as always asking); this changes no tier decision, since every
-  action that changes something was already asked for at Tier 1.
+  is an email the call names). Every Jira `comment_issue` is sent as an
+  internal comment. A `fields` object changes only the standard fields of
+  its kind (Zendesk, Freshservice, Asana, Linear, ServiceNow create and
+  update, Azure DevOps work items), plus the names an admin lists under
+  each connector's new **Additional updatable fields**; ServiceNow uses
+  only its default table and the new **Allowed tables**. The capability
+  flags were aligned (every destructive action and the CI triggers and
+  Kubernetes remediation are marked as always asking); this changes no
+  tier decision, since every action that changes something was already
+  asked for at Tier 1.
 
   Breaking: `comment_ticket` (Zendesk, Freshservice) no longer takes
   `public` or `private`; a stored workflow step or Skill input that passes
@@ -667,8 +667,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request for a merge, `delete_pod` or an apply still pending at upgrade
   carries no pin, and after approval the call fails with "Ask for the
   action again". `delete_pod` of a pod whose owner is not a ReplicaSet,
-  StatefulSet, DaemonSet or ReplicationController (an operator's own
-  kind) is refused until an admin lists that kind.
+  StatefulSet, DaemonSet or ReplicationController (a Job, an operator's
+  own kind) is refused until an admin lists that kind. Every Jira
+  `comment_issue` is now sent as an internal comment: a team that relied
+  on OpsMender posting customer-visible comments on Jira Service
+  Management requests loses that, and there is no public alternative
+  yet (an instance's own automation rules can still notify customers
+  from internal comments).
 
 ## [1.3.0] - 2026-11-01
 

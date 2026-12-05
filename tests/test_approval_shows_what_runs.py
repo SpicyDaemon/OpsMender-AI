@@ -447,6 +447,18 @@ async def test_an_action_of_another_tool_source_is_asked_as_it_was(
     assert repository.merges == []
 
 
+@pytest.mark.parametrize("empty", ["", "   "])
+async def test_an_empty_pinned_value_is_left_out_and_the_read_value_used(
+    factory, monkeypatch, empty
+):
+    repository = _Repository(MERGES[0])
+    _, _, runtime, tool, _ = await _github_session(factory, monkeypatch, repository)
+    pinned = await runtime.pin_action(
+        {"tool_name": tool, "tool_parameters": {"pull_number": 7, "sha": empty}}
+    )
+    assert pinned["tool_parameters"] == {"pull_number": 7, "sha": "c0ffee1"}
+
+
 async def test_a_call_that_does_not_fit_a_pinned_action_says_so(factory, monkeypatch):
     repository = _Repository(MERGES[0])
     _, _, runtime, tool, _ = await _github_session(factory, monkeypatch, repository)

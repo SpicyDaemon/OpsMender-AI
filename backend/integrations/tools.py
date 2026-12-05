@@ -421,7 +421,10 @@ class IntegrationToolRuntime:
             return action
         for key, value in result.data.items():
             given = parameters.get(key)
-            if given is not None and not adapter.same_pin(key, given, value):
+            if given is None or (isinstance(given, str) and not given.strip()):
+                # Left out: the value read is the one asked about.
+                continue
+            if not adapter.same_pin(key, given, value):
                 raise ApprovalNotAsked(
                     f"{label}: the action names {key} '{str(given)[:80]}', "
                     f"but the target now reads '{str(value)[:80]}'; {not_asked}"

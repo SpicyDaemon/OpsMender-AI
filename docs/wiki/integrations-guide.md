@@ -62,13 +62,15 @@ approved call sends exactly it:
   DevOps the connector reads the head again just before merging, and
   Bitbucket Data Center also receives the pull request's version.
 - `delete_pod` carries the pod's UID, and Kubernetes refuses to delete a new
-  pod that has since taken the name. A pod with no controller, or a Job's
-  pod, is not put to anyone: deleting it removes it for good. A pod owned
-  by a ReplicaSet, StatefulSet, DaemonSet or ReplicationController can be
-  deleted. For any other owner (an operator's own kind, such as a database
-  cluster) OpsMender does not know whether the owner replaces the pod, so
-  it is refused until an admin lists that kind, comma-separated, under the
-  connector's **Owners that replace their pods**.
+  pod that has since taken the name. A pod with no controller is not put to
+  anyone: deleting it removes it for good. A pod owned by a ReplicaSet,
+  StatefulSet, DaemonSet or ReplicationController can be deleted. For any
+  other owner, a Job (which replaces a pod only while it is still running)
+  or an operator's own kind such as a database cluster, OpsMender does not
+  know whether the owner replaces the pod, so it is refused until an admin
+  lists that kind, comma-separated, under the connector's **Owners that
+  replace their pods**. The setting matches the owner's kind name only, not
+  its API group: listing `Cluster` allows any owner kind named `Cluster`.
 - A Terraform apply carries the run's workspace. A run of a workspace outside
   the connector's organization, or one that cannot be applied, is not put to
   anyone, and the run is read again before the apply.
@@ -88,9 +90,11 @@ operator, and are quiet by default: a Statuspage incident notifies
 subscribers only with `deliver_notifications` set to true, a Zendesk or
 Freshservice `comment_ticket` is a private note and a public comment is its
 own action, `public_comment_ticket`. A Freshservice `create_ticket` names
-its requester by email, so it is in the same class. A Jira comment is sent
-as internal: on a Jira Service Management request it does not reach the
-customer.
+its requester by email, so it is in the same class. Every Jira
+`comment_issue` is sent as an internal comment; OpsMender has no action for
+a customer-visible comment on a Jira Service Management request yet, and an
+instance's own automation rules can still notify customers from internal
+comments.
 
 An update that takes a `fields` object changes only the standard fields of
 its kind, and names them when it refuses: Zendesk and Freshservice tickets
@@ -236,7 +240,11 @@ with that reason before any request. A Server or Data Center personal access
 token needs no email.
 
 - Jira config commonly includes `{"project_key":"OPS","issue_type":"Task"}`.
-  It can read/create/comment on issues and list/apply transitions.
+  It can read/create/comment on issues and list/apply transitions. Every
+  `comment_issue` is sent as an internal comment, so on a Jira Service
+  Management request OpsMender cannot post a customer-visible comment yet;
+  an instance's own automation rules can still notify customers from
+  internal comments.
   For two-way incident lifecycle mirroring, enable **Bi-directional ticket
   sync**, map `open` / `in_progress` / `resolved` to Jira status names or
   transition IDs, and set **Ticket-sync webhook secret** in Credentials. Configure

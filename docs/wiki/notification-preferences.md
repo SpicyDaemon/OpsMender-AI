@@ -227,8 +227,9 @@ After saving:
 | Endpoint | Who | What |
 |----------|-----|------|
 | `GET /users/me/notification-preferences` | Any user | Returns the caller's pref row; creates an empty one on first call. |
-| `PUT /users/me/notification-preferences` | Any user | Partial update: pass only the keys you want to change. `routing` is `{priority: [{channel_id, delay_seconds}, ...]}` (ordered stages, max 3); legacy `{priority: ["channel_key", ...]}` is still accepted and read as stages. Quiet hours use `weekday_start`/`weekday_end`, optional `days` (Mon=0..Sun=6), `time_zone`; `min_priority_to_break: "P0"` keeps P0 always paging. |
+| `PUT /users/me/notification-preferences` | Any user | Partial update: pass only the keys you want to change. `routing` is `{priority: [{channel_id, delay_seconds}, ...]}` (ordered stages, max 3); legacy `{priority: ["channel_key", ...]}` is still accepted and read as stages. A new stage must name a delivery key (`email`, `sms`, `voice` and the older keys) or an enabled Notification Channel of the workspace, or the save is refused with 422; a stage already saved on a channel disabled or removed since is kept and skipped when paging. Quiet hours use `weekday_start`/`weekday_end`, optional `days` (Mon=0..Sun=6), `time_zone`; `min_priority_to_break: "P0"` keeps P0 always paging. |
 | `POST /users/me/notification-preferences/test` | Any user | Sends a one-off test notification to the caller's routed channels; returns per-channel `{channel, status, detail}`. Never fails on per-channel delivery errors. |
+| `GET /bot-connectors/routing-channels` | Any user | The workspace's Notification Channels for My Routing: each channel's `id`, `name`, `platform` and `is_enabled`, and nothing else. The full `GET /bot-connectors` and every change stay admin-only. |
 | `GET /notifications/preferences`, `PUT /notifications/preferences` | Any user | The Inbox preferences page: muted Inbox categories and Inbox quiet hours (`enabled`, `start`, `end`, `tz`), which never hold back a page. |
 | `GET /organizations/{id}/notification-settings` | Admin | Returns `notification_dedup_window_minutes`. |
 | `PUT /organizations/{id}/notification-settings` | Admin | Updates `notification_dedup_window_minutes` (0-1440). |
@@ -240,7 +241,8 @@ After saving:
 ## Notification Channels (configured delivery adapters)
 
 The **Notification Channels** tab (Admin) is where delivery adapters are
-configured. Every channel has one or both delivery lanes:
+configured. Anyone else sees the tab as a read-only list of each channel's
+name, platform and whether it is enabled. Every channel has one or both delivery lanes:
 
 - **Respond**: fast operator-facing delivery and verified actions where the
   platform supports them.

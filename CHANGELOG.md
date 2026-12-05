@@ -117,8 +117,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once when it opens, and anyone else's asks for none of them. The
   incidents and users that fill the table are asked for once when the panel
   opens too, where each visit asked for them twice and a save asked again.
-  The My routing tab still asks every role for the chat connectors, which
-  only an admin may list, so an operator still gets a 403 there.
+- My routing lists the workspace's chat channels for every member, not
+  only for an admin. It asked for `GET /bot-connectors`, which only an
+  admin may call, so an operator or a viewer got 403 Forbidden, saw "No
+  notification channels are configured yet" although the workspace had an
+  enabled Slack channel, and could not route a stage to a chat channel.
+  The new `GET /bot-connectors/routing-channels` lets any signed-in member
+  of the workspace read each chat channel's `id`, `name`, `platform` and
+  `is_enabled`, and nothing else: no credentials, settings, errors or
+  times. My routing reads it for every role, and the Notification Channels
+  tab shows it to anyone but an admin as a read-only list of names and
+  states; the admin's management view and every change stay admin-only.
+  When the list cannot be loaded, My routing now says so and offers no
+  form, where it showed the "no channels" notice. Saving My routing now
+  refuses a new stage on a channel that is not an enabled chat channel of
+  the workspace (422), where it stored any id; a stage already saved on a
+  channel disabled or removed since stays and is still skipped when
+  paging. Paging > Teams and Rosters no longer ask a viewer for the users
+  list (403), which feeds only the admin's member pickers.
 - The columns of the Approvals page's table no longer paint over each
   other at laptop widths. The table gave each column a fixed share of its
   width, but the Tier and Status chips, the Requested date, the Time left

@@ -1,7 +1,7 @@
 /**
  * My Routing while Microsoft Teams delivery is being rebuilt (M1-96).
  *
- * A connector the API marks as sending nothing is never offered as a stage,
+ * A Microsoft Teams channel, which sends nothing, is never offered as a stage,
  * and no Teams DM choice is offered either. Saved Teams stages stay visible,
  * labelled as being rebuilt with the reason OpsMender skips them, and are
  * saved back unchanged. A Microsoft Teams (Workflows) channel (M1-100) posts
@@ -14,14 +14,14 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 
 const getMyNotificationPreferences = vi.fn();
 const getChannelAvailability = vi.fn();
-const listBotConnectors = vi.fn();
+const listRoutingChannels = vi.fn();
 const updateMyNotificationPreferences = vi.fn();
 const testMyNotificationPreferences = vi.fn();
 
 vi.mock("@/lib/api", () => ({
   getMyNotificationPreferences: () => getMyNotificationPreferences(),
   getChannelAvailability: () => getChannelAvailability(),
-  listBotConnectors: () => listBotConnectors(),
+  listRoutingChannels: () => listRoutingChannels(),
   updateMyNotificationPreferences: (body: unknown) =>
     updateMyNotificationPreferences(body),
   testMyNotificationPreferences: () => testMyNotificationPreferences(),
@@ -43,20 +43,11 @@ vi.mock("@/context/auth", () => ({
 
 import { NotificationPreferencesPanel } from "@/components/paging/PagingShell";
 
-// The reason comes from the API; the UI renders whatever text it is given.
-const TEAMS_REASON =
-  "The Microsoft Teams bot is being rebuilt. This channel type sends nothing until the Teams bot is ready. To post incident cards to Teams now, add a Microsoft Teams (Workflows) channel.";
-
 const WORKFLOWS = {
   id: "c-workflows",
   name: "Incident cards",
   platform: "teams_workflows",
   is_enabled: true,
-  platform_capabilities: {
-    delivery: true,
-    link_actions: true,
-    unavailable_reason: null,
-  },
 };
 
 const CONNECTORS = [
@@ -65,14 +56,12 @@ const CONNECTORS = [
     name: "Slack NOC",
     platform: "slack",
     is_enabled: true,
-    platform_capabilities: { delivery: true, unavailable_reason: null },
   },
   {
     id: "c-teams",
     name: "Teams room",
     platform: "teams",
     is_enabled: true,
-    platform_capabilities: { delivery: false, unavailable_reason: TEAMS_REASON },
   },
 ];
 
@@ -100,7 +89,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   getMyNotificationPreferences.mockResolvedValue(basePref);
   getChannelAvailability.mockResolvedValue({ sms: false, voice: false });
-  listBotConnectors.mockResolvedValue({
+  listRoutingChannels.mockResolvedValue({
     items: CONNECTORS,
     total: CONNECTORS.length,
   });
@@ -152,7 +141,9 @@ describe("My Routing while Teams delivery is being rebuilt", () => {
       ),
     ).toHaveLength(2);
     expect(
-      screen.getByText(`${TEAMS_REASON} OpsMender skips this stage.`),
+      screen.getByText(
+        "Microsoft Teams is being rebuilt, so OpsMender skips this stage.",
+      ),
     ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /save routing/i }));
@@ -168,7 +159,7 @@ describe("My Routing while Teams delivery is being rebuilt", () => {
   });
 
   it("does not offer a Teams Workflows channel as a stage", async () => {
-    listBotConnectors.mockResolvedValue({
+    listRoutingChannels.mockResolvedValue({
       items: [CONNECTORS[0], WORKFLOWS],
       total: 2,
     });
@@ -186,7 +177,7 @@ describe("My Routing while Teams delivery is being rebuilt", () => {
   });
 
   it("explains that a saved Workflows stage is skipped", async () => {
-    listBotConnectors.mockResolvedValue({
+    listRoutingChannels.mockResolvedValue({
       items: [CONNECTORS[0], WORKFLOWS],
       total: 2,
     });
@@ -218,7 +209,7 @@ describe("My Routing while Teams delivery is being rebuilt", () => {
   });
 
   it("says no channels are ready when Teams is the only connector", async () => {
-    listBotConnectors.mockResolvedValue({ items: [CONNECTORS[1]], total: 1 });
+    listRoutingChannels.mockResolvedValue({ items: [CONNECTORS[1]], total: 1 });
     render(<NotificationPreferencesPanel />);
     expect(
       await screen.findByText(/No notification channels are configured yet/i),

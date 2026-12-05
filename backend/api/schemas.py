@@ -2134,6 +2134,23 @@ class BotConnectorListResponse(BaseModel):
     total: int
 
 
+class BotConnectorRoutingChannel(BaseModel):
+    """A chat channel as any member sees it to route a stage to it: these
+    four fields only, so nothing added to a connector later can leak here."""
+
+    id: uuid.UUID
+    name: str
+    platform: str
+    is_enabled: bool
+
+    model_config = {"from_attributes": True}
+
+
+class BotConnectorRoutingChannelList(BaseModel):
+    items: list[BotConnectorRoutingChannel]
+    total: int
+
+
 class BotConnectorTestCheck(BaseModel):
     """One structured check in a Notification Channel test result."""
 

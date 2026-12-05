@@ -1,32 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { listBotConnectors } from "@/lib/api";
-import type { BotConnectorResponse } from "@/lib/types";
+import { listBotConnectors, listRoutingChannels } from "@/lib/api";
+import type { BotConnectorResponse, RoutingChannel } from "@/lib/types";
 import { useAuth } from "@/context/auth";
+import { notificationPlatformIcon } from "@/lib/brand-icons";
+import { Badge } from "@/components/ui/Badge";
 import {
   BotConnectorSection,
   ConfigPageSkeleton,
+  PLATFORM_LABELS,
+  Section,
 } from "@/components/config/ConfigSections";
 
 export function NotificationChannelsPage({ embedded = false }: { embedded?: boolean }) {
   const { user } = useAuth();
   const canEdit = user?.role === "admin";
-  const [connectors, setConnectors] = useState<BotConnectorResponse[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  const reload = useCallback(async () => {
-    const r = await listBotConnectors().catch(() => ({ items: [], total: 0 }));
-    setConnectors(r.items);
-  }, []);
-
-  useEffect(() => {
-    void Promise.resolve()
-      .then(reload)
-      .finally(() => setLoading(false));
-  }, [reload]);
-
-  if (loading) return <ConfigPageSkeleton />;
 
   return (
     <div className={embedded ? "space-y-4" : "mx-auto max-w-5xl space-y-6"}>
@@ -43,11 +32,94 @@ export function NotificationChannelsPage({ embedded = false }: { embedded?: bool
         </p>
         </div>
       )}
-      <BotConnectorSection
-        connectors={connectors}
-        onReload={reload}
-        canEdit={canEdit}
-      />
+      {canEdit ? <ManagedChannels /> : <ChannelList />}
     </div>
+  );
+}
+
+/** The admin's management view, on the admin-only channel list. */
+function ManagedChannels() {
+  const [connectors, setConnectors] = useState<BotConnectorResponse[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const reload = useCallback(async () => {
+    const r = await listBotConnectors().catch(() => ({ items: [], total: 0 }));
+    setConnectors(r.items);
+  }, []);
+
+  useEffect(() => {
+    void Promise.resolve()
+      .then(reload)
+      .finally(() => setLoading(false));
+  }, [reload]);
+
+  if (loading) return <ConfigPageSkeleton />;
+  return (
+    <BotConnectorSection connectors={connectors} onReload={reload} canEdit />
+  );
+}
+
+/** Everyone else sees each channel's name, platform and whether it is
+ *  enabled, from the list any member may read (M1-189). */
+function ChannelList() {
+  const [channels, setChannels] = useState<RoutingChannel[] | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    listRoutingChannels()
+      .then((r) => {
+        if (!cancelled) setChannels(r.items);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (failed) {
+    return (
+      <div className="rounded-lg border border-border-subtle bg-bg-base px-4 py-6 text-sm text-fg-secondary">
+        Notification channels could not be loaded. Reload the page to try
+        again.
+      </div>
+    );
+  }
+  if (channels === null) return <ConfigPageSkeleton />;
+
+  return (
+    <Section
+      title="Notification Channels"
+      description="Workspace-level channels you can route your pages to in My Routing."
+    >
+      <p className="text-sm text-fg-secondary">
+        Admin role required to manage notification channels.
+      </p>
+      {channels.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-border-subtle bg-bg-elevated px-4 py-6 text-sm text-fg-secondary">
+          No notification channels yet. An admin adds them here.
+        </div>
+      ) : (
+        <ul className="divide-y divide-border-subtle rounded-xl border border-border-subtle bg-bg-panel">
+          {channels.map((channel) => (
+            <li
+              key={channel.id}
+              className={`flex flex-wrap items-center gap-2 px-4 py-3 text-sm ${
+                channel.is_enabled ? "" : "opacity-70"
+              }`}
+            >
+              {notificationPlatformIcon(channel.platform, 14)}
+              <span className="font-medium text-fg-primary">{channel.name}</span>
+              <Badge>{PLATFORM_LABELS[channel.platform] ?? channel.platform}</Badge>
+              <Badge variant={channel.is_enabled ? "resolved" : "closed"}>
+                {channel.is_enabled ? "Enabled" : "Disabled"}
+              </Badge>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Section>
   );
 }

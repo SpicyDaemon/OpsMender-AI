@@ -2910,7 +2910,7 @@ function isFormFillable(
   return true;
 }
 
-const PLATFORM_LABELS: Record<BotConnectorPlatform, string> = {
+export const PLATFORM_LABELS: Record<BotConnectorPlatform, string> = {
   telegram: "Telegram",
   signal: "Signal",
   whatsapp: "WhatsApp",

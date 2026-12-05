@@ -38,7 +38,8 @@ from backend.db.repos import IntegrationConnectorRepo
 from backend.integrations import registry
 from backend.integrations.azure_devops import AzureDevOpsAdapter
 from backend.integrations.statuspage import StatuspageAdapter
-from backend.integrations.tools import IntegrationToolRuntime
+from backend.integrations import tools as tools_module
+from backend.integrations.tools import IntegrationToolRuntime, settle_health_writes
 from tests.test_api import TEST_ORG_ID, app, auth_headers, client  # noqa: F401
 
 MIGRATION = "backend.db.migrations.versions.c7d8e9f0a1b2_connector_auth_failures"
@@ -103,13 +104,16 @@ async def setup(tmp_path, monkeypatch):
         d.name for d in runtime.descriptors if d.capability.action == "list_components"
     )
     yield factory, org_id, connector_id, provider, runtime, tool
+    await settle_health_writes()
     await engine.dispose()
 
 
-async def _call(runtime, tool) -> dict:
-    result = await runtime.call_tool(runtime, tool, {})
+async def _call(runtime, tool, parameters=None) -> dict:
+    result = await runtime.call_tool(runtime, tool, parameters or {})
     payload = json.loads(result.content[0].text)
     assert result.isError is (not payload["ok"])
+    # The health write runs in its own task after the call returns.
+    await settle_health_writes()
     return payload
 
 
@@ -208,6 +212,85 @@ async def test_a_token_the_provider_echoes_is_masked_in_the_last_error(setup):
     assert row.status == "error"
     assert planted not in row.last_error
     assert "Bad credentials for token [redacted secret]" in row.last_error
+
+
+async def test_enabling_again_starts_the_count_and_clears_the_error(setup):
+    factory, org_id, connector_id, provider, runtime, tool = setup
+    provider.answers = [REJECTED] * 3
+    for _ in range(3):
+        await _call(runtime, tool)
+    for enabled in (False, True):
+        async with factory() as db:
+            row = await IntegrationConnectorRepo.get_by_id(db, org_id, connector_id)
+            await IntegrationConnectorRepo.update(
+                db,
+                row,
+                kind=row.kind,
+                name=row.name,
+                base_url=row.base_url,
+                auth_type=row.auth_type,
+                config=row.config,
+                is_enabled=enabled,
+            )
+            await db.commit()
+    row = await _row(factory, org_id, connector_id)
+    assert (row.status, row.auth_failures) == ("configured", 0)
+    assert row.last_error is None and row.last_checked_at is None
+    provider.answers = [REJECTED]
+    await _call(runtime, tool)
+    row = await _row(factory, org_id, connector_id)
+    assert (row.status, row.auth_failures, row.last_error) == ("configured", 1, None)
+
+
+async def test_a_success_clears_a_rejection_text_under_any_badge(setup):
+    factory, org_id, connector_id, provider, runtime, tool = setup
+    stale = "The provider rejected the credential in 3 calls in a row (last: x)."
+    async with factory() as db:
+        row = await IntegrationConnectorRepo.get_by_id(db, org_id, connector_id)
+        row.status, row.auth_failures, row.last_error = "configured", 3, stale
+        await db.commit()
+    provider.answers = [ANSWERED]
+    await _call(runtime, tool)
+    row = await _row(factory, org_id, connector_id)
+    assert (row.status, row.auth_failures, row.last_error) == ("configured", 0, None)
+
+
+async def test_the_result_returns_while_the_health_write_waits_or_is_cancelled(
+    setup, monkeypatch
+):
+    factory, org_id, connector_id, provider, runtime, tool = setup
+    started = asyncio.Event()
+    release = asyncio.Event()
+    real = IntegrationConnectorRepo.note_rejected_credential
+
+    async def slow(*args, **kwargs):
+        started.set()
+        await release.wait()
+        await real(*args, **kwargs)
+
+    monkeypatch.setattr(IntegrationConnectorRepo, "note_rejected_credential", slow)
+    provider.answers = [REJECTED, REJECTED]
+    # A caller's deadline that falls while the write waits does not cost
+    # the committed call its result.
+    result = await asyncio.wait_for(runtime.call_tool(runtime, tool, {}), 2)
+    assert json.loads(result.content[0].text)["error"] == (
+        "Statuspage HTTP 401: Unauthorized"
+    )
+    await asyncio.wait_for(started.wait(), 2)
+    release.set()
+    await settle_health_writes()
+    assert (await _row(factory, org_id, connector_id)).auth_failures == 1
+
+    # A write cancelled outright (a stopping loop) loses only the write.
+    release.clear()
+    started.clear()
+    result = await asyncio.wait_for(runtime.call_tool(runtime, tool, {}), 2)
+    assert result.isError is True
+    await asyncio.wait_for(started.wait(), 2)
+    for task in list(tools_module._HEALTH_WRITES):
+        task.cancel()
+    await settle_health_writes()
+    assert (await _row(factory, org_id, connector_id)).auth_failures == 1
 
 
 async def test_a_test_starts_the_count_again(setup):
@@ -335,15 +418,26 @@ async def test_azure_devops_sign_in_page_counts_as_a_rejected_credential(
         await db.commit()
         azure_id = row.id
     runtime = await IntegrationToolRuntime.create(factory, org_id)
-    tool = next(
-        d.name
+    tools = {
+        d.capability.action: d.name
         for d in runtime.descriptors
-        if d.connector_id == azure_id and d.capability.action == "get_repository"
-    )
+        if d.connector_id == azure_id
+    }
     for _ in range(3):
-        assert (await _call(runtime, tool))["ok"] is False
+        assert (await _call(runtime, tools["get_repository"]))["ok"] is False
     row = await _row(factory, org_id, azure_id)
     assert (row.status, row.auth_failures) == ("error", 3)
+    # The adapter's own error is a JSON parse failure; the cause says what
+    # the provider did.
+    assert "(last: the provider answered with its sign-in page (HTTP 203))" in (
+        row.last_error
+    )
+    # A read that returns the sign-in page as content is no success: it is
+    # one more rejection, and the error stays.
+    read = await _call(runtime, tools["get_file"], {"path": "README.md"})
+    assert read["ok"] is True
+    row = await _row(factory, org_id, azure_id)
+    assert (row.status, row.auth_failures) == ("error", 4)
 
 
 # A save that changes what was tested ----------------------------------------

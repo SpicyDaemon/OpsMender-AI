@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
@@ -34,32 +35,47 @@ from backend.skills.parser import (
 logger = logging.getLogger(__name__)
 
 # Azure DevOps and Azure Pipelines answer a token they do not take with
-# their sign-in page and HTTP 203 (M1-151).
+# their sign-in page and HTTP 203 (M1-151), which an action may even return
+# as content; the adapter's own error then says nothing useful.
 _SIGN_IN_PAGE_KINDS = frozenset({"azure_devops", "azure_pipelines"})
+_SIGN_IN_PAGE = "the provider answered with its sign-in page (HTTP 203)"
+
+# Health writes still running, kept so they are not collected mid-write
+# and so tests can wait for them (``settle_health_writes``).
+_HEALTH_WRITES: set[asyncio.Task] = set()
 
 
 def _credential_verdict(
     kind: str, result: IntegrationResult, answers: list[int]
-) -> bool | None:
-    """What one real call says about the connector's credential (M1-190):
-    ``True`` when the provider rejected it, ``False`` when the call succeeded
-    on the provider's answer, ``None`` when it says nothing certain.
+) -> tuple[bool | None, str]:
+    """What one real call says about the connector's credential (M1-190),
+    and the cause to show for a rejection: ``True`` when the provider
+    rejected it, ``False`` when the call succeeded on the provider's answer,
+    ``None`` when it says nothing certain.
 
-    Rejected means the call failed on a 401 (or Azure's 203 sign-in page) as
-    the provider's last answer. A 403 is a missing permission, and a 404, a
-    rate limit, a timeout or a network error says nothing about the
-    credential; Atlassian's 401 "scope does not match" names a credential it
-    knows. A call that never reached the provider says nothing either."""
+    Rejected means the provider's last answer was Azure's 203 sign-in page,
+    whatever the call returned, or a 401 the call failed on. A 403 is a
+    missing permission, and a 404, a rate limit, a timeout or a network
+    error says nothing about the credential; Atlassian's 401 "scope does not
+    match" names a credential it knows. A call that never reached the
+    provider says nothing either."""
+    cause = result.error or ""
     if not answers:
-        return None
-    if result.ok:
-        return False
+        return None, cause
     last = answers[-1]
-    if last == 401:
-        return None if _scope_mismatch(result.error or "") else True
     if last == 203 and kind in _SIGN_IN_PAGE_KINDS:
-        return True
-    return None
+        return True, _SIGN_IN_PAGE
+    if result.ok:
+        return False, cause
+    if last == 401:
+        return (None if _scope_mismatch(cause) else True), cause
+    return None, cause
+
+
+async def settle_health_writes() -> None:
+    """Wait for the health writes started so far (tests, shutdown)."""
+    while _HEALTH_WRITES:
+        await asyncio.gather(*list(_HEALTH_WRITES), return_exceptions=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -519,7 +535,7 @@ class IntegrationToolRuntime:
                     auth,
                     parameters or {},
                 )
-            verdict = _credential_verdict(connector.kind, result, answers)
+            verdict, cause = _credential_verdict(connector.kind, result, answers)
             link_payload = result.data.get("integration_link")
             if result.ok and isinstance(link_payload, dict):
                 try:
@@ -584,7 +600,13 @@ class IntegrationToolRuntime:
                     )
             await db.commit()
         if verdict is True or (verdict is False and earlier_failures):
-            await self._note_credential(descriptor.connector_id, verdict, result.error)
+            # Its own task: the call has committed, and its result returns
+            # now, whether the write is slow, fails or is cancelled.
+            task = asyncio.create_task(
+                self._note_credential(descriptor.connector_id, verdict, cause)
+            )
+            _HEALTH_WRITES.add(task)
+            task.add_done_callback(_HEALTH_WRITES.discard)
         payload = {
             "ok": result.ok,
             "data": result.data,
@@ -599,8 +621,8 @@ class IntegrationToolRuntime:
         self, connector_id: uuid.UUID, rejected: bool, reason: str | None
     ) -> None:
         """Write what a real call said about the credential (M1-190), after
-        the call's own transaction and in a session of its own, so the
-        call's result and its records stand whatever happens here."""
+        the call's own transaction, in a session and a task of their own, so
+        the call's result and its records stand whatever happens here."""
         try:
             async with self._factory() as db:
                 if rejected:

@@ -93,22 +93,31 @@ infrastructure connectors at **Admin → Integrations**.
   for an end user or the anonymous user; Freshservice reads the ticket
   list. Custom HTTP probes whatever path you name, so it still passes on
   any answer below 400.
-- **Test** is the operator's: AI sessions are not given the connection
-  test as a tool. Real calls change health in one way only: when the
-  provider rejects the credential (HTTP 401, or Azure DevOps' sign-in page
-  with HTTP 203) in three calls in a row, the connector reads error and
-  says so; a successful call in between starts the count again. A 403, a
-  404, a rate limit, a timeout, a network error and Atlassian's "scope
-  does not match" do not count. A successful call after that error sets
-  it back to configured (saved, not tested); an error a **Test** wrote
-  stays until the next Test.
+- **Test** is the operator's: AI sessions are not given the connection test
+  as a tool. Real calls change health in one way only: when the provider
+  rejects the credential in three calls in a row, the connector reads error
+  and says so. A rejection is HTTP 401, or Azure DevOps' or Azure Pipelines'
+  sign-in page with HTTP 203 (counted even when an action returned the page
+  as its content). "In a row" means with no successful call in between, over
+  any length of time. A 403, a 404, a rate limit, a timeout, a network error
+  and Atlassian's 401 "scope does not match" say nothing certain about the
+  credential: they neither count nor start the count again. A successful
+  call after that error sets it back to configured (saved, not tested); an
+  error a **Test** wrote stays until the next Test.
+- What real calls cannot tell: a provider that answers a wrong credential
+  with something other than 401 never raises the count (Linear, a failed
+  Google token request, a redirect to a sign-in page), and a provider that
+  serves a wrong credential as an anonymous caller (Jira on a public
+  project, Argo CD with anonymous access) can start the count again with a
+  successful call. Ticket sync and the reads made before an approval is
+  asked do not change health. **Test** remains the check that proves a
+  connector.
 - Saving another scheme, host or port, kind, sign-in method or other
-  credentials (cleared ones included) makes the connector read configured,
-  as a new connector does, with no last error and no check time, until its
-  next **Test**. A
-  rename, a change of path on the same host or a change of settings keeps
-  its health; disabling and enabling it set disabled and configured as
-  before.
+  credentials (cleared ones included), or enabling a disabled connector
+  again, makes the connector read configured, as a new connector does, with
+  no last error and no check time, until its next **Test**. A rename, a
+  change of path on the same host or a change of settings keeps its health;
+  disabling it sets disabled as before.
 - Disabled connectors are not exposed to incident sessions.
 - Enabled capabilities become internal tools governed by the same Skill Gate,
   safety tier, approval queue, and audit trail as MCP tools. Mutating actions

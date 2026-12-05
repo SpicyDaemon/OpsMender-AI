@@ -5374,6 +5374,12 @@ class IntegrationConnectorRepo:
             )
         row.config = config
         row.is_enabled = is_enabled
+        if is_enabled and row.status == "disabled":
+            # Enabled again: not tested since, and what calls counted
+            # before it was disabled starts again (M1-190).
+            row.last_error = None
+            row.last_checked_at = None
+            row.auth_failures = 0
         row.status = (
             "disabled"
             if not is_enabled
@@ -5470,9 +5476,12 @@ class IntegrationConnectorRepo:
         """A real call succeeded: the count starts again (M1-190). An error
         that rejected calls wrote is cleared to configured, since the provider
         took the credential again but only a Test proves the rest; an error
-        a Test wrote stays (a Test sets the count to zero)."""
+        a Test wrote stays. A count at the limit means the last error is the
+        one rejected calls wrote: a Test, a save that resets health and
+        enabling again all set the count to zero when they write theirs."""
         model = IntegrationConnector
-        ours = and_(model.auth_failures >= AUTH_FAILURE_LIMIT, model.status == "error")
+        written = model.auth_failures >= AUTH_FAILURE_LIMIT
+        ours = and_(written, model.status == "error")
         await db.execute(
             update(model)
             .where(
@@ -5483,7 +5492,7 @@ class IntegrationConnectorRepo:
             .values(
                 auth_failures=0,
                 status=case((ours, literal("configured")), else_=model.status),
-                last_error=case((ours, null()), else_=model.last_error),
+                last_error=case((written, null()), else_=model.last_error),
             )
             .execution_options(synchronize_session=False)
         )

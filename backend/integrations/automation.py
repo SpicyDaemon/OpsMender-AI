@@ -25,7 +25,11 @@ from backend.integrations.http import (
     untrusted_certificate,
 )
 from backend.integrations.probe import probe
-from backend.integrations.registry import register_adapter
+from backend.integrations.registry import (
+    ANSIBLE_API_PREFIX,
+    checked_setting,
+    register_adapter,
+)
 
 
 class TerraformCloudAdapter(IntegrationAdapter):
@@ -557,6 +561,11 @@ class AnsibleControllerAdapter(IntegrationAdapter):
         return {"Authorization": f"Basic {encoded}"}
 
     async def _request(self, connector, auth, method, path, **kwargs):
+        # The controller API's own path, or the platform gateway's (IA-13,
+        # M1-193).
+        if path.startswith(ANSIBLE_API_PREFIX):
+            prefix = checked_setting(connector, "api_prefix", ANSIBLE_API_PREFIX)
+            path = prefix + path[len(ANSIBLE_API_PREFIX) :]
         async with connector_http_client(self._factory()) as client:
             response = await client.request(
                 method,

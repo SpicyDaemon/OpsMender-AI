@@ -861,6 +861,8 @@ export interface IntegrationConnectorResponse {
   auth_type: IntegrationAuthType;
   auth_keys: string[];
   has_auth: boolean;
+  /** The stored credentials cannot be decrypted with the server's key. */
+  auth_unreadable?: boolean;
   config: Record<string, unknown>;
   is_enabled: boolean;
   status: "not_configured" | "configured" | "healthy" | "error" | "disabled";

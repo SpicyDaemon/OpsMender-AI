@@ -38,7 +38,11 @@ SOURCE_FILES = {
     ),
     "jenkins": ("backend/integrations/cicd.py",),
     "circleci": ("backend/integrations/cicd.py",),
-    "azure_pipelines": ("backend/integrations/cicd.py",),
+    "azure_pipelines": (
+        "backend/integrations/cicd.py",
+        # The API version is read by the Azure DevOps request helper.
+        "backend/integrations/azure_devops.py",
+    ),
     "terraform_cloud": ("backend/integrations/automation.py",),
     "argocd": ("backend/integrations/automation.py",),
     "ansible": ("backend/integrations/automation.py",),
@@ -62,11 +66,12 @@ def _read_keys(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
-                and node.func.id == "config_flag"
+                # A yes-or-no setting, or one with a fixed form (M1-193),
+                # read through its shared reader.
+                and node.func.id in {"config_flag", "checked_setting"}
                 and len(node.args) > 1
                 and isinstance(node.args[1], ast.Constant)
             ):
-                # A yes-or-no setting read through the shared reader.
                 config_keys.add(node.args[1].value)
                 continue
             if not isinstance(node, ast.Call) or not isinstance(

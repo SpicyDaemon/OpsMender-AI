@@ -649,7 +649,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) the host is still resolved and
   checked first when it can be, but the proxy performs the final
   resolution, so the pin to the checked address applies to direct
-  connections only; a `NO_PROXY` host takes the direct path. Private
+  connections only. A name OpsMender cannot resolve, or cannot resolve
+  within the limit, is passed to the proxy unchecked. A `NO_PROXY` host
+  takes the direct path, and the operating system's own proxy settings
+  are not used. Private
   network and loopback addresses stay allowed. A kind that uses its
   provider's own address (Linear, Notion, Google Docs, New Relic, Asana)
   refuses one, and Bitbucket Data Center refuses a blank address instead

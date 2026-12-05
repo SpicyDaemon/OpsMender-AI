@@ -72,7 +72,7 @@ def _needs_account_email(connector: IntegrationConnector) -> bool:
     """
     if connector.kind not in {"jira", "confluence"}:
         return False
-    host = (urlparse(str(connector.base_url or "")).hostname or "").lower()
+    host = (urlparse(str(connector.base_url or "")).hostname or "").lower().rstrip(".")
     return host.endswith((".atlassian.net", ".jira.com"))
 
 

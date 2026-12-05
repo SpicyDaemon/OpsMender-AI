@@ -313,6 +313,35 @@ async def test_a_new_google_token_uri_asks_for_the_private_key_again(
     assert "link-local or cloud metadata" in refused.json()["detail"]
 
 
+@pytest.mark.parametrize(
+    "token_uri",
+    ["https://oauth2.googleapis.com/token", "https://OAUTH2.googleapis.com:443/x", ""],
+    ids=["google", "google-written-out", "blank"],
+)
+async def test_googles_own_token_uri_is_not_a_move(client, auth_headers, token_uri):
+    created = await _create(
+        client,
+        auth_headers,
+        kind="google_docs",
+        base_url=None,
+        auth_type="custom",
+        auth={"client_email": "svc@example.test", "private_key": "fixture-key"},
+    )
+    assert created.status_code == 201, created.text
+    response = await client.put(
+        f"/integrations/{created.json()['id']}",
+        headers=auth_headers,
+        json=_update(
+            kind="google_docs",
+            base_url=None,
+            auth_type="custom",
+            auth={"token_uri": token_uri},
+        ),
+    )
+    assert response.status_code == 200, response.text
+    assert {"client_email", "private_key"} <= set(response.json()["auth_keys"])
+
+
 async def test_credentials_entered_with_the_new_address_replace_the_old_ones(
     app, client, auth_headers
 ):
@@ -803,6 +832,30 @@ async def test_a_no_proxy_host_takes_the_direct_pinned_path(monkeypatch):
     assert server.seen == [("/x", f"good.test:{port}", f"Bearer {TOKEN}")]
 
 
+async def test_an_operating_system_proxy_setting_is_not_used(monkeypatch):
+    """Only the environment picks a proxy. Python's plain proxy readers fall
+    back to the macOS and Windows system settings; with no proxy variable
+    set, a connector call still takes the direct path."""
+    import urllib.request
+
+    _no_proxy_environment(monkeypatch)
+    monkeypatch.setenv("OPSMENDER_CONNECTOR_ALLOW_HTTP", "true")
+    monkeypatch.setattr(
+        "backend.integrations.http._resolve", _resolver({"good.test": ["127.0.0.1"]})
+    )
+    with _listener() as proxy, _listener() as server:
+        system = f"http://127.0.0.1:{proxy.server_address[1]}"
+        monkeypatch.setattr(
+            urllib.request, "getproxies", lambda: {"http": system, "https": system}
+        )
+        monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
+        port = server.server_address[1]
+        response = await _get(f"http://good.test:{port}/x")
+    assert response.status_code == 200
+    assert proxy.seen == []
+    assert server.seen == [("/x", f"good.test:{port}", f"Bearer {TOKEN}")]
+
+
 async def test_a_lookup_that_hangs_is_cut_off_with_an_address_error(monkeypatch):
     _no_proxy_environment(monkeypatch)
 
@@ -1081,10 +1134,36 @@ def test_config_flag_reads_text_and_booleans():
             "https://api.octocorp.ghe.com",
             "https://api.octocorp.ghe.com",
         ),
+        # The save-time check treats these as GitHub.com itself, so the
+        # adapter must not add Enterprise Server's /api/v3 to them.
+        (
+            GitHubAdapter,
+            "https://API.GITHUB.COM.:443/",
+            "https://API.GITHUB.COM.:443",
+        ),
+        (
+            GitHubAdapter,
+            "https://api.octocorp.ghe.com.",
+            "https://api.octocorp.ghe.com.",
+        ),
     ],
 )
 def test_the_api_path_follows_the_instance_address(adapter, address, expected):
     assert adapter._base_url(_connector("gitlab", address)) == expected
+
+
+@pytest.mark.parametrize(
+    ("address", "cloud"),
+    [
+        ("https://acme.atlassian.net", True),
+        ("https://ACME.atlassian.net.", True),
+        ("https://jira.corp.test", False),
+    ],
+)
+def test_an_atlassian_cloud_site_is_recognized_however_it_is_written(address, cloud):
+    from backend.integrations.atlassian import _needs_account_email
+
+    assert _needs_account_email(_connector("jira", address)) is cloud
 
 
 @pytest.mark.parametrize(

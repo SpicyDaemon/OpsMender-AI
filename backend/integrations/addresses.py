@@ -34,9 +34,10 @@ _BLOCKED_NAMES = frozenset({"metadata.google.internal", "metadata.goog"})
 # their own: without one the adapter falls back to the hosted service.
 _HOSTED_EDITIONS = {"bitbucket": "cloud"}
 
-# Credentials that name where other credentials are sent: changing one is
-# a move like changing the base URL (Google's service-account token URI).
-ADDRESS_CREDENTIALS = ("token_uri",)
+# Credentials that name where other credentials are sent, with the address
+# used when they are blank: changing one is a move like changing the base
+# URL (Google's service-account token URI).
+ADDRESS_CREDENTIALS = {"token_uri": "https://oauth2.googleapis.com/token"}
 
 
 def plain_http_allowed() -> bool:

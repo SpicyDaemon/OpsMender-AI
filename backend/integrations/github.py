@@ -101,7 +101,9 @@ class GitHubAdapter(IntegrationAdapter):
     def _base_url(connector: IntegrationConnector) -> str:
         raw = (connector.base_url or "https://api.github.com").rstrip("/")
         parsed = urlparse(raw)
-        host = (parsed.hostname or "").lower()
+        # The same server as the save-time address check sees it: a trailing
+        # dot does not make another host (M1-157).
+        host = (parsed.hostname or "").lower().rstrip(".")
         # GitHub.com and GitHub Enterprise Cloud with data residency
         # (api.<subdomain>.ghe.com) serve the API at the root; Enterprise
         # Server serves it under /api/v3.

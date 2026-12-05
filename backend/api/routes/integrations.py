@@ -172,10 +172,11 @@ def _move(
             stored = IntegrationConnectorRepo.decrypt_auth(row)
         except (ValueError, TypeError):
             stored = {}
-        for name in ADDRESS_CREDENTIALS:
+        for name, default in ADDRESS_CREDENTIALS.items():
+            # A blank value means the kind's own default address.
             if entered.get(name) is not None and address_origin(
-                str(entered[name])
-            ) != address_origin(str(stored.get(name) or "")):
+                str(entered[name] or default)
+            ) != address_origin(str(stored.get(name) or default)):
                 return f"changes the connector's {name}"
     return None
 

@@ -199,13 +199,18 @@ class _ResponseStream(httpx.AsyncByteStream):
 
 
 def _environment_proxy(url: httpx.URL) -> str | None:
-    """The proxy the environment sets for this address, if any, read as
-    httpx reads it (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``,
-    ``NO_PROXY``)."""
-    proxies = urllib.request.getproxies()
+    """The proxy the environment sets for this address, if any
+    (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``).
+
+    Only the environment decides, on every platform. The plain readers
+    (and httpx's, which uses them) fall back to the operating system's
+    proxy settings on macOS and Windows; connectors do not, so what the
+    documentation says is what happens.
+    """
+    proxies = urllib.request.getproxies_environment()
     proxy = proxies.get(url.scheme) or proxies.get("all")
     host = f"{url.host}:{url.port}" if url.port else url.host
-    if not proxy or urllib.request.proxy_bypass(host):
+    if not proxy or urllib.request.proxy_bypass_environment(host, proxies):
         return None
     return proxy if "://" in proxy else f"http://{proxy}"
 

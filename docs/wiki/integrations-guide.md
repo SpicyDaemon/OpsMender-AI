@@ -31,7 +31,10 @@ infrastructure connectors at **Admin → Integrations**.
   (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) the host is checked the same
   way when OpsMender can resolve it, but the proxy performs the final
   resolution, so the pin to the checked address applies to direct
-  connections only; a host listed in `NO_PROXY` connects directly. A kind
+  connections only. A name OpsMender cannot resolve, or cannot resolve
+  within the limit, is passed to the proxy unchecked. A host listed in
+  `NO_PROXY` connects directly, and the operating system's own proxy
+  settings are not used. A kind
   that uses its provider's own address (Linear, Notion, Google Docs, New
   Relic, Asana) takes no base URL. `opsmender doctor` lists the enabled
   connectors whose saved address these rules refuse.

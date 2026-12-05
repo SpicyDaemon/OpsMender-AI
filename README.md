@@ -160,7 +160,7 @@ flowchart LR
 
 - **Backend** (`backend/`): FastAPI + async SQLAlchemy, the LangGraph workflow, the MCP client/pool, the tier gate, paging engine, SLA poller, and audit log. Alembic migrations run on startup.
 - **Frontend** (`frontend/`): Next.js (React 19 + Tailwind 4) built as a **static export** and served by the backend on the same origin.
-- **CLI** (`cli/`): `opsmender serve | check | run | config | approvals | audit`.
+- **CLI** (`cli/`): `opsmender serve | check | run | config | approvals | audit | doctor`.
 - **Database**: SQLite for local dev (zero-config), PostgreSQL 16+ for production.
 
 ## How it works: incident lifecycle
@@ -274,6 +274,15 @@ non-PostgreSQL database URL, a known weak bootstrap password, or an invalid
 autonomy tier. It warns without blocking when CORS is wildcarded, the public
 base URL is unset, or interactive API docs are enabled. Put a TLS-terminating
 proxy (nginx, Caddy, Cloudflare) in front of port 8000.
+
+When something does not work, run the doctor where the server runs. It checks
+the configuration, the database and its schema, and shows the recent warnings
+and errors from the server's log file (see
+[Troubleshooting](docs/wiki/troubleshooting.md#start-with-the-doctor)):
+
+```bash
+docker compose -f docker/docker-compose.yml exec app python -m cli.opsmender doctor
+```
 
 ### Standalone binary
 

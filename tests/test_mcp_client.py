@@ -1,6 +1,7 @@
 """Tests for backend.mcp.client."""
 
 import asyncio
+import json
 import os
 import stat
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -81,16 +82,120 @@ class TestCallTool:
 # -- CLI check subcommand tests -----------------------------------------------
 
 
+# Nothing listens on the discard port, so a probe of this URL fails at once.
+UNREACHABLE_URL = "http://127.0.0.1:9/mcp"
+ENV_SERVER_JSON = json.dumps(
+    [{"name": "env-lab", "transport": "http", "url": UNREACHABLE_URL}]
+)
+
+
+def _check_config(tmp_path, monkeypatch, *, env_servers=None):
+    """A temporary workspace database and a config file naming it, with
+    *env_servers* as the environment's servers. The process environment
+    overrides the file, so the keys `check` reads are cleared there: the
+    repo `.env`, a local database and the shell do not reach the test.
+    Returns the config path, the database URL and the workspace id."""
+    from tests.test_cli_run import _workspace_config
+
+    for key in ("OPSMENDER_DATABASE_URL", "OPSMENDER_MCP_SERVERS_JSON"):
+        monkeypatch.delenv(key, raising=False)
+    cfg, url, org_id = _workspace_config(tmp_path)
+    if env_servers is not None:
+        with cfg.open("a") as handle:
+            handle.write(f"OPSMENDER_MCP_SERVERS_JSON='{env_servers}'\n")
+    return cfg, url, org_id
+
+
+def _register_http_server(url, org_id, name):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from backend.db.repos import MCPServerRepo
+
+    async def register():
+        engine = create_async_engine(url)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as db:
+            await MCPServerRepo.create(
+                db, org_id, name=name, transport="http", url=UNREACHABLE_URL
+            )
+            await db.commit()
+        await engine.dispose()
+
+    asyncio.run(register())
+
+
+def _server_row(url, org_id, name):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from backend.db.repos import MCPServerRepo
+
+    async def read():
+        engine = create_async_engine(url)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as db:
+            row = await MCPServerRepo.get_by_name(db, org_id, name)
+        await engine.dispose()
+        return row
+
+    return asyncio.run(read())
+
+
 class TestCheckCommand:
-    def test_check_no_servers(self, capsys):
+    def test_check_no_servers(self, tmp_path, monkeypatch, capsys):
         from cli.opsmender import main
 
+        cfg, _, _ = _check_config(tmp_path, monkeypatch)
+
         with pytest.raises(SystemExit) as exc_info:
-            main(["check"])
+            main(["--config", str(cfg), "check"])
         assert exc_info.value.code == 0
         out = capsys.readouterr().out
         assert "0 MCP server(s) available" in out
         assert "No MCP servers configured" in out
+
+    def test_check_lists_the_workspace_servers(self, tmp_path, monkeypatch, capsys):
+        """Before (M1-183), `check` asked the pool without the workspace id
+        and so saw only the environment's servers: a server registered
+        through the app was never listed or probed."""
+        from cli.opsmender import main
+
+        cfg, url, org_id = _check_config(
+            tmp_path, monkeypatch, env_servers=ENV_SERVER_JSON
+        )
+        _register_http_server(url, org_id, "registered-lab")
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--config", str(cfg), "check"])
+
+        out = capsys.readouterr().out
+        assert exc_info.value.code == 1, out
+        assert "1 MCP server(s) available" in out
+        assert "[FAIL] registered-lab (http)" in out
+        # The workspace has a server, so the environment's is not used, as
+        # in `opsmender run`.
+        assert "env-lab" not in out
+        assert "Some servers failed" in out
+        # The probe went through the pool, as a session's connection does,
+        # so the failure is recorded on the server's row.
+        assert _server_row(url, org_id, "registered-lab").last_error
+
+    def test_check_falls_back_to_the_environment_servers(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """A workspace with no registered server: the environment's servers
+        are listed and probed, as `opsmender run` uses them."""
+        from cli.opsmender import main
+
+        cfg, _, _ = _check_config(tmp_path, monkeypatch, env_servers=ENV_SERVER_JSON)
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--config", str(cfg), "check"])
+
+        out = capsys.readouterr().out
+        assert exc_info.value.code == 1, out
+        assert "1 MCP server(s) available" in out
+        assert "[FAIL] env-lab (http)" in out
+        assert "No MCP servers configured" not in out
 
     def test_check_bad_config_exits(self):
         from cli.opsmender import main

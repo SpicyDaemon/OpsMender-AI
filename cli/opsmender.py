@@ -10,6 +10,7 @@ import asyncio
 import importlib.metadata
 import json
 import pathlib
+import re
 import sys
 
 import contextlib
@@ -35,6 +36,7 @@ from backend.db.repos import (
     SessionRepo,
 )
 from backend.llm import ProviderRegistry
+from backend.logging_config import redact_log_text, tail_lines
 from backend.mcp.client import call_tool as mcp_call_tool
 from backend.mcp.client import connect, list_tools, tool_plan_description
 from backend.mcp.pool import MCPServerPool
@@ -44,6 +46,13 @@ from backend.workflow.rollback import (
     reconstruct_tool_calls,
     replay_compensating_inverses,
 )
+
+
+def _at_least_one(value: str) -> int:
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {count}")
+    return count
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -478,9 +487,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # -- doctor -------------------------------------------------------------
-    sub.add_parser(
+    doctor_parser = sub.add_parser(
         "doctor",
-        help="Production-readiness checks (Sprint 43 P0 #3)",
+        help="Production-readiness checks, with the server log's recent "
+        "warnings and errors",
+    )
+    doctor_parser.add_argument(
+        "--logs",
+        type=_at_least_one,
+        metavar="N",
+        default=None,
+        help="Also print the last N lines of each server log file, masked",
     )
 
     # -- mcp ----------------------------------------------------------------
@@ -558,13 +575,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # -- check subcommand --------------------------------------------------------
 
 
-async def _check_server(server_cfg, timeout: float = 10.0) -> tuple[str, bool, str]:
+async def _check_server(
+    server_cfg, timeout: float = 10.0, *, pool=None, org_id=None
+) -> tuple[str, bool, str]:
     """Try to connect to one MCP server and list its tools.
+
+    With *org_id*, the server is a workspace server and opens through
+    *pool*, as a session opens it.
 
     Returns (server_name, success, detail_message).
     """
     try:
-        async with connect(server_cfg) as session:
+        async with (
+            connect(server_cfg)
+            if org_id is None
+            else pool.connect(org_id, server_cfg.name)
+        ) as session:
             tools = await list_tools(session)
             tool_names = [t.name for t in tools]
             return (
@@ -577,11 +603,12 @@ async def _check_server(server_cfg, timeout: float = 10.0) -> tuple[str, bool, s
 
 
 async def _run_check(cfg: Config) -> int:
-    """Validate config and test connectivity to all configured MCP servers.
+    """Validate config and test connectivity to the MCP servers `run` uses.
 
-    Servers are resolved through :class:`MCPServerPool` so newly added DB
-    entries appear without a restart.  Env-defined servers act as fallback
-    only when the database is unreachable.
+    These are the active servers of the instance's workspace, resolved
+    through :class:`MCPServerPool` as `opsmender run` resolves them (M1-183).
+    The environment's servers are checked instead when the workspace has
+    none, or when there is no reachable database or no workspace.
     """
     session_factory = None
     engine = None
@@ -593,7 +620,25 @@ async def _run_check(cfg: Config) -> int:
 
     pool = MCPServerPool(session_factory, env_fallback=cfg.mcp_servers)
     try:
-        servers = await pool.list_servers(active_only=True)
+        # The workspace, looked up as `run` looks it up.
+        org_id: uuid.UUID | None = None
+        if session_factory is not None:
+            try:
+                async with session_factory() as db:
+                    org = (
+                        await db.execute(
+                            select(Organization)
+                            .order_by(Organization.created_at)
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    org_id = org.id if org is not None else None
+            except Exception:
+                org_id = None
+        servers = await pool.list_servers(org_id, active_only=True)
+        if not servers:
+            servers = await pool.list_servers(None, active_only=True)
+        environment = await pool.list_servers(None, active_only=True)
         print(f"Config OK: {len(servers)} MCP server(s) available\n")
 
         if not servers:
@@ -606,7 +651,10 @@ async def _run_check(cfg: Config) -> int:
 
         all_ok = True
         for server in servers:
-            name, ok, detail = await _check_server(server)
+            # A workspace server opens through the pool, which adds a stored
+            # OAuth token, as in `run`; an environment server as configured.
+            server_org = None if any(server is env for env in environment) else org_id
+            name, ok, detail = await _check_server(server, pool=pool, org_id=server_org)
             status = "OK" if ok else "FAIL"
             print(f"  [{status}] {name} ({server.transport}): {detail}")
             if not ok:
@@ -2080,32 +2128,99 @@ def _run_serve(args: argparse.Namespace) -> int:
 # -- main --------------------------------------------------------------------
 
 
-async def _run_doctor(cfg: Config) -> int:
-    """Run every check in ``backend.doctor`` and print a status line per result."""
+_DOCTOR_LINE_MAX = 500
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+def _say(text: str = "", *, label: str = "") -> None:
+    """Print one line of doctor output: *label* (a check's name, which the
+    code sets) as it is, then *text* masked; ASCII only (cp1252 consoles and
+    redirected output), no control characters (log text cannot drive the
+    terminal), and at most 500 characters."""
+    line = label + redact_log_text(text)
+    line = line.encode("ascii", "backslashreplace").decode()
+    line = _CONTROL_CHARS.sub(lambda m: f"\\x{ord(m[0]):02x}", line)
+    if len(line) > _DOCTOR_LINE_MAX:
+        line = line[: _DOCTOR_LINE_MAX - 3] + "..."
+    print(line)
+
+
+async def _run_doctor(
+    cfg: Config | None,
+    args: argparse.Namespace,
+    config_error: Exception | None = None,
+) -> int:
+    """Run every check in ``backend.doctor``, print a status line per result,
+    then the evidence from the server's log. Without a configuration (it
+    could not be loaded) only that failure and the log are shown; the log is
+    found through the env file the loader read."""
 
     from backend import doctor as doctor_module
+    from backend.config_loader import _read_env
 
-    factory = None
-    engine = None
-    try:
-        engine = create_async_engine(_database_url(cfg), echo=False)
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-    except Exception:  # noqa: BLE001
+    env = None
+    if cfg is None:
+        try:
+            env = _read_env(args.config)[1]
+        except OSError:  # the env file named by --config does not exist
+            env = None
+        results = [
+            doctor_module.CheckResult(
+                "Configuration", "fail", doctor_module.describe_error(config_error)
+            ),
+            doctor_module.check_application_log(None, env=env),
+        ]
+    else:
         factory = None
+        engine = None
+        engine_error = None
+        database_url = None
+        try:
+            database_url = _database_url(cfg)
+            engine = get_engine(database_url)
+            factory = get_session_factory(engine)
+        except Exception as exc:  # noqa: BLE001
+            engine_error = exc
 
-    try:
-        results = await doctor_module.run_all_checks(cfg, factory)
-    finally:
-        if engine is not None:
-            await engine.dispose()
+        try:
+            results = await doctor_module.run_all_checks(
+                cfg, factory, database_url=database_url, engine_error=engine_error
+            )
+        finally:
+            if engine is not None:
+                await engine.dispose()
 
-    print("OpsMender doctor: production readiness checks")
-    print()
+    _say("OpsMender doctor: production readiness checks")
+    _say()
     for result in results:
-        print(f"  {result.glyph} {result.name}: {result.detail}")
-    print()
+        _say(result.detail, label=f"  {result.glyph} {result.name}: ")
+    _say()
+
+    evidence = [line for result in results for line in result.evidence]
+    if evidence:
+        _say("Recent warnings and errors (masked, newest last):")
+        for line in evidence:
+            _say(f"  {line}")
+        if args.logs is None:
+            _say("Run doctor with --logs 100 to see the full lines.")
+        _say()
+
+    if args.logs is not None:
+        _, files = doctor_module.log_files(cfg, env)
+        if not files:
+            _say("No server log file to show; see the Application log check.")
+            _say()
+        for path in files:
+            try:
+                lines = tail_lines(path, args.logs)
+            except OSError as exc:
+                _say(f"{path.absolute()}: {doctor_module.describe_error(exc)}")
+                _say()
+                continue
+            _say(f"Last {len(lines)} lines of {path.absolute()} (masked):")
+            for line in lines:
+                _say(f"  {line}")
+            _say()
 
     rc = doctor_module.exit_code(results)
     warn_count = sum(1 for r in results if r.status == "warn")
@@ -2115,7 +2230,7 @@ async def _run_doctor(cfg: Config) -> int:
         summary_bits.append(f"{warn_count} warn")
     if fail_count:
         summary_bits.append(f"{fail_count} fail")
-    print("Summary: " + ", ".join(summary_bits))
+    _say("Summary: " + ", ".join(summary_bits))
     return rc
 
 
@@ -2287,6 +2402,9 @@ def main(argv: list[str] | None = None) -> None:
     try:
         cfg = Config.load(args.config)
     except Exception as exc:
+        if args.command == "doctor":
+            # The failure is the doctor's first finding; the log still shows.
+            sys.exit(asyncio.run(_run_doctor(None, args, config_error=exc)))
         print(f"Error loading config: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -2311,7 +2429,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(rc)
 
     if args.command == "doctor":
-        rc = asyncio.run(_run_doctor(cfg))
+        rc = asyncio.run(_run_doctor(cfg, args))
         sys.exit(rc)
 
     if args.command == "mcp":

@@ -82,7 +82,7 @@ probes:
     timeoutSeconds: 5
     failureThreshold: 3
 
-## Persistent volume for the JSONL audit log fallback (./logs).
+## Persistent volume for ./logs: the application log and the audit JSONL.
 persistence:
   enabled: true
   storageClass: ""

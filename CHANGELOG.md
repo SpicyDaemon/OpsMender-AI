@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `opsmender doctor` now shows the evidence for what it finds. Every server
+  process keeps a copy of its log in `opsmender.log` beside the audit log
+  (`opsmender-api.log` and so on for each role of a distributed
+  deployment), at the level the Config page sets, without HTTP access
+  lines. uvicorn's own records are in it too (from the app's start on when
+  the app is built before uvicorn sets up its logging, as
+  `scripts/dev_server.py` does), and a production start the guard refuses
+  is in it as "Startup refused". In the copy a URL loses its user and
+  password, also one that holds an `@`, and everything past its host;
+  SQL parameters, query tokens, authorization and cookie headers,
+  any value after a name that ends like a secret's (`client_secret=`,
+  `PGPASSWORD=`, `jwt_secret='...'`, at any length), quoted JSON fields
+  with such a name and strings shaped like keys and tokens are masked;
+  control characters are written as escapes, and a record's later lines
+  are indented so a logged message cannot pass for a record. The console
+  keeps the full records. The file, and its directory when the server
+  creates it, are readable by their owner only. The file is rotated at
+  5 MiB with two older copies kept, `OPSMENDER_LOG_FILE` moves it, and
+  `off` keeps the log on the console only. A server that cannot open or
+  write the file says so once and logs to the console only until it
+  restarts; a record that cannot be formatted is reported as Python's
+  logging reports it, and the file carries on. A database URL that cannot
+  be read is named by its error's type only, so the startup traceback no
+  longer quotes part of it. The doctor lists the warnings and errors of
+  the last 24 hours from its own log, its two older copies and the other
+  roles' logs beside it, newest last, a repeated message once with its
+  count, leaving out a record stamped more than five minutes ahead; a file
+  too large to read whole is read from its end, and the doctor then says
+  from when its records begin. `--logs N` prints the last N lines of each
+  log (N at least 1). The doctor now also reports the configuration it
+  read, and whether the production startup guard accepts it, each refusal
+  and warning on its own line, so the JWT secret check no longer fails on
+  the placeholder as well; on SQLite, which `opsmender serve` runs in
+  development, only the refusal of a database that is not PostgreSQL
+  becomes a warning. It names the database it checked (without its user
+  or any part of its password), the type of a connection error, and a
+  database that has not answered in 10 seconds, and says whether the
+  schema is at this build's newest migration. When the database does not
+  answer, the checks that read it are skipped in one line instead of
+  failing one by one, and a configuration that cannot be loaded is
+  reported as a failed check, with the log, found through the env file
+  the loader read, still shown. A check that fails on an error shows the
+  error's type and the first line of its message. Its output is ASCII
+  only, with control characters shown as escapes. The masking is pattern
+  matching; troubleshooting lists what it misses and the file's other
+  limits.
+
 ### Changed
 
 - The example plan the plan prompt shows names no tool. It was one action
@@ -58,6 +107,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still shows "Not assigned" and holds no slot, even when it runs on a
   saved config that matches its provider and model or on the default
   config.
+- Paging > Services no longer asks for an admin's lists when an operator
+  opens it. Each visit asked twice for the saved integrations and the
+  integration kinds, which only an admin may read: both answered 403
+  Forbidden, the page showed the services as before, and the browser logged
+  four failed requests. The panel asked for them, and for the MCP servers
+  and the model configs, only for the choices in the service form, which
+  only an admin can open. An admin's panel now asks for those four lists
+  once when it opens, and anyone else's asks for none of them. The
+  incidents and users that fill the table are asked for once when the panel
+  opens too, where each visit asked for them twice and a save asked again.
+  The My routing tab still asks every role for the chat connectors, which
+  only an admin may list, so an operator still gets a 403 there.
+- The columns of the Approvals page's table no longer paint over each
+  other at laptop widths. The table gave each column a fixed share of its
+  width, but the Tier and Status chips, the Requested date, the Time left
+  value and the Approve and Reject buttons do not shrink or wrap, so in a
+  column narrower than them they ran into the next one: at a 1024 px wide
+  window the Tier chip, the Status chip and the Requested date overlapped
+  and the Time left value lay under the Approve button, and at 1280 px
+  the Requested date still ran into the Time left value and that value
+  into the Approve button. The page now shows its request cards in
+  windows narrower than 1280 px (the `xl` breakpoint), where it showed
+  them only below 640 px, and the table from 1280 px up. The cards stand
+  in two columns from 768 px, so each is about as wide as on a phone, and
+  a card's action details stay behind its "Show action details" toggle
+  at every width. Measured with four pending requests at 768 px and
+  1024 px, every card's Approve and Reject buttons are inside the window
+  and nothing scrolls sideways. In the table each column now takes the
+  width its content needs. With the same requests the table is at least
+  888 px wide, more than the 718 px card at 1024 px, and it fills the
+  974 px card at 1280 px and the 1134 px card at 1440 px without
+  scrolling. If the card is ever narrower than the table, the table
+  scrolls sideways inside it, as the dashboard's shared tables do. A
+  request's one-line reason in the table is still cut off with an
+  ellipsis at 320 px or the column's width, and it no longer holds the
+  Action column at 320 px, which would have made the table scroll at
+  1440 px.
+- `opsmender check` lists and probes the MCP servers registered through the
+  app. It asked the server pool for its list without naming the workspace,
+  and the pool then answered with the environment's servers only, so with
+  three active servers registered it printed "0 MCP server(s) available"
+  and exited 0 while `opsmender doctor` probed all three. `check` now looks
+  up the instance's workspace as `opsmender run` does and checks the
+  workspace's active servers; the environment's servers
+  (`OPSMENDER_MCP_SERVERS_JSON`) are checked only when the workspace has no
+  active server, or when there is no reachable database or no workspace, as
+  `run` uses them. A workspace server is opened through the pool, as a
+  session opens it, so a stored OAuth token is sent (refreshed first when it
+  is about to expire), and the outcome is recorded on the server's row as
+  its last error or last successful call. A server that is not active is
+  still not checked.
 - The sidebar's Approvals badge shows how many requests wait for an
   approver, up to 9, and 9+ above that. It said 1 whenever anything was
   pending: it asks the approvals list for one pending request and reads

@@ -801,40 +801,64 @@ function ServicesPanel({
     };
   }, []);
 
-  // Enrich rows: load incidents + users + service-level on-call resolution.
+  // Enrich rows with incidents and users. Neither depends on the services or
+  // rosters, so they load once when the panel opens, not again when those
+  // lists arrive.
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      listIncidents({ limit: 200 }).catch(() => ({
+        items: [] as IncidentResponse[],
+        total: 0,
+      })),
+      listUsers().catch(() => ({ items: [] as UserResponse[], total: 0 })),
+    ]).then(([incList, uList]) => {
+      if (cancelled) return;
+      setIncidents(incList.items);
+      setUsers(uList.items);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // The choices in the create and edit form, which only an admin can open.
+  // The integration lists answer 403 to anyone else, so a non-admin asks for
+  // none of these and the form keeps its empty lists (M1-185).
+  useEffect(() => {
+    if (!canEdit) return;
+    let cancelled = false;
+    void Promise.all([
+      listMCPServers().catch(() => ({ items: [] as MCPServerResponse[], total: 0 })),
+      listModelConfigs().catch(() => ({
+        items: [] as ModelConfigResponse[],
+        total: 0,
+      })),
+      listIntegrationConnectors().catch(() => ({
+        items: [] as IntegrationConnectorResponse[],
+        total: 0,
+      })),
+      listIntegrationKinds().catch(() => ({
+        items: [] as IntegrationKind[],
+        total: 0,
+      })),
+    ]).then(([mcpList, modelList, integrationList, kindList]) => {
+      if (cancelled) return;
+      setMcpServers(mcpList.items);
+      setModelConfigs(modelList.items);
+      setIntegrationConnectors(integrationList.items);
+      setIntegrationKinds(kindList.items);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [canEdit]);
+
+  // Service-level on-call resolution.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const [incList, uList, mcpList, modelList, integrationList, kindList] =
-          await Promise.all([
-            listIncidents({ limit: 200 }).catch(() => ({
-              items: [] as IncidentResponse[],
-              total: 0,
-            })),
-            listUsers().catch(() => ({ items: [] as UserResponse[], total: 0 })),
-            listMCPServers().catch(() => ({ items: [] as MCPServerResponse[], total: 0 })),
-            listModelConfigs().catch(() => ({
-              items: [] as ModelConfigResponse[],
-              total: 0,
-            })),
-            listIntegrationConnectors().catch(() => ({
-              items: [] as IntegrationConnectorResponse[],
-              total: 0,
-            })),
-            listIntegrationKinds().catch(() => ({
-              items: [] as IntegrationKind[],
-              total: 0,
-            })),
-          ]);
-        if (cancelled) return;
-        setIncidents(incList.items);
-        setUsers(uList.items);
-        setMcpServers(mcpList.items);
-        setModelConfigs(modelList.items);
-        setIntegrationConnectors(integrationList.items);
-        setIntegrationKinds(kindList.items);
-
         // Team roster fallback for services that have not been linked to an
         // escalation chain yet.
         const teamRoster = new Map<string, string>(); // team_id → roster_id

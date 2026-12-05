@@ -126,17 +126,22 @@ function ActionContextDisclosure({
   action,
   open,
   onToggle,
+  alwaysCollapsible = false,
 }: {
   id: string;
   action: Record<string, unknown>;
   open: boolean;
   onToggle: () => void;
+  /** Keep the details behind the toggle at every width, not only below `sm`. */
+  alwaysCollapsible?: boolean;
 }) {
   return (
     <div className="mt-3">
       <button
         type="button"
-        className="flex w-full items-center justify-between rounded-md border border-border-subtle bg-bg-elevated px-3 py-2 text-left text-xs font-medium text-fg-secondary sm:hidden"
+        className={`flex w-full items-center justify-between rounded-md border border-border-subtle bg-bg-elevated px-3 py-2 text-left text-xs font-medium text-fg-secondary ${
+          alwaysCollapsible ? "" : "sm:hidden"
+        }`}
         aria-expanded={open}
         aria-controls={`approval-action-context-${id}`}
         onClick={onToggle}
@@ -152,7 +157,7 @@ function ActionContextDisclosure({
         id={`approval-action-context-${id}`}
         className={`mt-2 text-xs bg-bg-elevated rounded-lg border border-border-subtle p-4 overflow-x-auto font-mono leading-relaxed ${
           open ? "block" : "hidden"
-        } sm:block`}
+        } ${alwaysCollapsible ? "" : "sm:block"}`}
       >
         {JSON.stringify(action, null, 2)}
       </pre>
@@ -365,7 +370,7 @@ export default function ApprovalsPage() {
         />
       ) : (
         <div className="space-y-3">
-          <div className="space-y-3 sm:hidden">
+          <div className="grid gap-3 md:grid-cols-2 xl:hidden">
             {data?.items.map((a) => {
               const isPending = a.status === "pending";
               const detailId = `card-${a.id}`;
@@ -425,6 +430,7 @@ export default function ApprovalsPage() {
                   <ActionContextDisclosure
                     id={detailId}
                     action={a.action}
+                    alwaysCollapsible
                     open={actionDetailsOpen[detailId] === true}
                     onToggle={() =>
                       setActionDetailsOpen((prev) => ({
@@ -497,17 +503,8 @@ export default function ApprovalsPage() {
             })}
           </div>
 
-          <div className="hidden overflow-hidden rounded-xl border border-border-subtle bg-bg-panel shadow-sm sm:block">
-          <table className="w-full table-fixed text-sm">
-            <colgroup>
-              <col className="w-[28%]" />
-              <col className="w-[13%]" />
-              <col className="w-[10%]" />
-              <col className="w-[9%]" />
-              <col className="w-[14%]" />
-              <col className="w-[8%]" />
-              <col className="w-[18%]" />
-            </colgroup>
+          <div className="hidden overflow-x-auto rounded-xl border border-border-subtle bg-bg-panel shadow-sm xl:block">
+          <table className="min-w-full text-sm">
             <thead>
               <tr className="border-b border-border-subtle bg-bg-elevated text-left text-xs font-medium text-fg-secondary uppercase tracking-wide">
                 <th className="px-4 py-3">Action</th>
@@ -544,7 +541,7 @@ export default function ApprovalsPage() {
                         </span>
                       </button>
                       {a.justification && (
-                        <p className="text-xs text-fg-muted mt-0.5 truncate max-w-xs">
+                        <p className="text-xs text-fg-muted mt-0.5 truncate max-w-xs contain-inline-size">
                           {a.justification}
                         </p>
                       )}

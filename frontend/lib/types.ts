@@ -863,7 +863,7 @@ export interface IntegrationConnectorResponse {
   has_auth: boolean;
   config: Record<string, unknown>;
   is_enabled: boolean;
-  status: "not_configured" | "configured" | "untested" | "healthy" | "error" | "disabled";
+  status: "not_configured" | "configured" | "healthy" | "error" | "disabled";
   last_checked_at: string | null;
   last_error: string | null;
   created_at: string;

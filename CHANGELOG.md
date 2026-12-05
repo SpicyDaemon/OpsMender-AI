@@ -102,16 +102,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   successful call in between starts the count again. A 403 (a missing
   permission), a 404, a rate limit, a timeout, a network error and
   Atlassian's 401 "scope does not match" say nothing certain about the
-  credential and do not count. A successful call after that error clears
-  it to untested, since the provider took the credential again but only a
-  Test proves the rest; an error a Test wrote stays until the next Test,
-  and a Test starts the count again. A save that changes the connector's
-  scheme, host or port, its kind, its sign-in method or its credentials
-  (clearing them too) makes it read untested, with no last error or check
-  time, until its next Test, in the same save, and the admin audit shows
-  the status and the count before and after. A rename, another path on the
-  same host or other settings keep its health. The count is a new column
-  (`auth_failures`, zero for every existing connector); a healthy
+  credential and do not count. A token the provider echoes in its answer
+  is masked in the last error, as in a tool result. A successful call
+  after that error sets it back to configured (saved, not tested), since
+  the provider took the credential again but only a Test proves the rest;
+  an error a Test wrote stays until the next Test, and a Test starts the
+  count again. A save that changes the connector's scheme, host or port,
+  its kind, its sign-in method or its credentials (clearing them too)
+  makes it read configured, as a new connector does, with no last error or
+  check time, until its next Test, in the same save, and the admin audit
+  shows the status and the count before and after. A rename, another
+  path on the same host or other settings keep its health. The count is a
+  new column (`auth_failures`, zero for every existing connector); a healthy
   connector's successful calls write nothing, a failed health write is
   logged and leaves the call's result as it was, and calls failing at the
   same time each count. Ticket sync and the reads made before an approval

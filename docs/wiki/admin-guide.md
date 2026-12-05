@@ -143,7 +143,7 @@ write-only. Use **Test** to record connection health; disable a connector to
 remove its capabilities from incident sessions without deleting it. A
 connector whose credential the provider rejects in three real calls in a row
 reads error, and one saved with another address, kind, sign-in method or
-credentials reads untested until its next **Test**.
+credentials reads configured, as a new one does, until its next **Test**.
 
 Integration actions reuse the normal Safety Tier, Skill Gate, Operator
 Approval, and Tool Activity audit path. State-changing actions are not a bypass

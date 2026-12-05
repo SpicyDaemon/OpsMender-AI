@@ -351,8 +351,9 @@ async def update_integration_connector(
     else:
         auth = AUTH_UNSET
     # Health is the tested setup's: another origin, kind, sign-in method or
-    # credentials read untested until the next Test (M1-190).
-    untested = (
+    # credentials read configured (saved, not tested) until the next Test
+    # (M1-190).
+    retest = (
         change is not None
         or (not row.auth_encrypted and _move(row, body, base_url) is not None)
         or _new_credentials(row, auth)
@@ -369,7 +370,7 @@ async def update_integration_connector(
             config=config,
             is_enabled=body.is_enabled,
         )
-        if untested:
+        if retest:
             await IntegrationConnectorRepo.reset_health(db, row)
         status_map = config.get("status_map")
         if isinstance(status_map, dict):

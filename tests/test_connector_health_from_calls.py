@@ -9,7 +9,8 @@ transport: three rejected calls in a row make it read error with the
 cause, a success in between starts the count again, other failures do not
 count, calls failing together each count, and a failed health write leaves
 the call's result alone; through the save route: another origin, kind,
-sign-in method or credentials make it read untested, and a rename does not.
+sign-in method or credentials make it read configured (saved, not tested)
+again, and a rename does not.
 """
 
 # The app, client and auth_headers fixtures come from the API tests.
@@ -164,7 +165,7 @@ async def test_a_success_between_rejections_starts_the_count_again(setup):
     assert (row.status, row.last_error, row.auth_failures) == ("healthy", None, 2)
 
 
-async def test_a_success_after_the_error_reads_untested_until_test(setup):
+async def test_a_success_after_the_error_reads_configured_until_test(setup):
     factory, org_id, connector_id, provider, runtime, tool = setup
     provider.answers = [REJECTED, REJECTED, REJECTED, ANSWERED]
     for _ in range(3):
@@ -174,7 +175,7 @@ async def test_a_success_after_the_error_reads_untested_until_test(setup):
     assert payload["ok"] is True
     row = await _row(factory, org_id, connector_id)
     # The provider took the credential again; only a Test proves the rest.
-    assert (row.status, row.last_error, row.auth_failures) == ("untested", None, 0)
+    assert (row.status, row.last_error, row.auth_failures) == ("configured", None, 0)
 
 
 async def test_a_success_writes_nothing_and_keeps_an_error_a_test_wrote(setup):
@@ -194,6 +195,19 @@ async def test_a_success_writes_nothing_and_keeps_an_error_a_test_wrote(setup):
     assert after.last_error == "The default page could not be read."
     # Nothing to change, so nothing was written.
     assert after.updated_at == before.updated_at
+
+
+async def test_a_token_the_provider_echoes_is_masked_in_the_last_error(setup):
+    factory, org_id, connector_id, provider, runtime, tool = setup
+    planted = "ghp_FIXTUREFAKETOKEN000000000000000000"
+    echoed = (401, {"message": f"Bad credentials for token {planted}"})
+    provider.answers = [echoed] * 3
+    for _ in range(3):
+        await _call(runtime, tool)
+    row = await _row(factory, org_id, connector_id)
+    assert row.status == "error"
+    assert planted not in row.last_error
+    assert "Bad credentials for token [redacted secret]" in row.last_error
 
 
 async def test_a_test_starts_the_count_again(setup):
@@ -382,7 +396,7 @@ def _body(**changes) -> dict:
     ],
     ids=["origin", "kind", "sign-in", "credentials", "cleared"],
 )
-async def test_a_save_that_changes_what_was_tested_reads_untested(
+async def test_a_save_that_changes_what_was_tested_reads_configured(
     app, client, auth_headers, change
 ):
     connector_id = await _connector(app)
@@ -395,7 +409,7 @@ async def test_a_save_that_changes_what_was_tested_reads_untested(
     assert response.status_code == 200, response.text
     saved = response.json()
     assert (saved["status"], saved["last_error"], saved["last_checked_at"]) == (
-        "untested",
+        "configured",
         None,
         None,
     )
@@ -415,7 +429,7 @@ async def test_a_save_that_changes_what_was_tested_reads_untested(
         )
     change_entry = next(e.result for e in entries if "status" in e.result["fields"])
     assert change_entry["before"]["status"] == "healthy"
-    assert change_entry["after"]["status"] == "untested"
+    assert change_entry["after"]["status"] == "configured"
     assert change_entry["before"]["auth_failures"] == 2
     assert change_entry["after"]["auth_failures"] == 0
 

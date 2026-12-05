@@ -99,11 +99,13 @@ infrastructure connectors at **Admin → Integrations**.
   with HTTP 203) in three calls in a row, the connector reads error and
   says so; a successful call in between starts the count again. A 403, a
   404, a rate limit, a timeout, a network error and Atlassian's "scope
-  does not match" do not count. A successful call after that error clears
-  it to untested; an error a **Test** wrote stays until the next Test.
+  does not match" do not count. A successful call after that error sets
+  it back to configured (saved, not tested); an error a **Test** wrote
+  stays until the next Test.
 - Saving another scheme, host or port, kind, sign-in method or other
-  credentials (cleared ones included) makes the connector read untested,
-  with no last error and no check time, until its next **Test**. A
+  credentials (cleared ones included) makes the connector read configured,
+  as a new connector does, with no last error and no check time, until its
+  next **Test**. A
   rename, a change of path on the same host or a change of settings keeps
   its health; disabling and enabling it set disabled and configured as
   before.

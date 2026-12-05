@@ -5406,9 +5406,10 @@ class IntegrationConnectorRepo:
     async def reset_health(db: AsyncSession, row: IntegrationConnector) -> None:
         """Health no longer known: the connector now signs in somewhere else,
         another way or with other credentials than were tested (M1-190).
-        It reads untested until its next Test; a disabled one stays so."""
+        It reads configured, saved but not tested, as a new connector does,
+        until its next Test; a disabled one stays so."""
         if row.status != "disabled":
-            row.status = "untested"
+            row.status = "configured"
         row.last_error = None
         row.last_checked_at = None
         row.auth_failures = 0
@@ -5426,10 +5427,15 @@ class IntegrationConnectorRepo:
 
         One UPDATE that adds to the stored count, so calls failing at the
         same time each count."""
+        from backend.agent.hygiene import redact_value
+
         model = IntegrationConnector
         count = model.auth_failures + 1
         reached = count >= AUTH_FAILURE_LIMIT
-        cause = " ".join(str(reason or "").split())[:200] or "HTTP 401"
+        # The provider wrote the answer: a token it echoes back is masked,
+        # as in a tool result, before the text is cut short (M1-150).
+        cause = " ".join(redact_value(str(reason or ""))[0].split())[:200]
+        cause = cause or "HTTP 401"
         message = (
             literal("The provider rejected the credential in ")
             + cast(count, String)
@@ -5462,7 +5468,7 @@ class IntegrationConnectorRepo:
         connector_id: uuid.UUID,
     ) -> None:
         """A real call succeeded: the count starts again (M1-190). An error
-        that rejected calls wrote is cleared to untested, since the provider
+        that rejected calls wrote is cleared to configured, since the provider
         took the credential again but only a Test proves the rest; an error
         a Test wrote stays (a Test sets the count to zero)."""
         model = IntegrationConnector
@@ -5476,7 +5482,7 @@ class IntegrationConnectorRepo:
             )
             .values(
                 auth_failures=0,
-                status=case((ours, literal("untested")), else_=model.status),
+                status=case((ours, literal("configured")), else_=model.status),
                 last_error=case((ours, null()), else_=model.last_error),
             )
             .execution_options(synchronize_session=False)

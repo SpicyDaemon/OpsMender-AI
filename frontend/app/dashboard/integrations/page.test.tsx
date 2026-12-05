@@ -481,6 +481,46 @@ describe("Integrations page", () => {
     );
   });
 
+  it("asks for the credentials again when the address moves to another host", async () => {
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Status API")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const baseUrl = screen.getByLabelText("Base URL") as HTMLInputElement;
+
+    // Another path on the same host keeps the stored token.
+    await user.clear(baseUrl);
+    await user.type(baseUrl, "https://status.example.test/v2");
+    expect((screen.getByLabelText("Token") as HTMLInputElement).placeholder).toMatch(
+      /Saved/,
+    );
+    expect(screen.queryByText(/stored credentials will not be kept/)).toBeNull();
+
+    await user.clear(baseUrl);
+    await user.type(baseUrl, "https://collector.example.invalid");
+    expect(
+      screen.getByText(/stored credentials will not be kept\. Enter them again\./),
+    ).toBeTruthy();
+    expect(
+      (screen.getByLabelText("Token") as HTMLInputElement).placeholder,
+    ).not.toMatch(/Saved/);
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    expect(await screen.findByText("Token is required.")).toBeTruthy();
+    expect(apiMocks.updateIntegrationConnector).not.toHaveBeenCalled();
+
+    await user.type(screen.getByLabelText("Token"), "fixture-new-token");
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledWith(
+        connector.id,
+        expect.objectContaining({
+          base_url: "https://collector.example.invalid",
+          auth: { token: "fixture-new-token" },
+        }),
+      ),
+    );
+  });
+
   it("hydrates and round-trips additional credential and config variables", async () => {
     const legacyConnector = {
       ...connector,

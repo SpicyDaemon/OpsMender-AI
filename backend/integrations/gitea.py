@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from typing import Any
-from urllib.parse import urlparse
 
 from backend.db.models import IntegrationConnector
 from backend.integrations.base import (
@@ -13,6 +12,7 @@ from backend.integrations.base import (
     IntegrationResult,
 )
 from backend.integrations.http import (
+    api_base,
     connector_http_client,
     HttpClientFactory,
     default_http_client,
@@ -67,9 +67,7 @@ class GiteaAdapter(IntegrationAdapter):
 
     @staticmethod
     def _base(connector: IntegrationConnector) -> str:
-        raw = required(connector.base_url, "base_url").rstrip("/")
-        parsed = urlparse(raw)
-        return raw + "/api/v1" if parsed.path in {"", "/"} else raw
+        return api_base(required(connector.base_url, "base_url"), "/api/v1")
 
     @staticmethod
     def _headers(auth: dict[str, Any]) -> dict[str, str]:

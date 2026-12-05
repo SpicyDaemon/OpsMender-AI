@@ -101,7 +101,14 @@ class GitHubAdapter(IntegrationAdapter):
     def _base_url(connector: IntegrationConnector) -> str:
         raw = (connector.base_url or "https://api.github.com").rstrip("/")
         parsed = urlparse(raw)
-        if parsed.path in {"", "/"} and parsed.netloc != "api.github.com":
+        host = (parsed.hostname or "").lower()
+        # GitHub.com and GitHub Enterprise Cloud with data residency
+        # (api.<subdomain>.ghe.com) serve the API at the root; Enterprise
+        # Server serves it under /api/v3.
+        hosted = host == "api.github.com" or (
+            host.startswith("api.") and host.endswith(".ghe.com")
+        )
+        if parsed.path in {"", "/"} and not hosted:
             return raw + "/api/v3"
         return raw
 

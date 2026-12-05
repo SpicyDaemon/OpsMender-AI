@@ -16,6 +16,7 @@ from backend.integrations.base import (
     IntegrationResult,
 )
 from backend.integrations.http import (
+    api_base,
     connector_http_client,
     HttpClientFactory,
     default_http_client,
@@ -142,11 +143,12 @@ class BitbucketAdapter(IntegrationAdapter):
 
     @classmethod
     def _base(cls, connector: IntegrationConnector) -> str:
-        raw = (connector.base_url or "https://api.bitbucket.org/2.0").rstrip("/")
         if cls._edition(connector) == "cloud":
-            return raw
-        parsed = urlparse(raw)
-        return raw + "/rest/api/1.0" if parsed.path in {"", "/"} else raw
+            return (connector.base_url or "https://api.bitbucket.org/2.0").rstrip("/")
+        # Data Center has no default address: without one the token would
+        # go to Bitbucket Cloud (M1-157).
+        root = required(connector.base_url, "base_url")
+        return api_base(root, "/rest/api/1.0", marker="/rest/api/")
 
     @staticmethod
     def _scope(connector, workspace=None, project=None, repo=None):

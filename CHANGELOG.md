@@ -625,6 +625,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   template can copy an earlier output into them. Later steps still
   receive the real output through their templates, and the audit log is
   unchanged.
+- A connector's stored credentials no longer follow it to another address.
+  Changing a connector's scheme, host or port, its kind or its sign-in
+  method now needs the credentials entered again in the same save (or
+  cleared), so an admin can no longer point a connector at a server of
+  their own and press Test to receive its token; the connector form says
+  so as soon as the address changes. The admin audit records the old and
+  new address as scheme, host and port, and a connector's kind and
+  sign-in method as their values. A connector address is checked on save
+  and again before every call: it must use https unless the server sets
+  `OPSMENDER_CONNECTOR_ALLOW_HTTP=true`, it cannot hold a user name or
+  password, and a link-local or cloud metadata address (169.254.0.0/16,
+  fe80::/10, fd00:ec2::254, 100.100.100.200, `metadata.google.internal`)
+  is refused, also when a name resolves to one at call time; the
+  connection then goes to the address that was checked. Private network
+  and loopback addresses stay allowed. A kind that uses its provider's
+  own address (Linear, Notion, Google Docs, New Relic, Asana) refuses
+  one, and Bitbucket Data Center refuses a blank address instead of
+  sending its token to Bitbucket Cloud. Every connector with an address
+  of its own now has a CA certificate field: the authority (or a
+  self-signed server's own certificate) is trusted for that connector
+  only, replacing the `SSL_CERT_FILE` workaround. Connector settings are
+  checked against the kind's fields on the server: `"false"` for a
+  yes-or-no setting is stored and read as false (a stored `"false"` no
+  longer turns ticket sync on), a choice must be one of its options and a
+  JSON setting must be an object. GitLab, Gitea and Bitbucket Data Center
+  under a sub-path get their API path added, GitHub's data residency
+  address (`api.<name>.ghe.com`) no longer gets `/api/v3`, and the Azure
+  DevOps organization is needed only without a collection address.
 
 ## [1.3.0] - 2026-11-01
 

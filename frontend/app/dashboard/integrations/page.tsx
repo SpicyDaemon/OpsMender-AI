@@ -57,6 +57,17 @@ function fieldValue(
     : formatFieldValue(field.default);
 }
 
+/** Scheme, host and port of an address; the rest does not move a connector. */
+function addressOrigin(value: string | null | undefined): string {
+  const text = (value ?? "").trim();
+  if (!text) return "";
+  try {
+    return new URL(text).origin;
+  } catch {
+    return text;
+  }
+}
+
 function parseFieldValue(
   field: IntegrationField,
   raw: string,
@@ -558,6 +569,15 @@ export default function IntegrationsPage() {
     [authType, selectedKind],
   );
   const configFields = selectedKind?.config_fields ?? [];
+  // Stored credentials stay with a connector only while its address origin,
+  // kind and sign-in method stay the same; the server enforces this.
+  const credentialsKept = Boolean(
+    editing &&
+      editing.kind === kind &&
+      editing.auth_type === authType &&
+      addressOrigin(editing.base_url) === addressOrigin(baseUrl),
+  );
+  const savedCredentialKeys = credentialsKept ? (editing?.auth_keys ?? []) : [];
 
   function revealForm() {
     setFormOpen(true);
@@ -653,7 +673,7 @@ export default function IntegrationsPage() {
         (field) =>
           field.required &&
           !fieldValue(credentialValues, field).trim() &&
-          !(editing?.auth_keys ?? []).includes(field.name),
+          !savedCredentialKeys.includes(field.name),
       );
       if (missingCredential) {
         throw new Error(`${missingCredential.label} is required.`);
@@ -1005,6 +1025,12 @@ export default function IntegrationsPage() {
             <legend className="px-1 text-sm font-semibold text-fg-primary">
               Credentials
             </legend>
+            {editing?.has_auth && !credentialsKept ? (
+              <p className="text-sm text-fg-secondary" role="status">
+                The address, kind or sign-in method changed, so the stored
+                credentials will not be kept. Enter them again.
+              </p>
+            ) : null}
             {credentialFields.length === 0 ? (
               <p className="text-sm text-fg-muted">
                 No credentials are required for this authentication method.
@@ -1015,7 +1041,7 @@ export default function IntegrationsPage() {
                   key={field.name}
                   field={field}
                   value={fieldValue(credentialValues, field)}
-                  saved={Boolean(editing?.auth_keys.includes(field.name))}
+                  saved={savedCredentialKeys.includes(field.name)}
                   onChange={(value) =>
                     setCredentialValues((current) => ({
                       ...current,

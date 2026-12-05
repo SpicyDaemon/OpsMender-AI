@@ -17,7 +17,28 @@ infrastructure connectors at **Admin → Integrations**.
   **Additional variables** for credentials and config. Saved credential values
   remain blank: leave them blank to keep, enter a value to replace, or remove
   the row to delete that key.
-- `base_url` supports self-hosted editions where relevant.
+- `base_url` supports self-hosted editions where relevant. It must use
+  https, unless the server sets `OPSMENDER_CONNECTOR_ALLOW_HTTP=true` (for a
+  lab or a trusted network: plain http sends the credentials unencrypted),
+  and it cannot hold a user name or password. Private network and loopback
+  addresses are allowed; a link-local or cloud metadata address
+  (169.254.0.0/16, fe80::/10, fd00:ec2::254, 100.100.100.200,
+  `metadata.google.internal`) is refused on save, and before every call
+  the host is resolved and refused if it points there. A kind that uses its
+  provider's own address (Linear, Notion, Google Docs, New Relic, Asana)
+  takes no base URL.
+- Changing a connector's scheme, host or port, its kind or its
+  authentication method drops its stored credentials: enter them again in
+  the same save, or the save is refused. Another path on the same host
+  keeps them. The admin audit records the old and new scheme, host and port.
+- Every kind with a base URL has an optional **CA certificate** field for a
+  server whose certificate comes from a private certificate authority:
+  paste the authority's PEM certificate, or the server's own certificate
+  when it is self-signed. It is trusted for that connector only, on top of
+  the public authorities; verification stays on.
+- Configuration is checked against the kind's fields on save: a yes-or-no
+  setting takes `true` or `false` (the text `"false"` is false), a choice
+  must be one of its options, and a JSON setting must be an object.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
   status, timestamp, and the last error.
 - Disabled connectors are not exposed to incident sessions.
@@ -124,6 +145,8 @@ apart, so put the project or space key in the name, for example "Jira DOT".
 - Hosted base URL: leave blank (`https://api.github.com`).
 - Enterprise Server: enter the API base or instance root; roots normalize to
   `/api/v3`.
+- Enterprise Cloud with data residency: enter `https://api.<name>.ghe.com`;
+  it is used as it is.
 - PAT authentication asks for **Personal access token**.
 - App authentication asks for **App ID**, **Installation ID**, and **Private
   key**.
@@ -135,8 +158,9 @@ pull-request create/merge, and commit/pull-request links to incidents.
 ### GitLab
 
 - Hosted base URL: leave blank (`https://gitlab.com/api/v4`).
-- Self-managed: enter the API base or instance root; roots normalize to
-  `/api/v4`.
+- Self-managed: enter the API base or the instance address, also one under a
+  sub-path such as `https://example.com/gitlab`; `/api/v4` is added unless
+  the address already ends with it.
 - PAT authentication asks for **Token**; OAuth asks for **Access token**.
 - **Default project** accepts a path such as `group/project`.
 - **Test** reads the default project when one is set, so a token limited to
@@ -154,8 +178,10 @@ of the workspace's autonomous tier.
 
 - Cloud: leave the base URL blank; enter the Atlassian account email, API
   token, workspace, and repository fields.
-- Data Center: enter the instance URL, choose **Data Center**, and set the
-  project and repository fields.
+- Data Center: enter the instance URL (required: a blank address is
+  refused rather than sent to Bitbucket Cloud), choose **Data Center**, and
+  set the project and repository fields. `/rest/api/1.0` is added unless
+  the address already holds a REST API path, also under a context path.
 
 Capabilities cover repository/file reads and pull-request create/merge. The
 Cloud edition also supports issue list/create. Merge always requires approval.
@@ -164,7 +190,8 @@ Cloud edition also supports issue list/create. Merge always requires approval.
 
 - Services: leave the base URL blank and configure the Organization, Default
   project, and Default repository fields.
-- Server: enter the collection base URL.
+- Server: enter the collection base URL; the Organization field is then not
+  needed.
 - PAT authentication asks for Token; OAuth asks for Access token.
 
 Capabilities cover Repos repository/file and pull-request workflows plus
@@ -230,8 +257,8 @@ version `2026-03-11`.
 ### Kubernetes
 
 Enter the Kubernetes API server URL and store a service-account token as
-`{"token":"..."}`. A private cluster CA can be stored in the same encrypted
-credential object as `ca_cert`. Common config:
+`{"token":"..."}`. A private cluster CA goes in the **CA certificate** field
+(`ca_cert`, stored with the encrypted credentials). Common config:
 `{"namespace":"production","verify_tls":true}`.
 
 Read capabilities cover pods, recent logs, events, and deployments. Deployment
@@ -299,10 +326,9 @@ switch to turn that off. `argocd-server` ships with a self-signed certificate,
 which fails **Test** with a message saying so; a certificate issued for
 another name than the one in the base URL, or an expired one, gets its own
 message. For a self-signed or private certificate, either give the server a
-certificate from an authority OpsMender trusts, or start OpsMender with
-`SSL_CERT_FILE` pointing at a bundle that contains your certificate authority
-(or the server's own certificate) together with the public authorities: the
-variable replaces the default bundle, it does not add to it. An action in a
+certificate from an authority OpsMender trusts, or paste your certificate
+authority (or the server's own certificate) into the connector's **CA
+certificate** field: it is trusted for that connector only. An action in a
 session that meets the same certificate still reports the raw error.
 
 ### Ansible Automation

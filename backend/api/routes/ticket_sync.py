@@ -20,6 +20,7 @@ from backend.db.repos import (
     IntegrationConnectorRepo,
     TicketSyncStateRepo,
 )
+from backend.integrations.registry import config_flag
 from backend.services.ticket_sync import normalized_status_map, reverse_status
 
 router = APIRouter(prefix="/webhooks/ticket-sync", tags=["ticket-sync"])
@@ -83,7 +84,7 @@ async def receive_ticket_sync(
         connector is None
         or connector.kind not in {"jira", "servicenow"}
         or not connector.is_enabled
-        or not connector.config.get("ticket_sync_enabled")
+        or not config_flag(connector.config, "ticket_sync_enabled", False)
     ):
         raise HTTPException(status_code=404, detail="Ticket sync connector not found")
 

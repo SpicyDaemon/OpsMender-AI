@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from typing import Any, Callable
-from urllib.parse import urlparse
 
 import httpx
 
@@ -15,6 +14,7 @@ from backend.integrations.base import (
     IntegrationResult,
 )
 from backend.integrations.http import (
+    api_base,
     connector_http_client,
     default_http_client,
     path_parts,
@@ -97,11 +97,7 @@ class GitLabAdapter(IntegrationAdapter):
 
     @staticmethod
     def _base_url(connector: IntegrationConnector) -> str:
-        raw = (connector.base_url or "https://gitlab.com/api/v4").rstrip("/")
-        parsed = urlparse(raw)
-        if parsed.path in {"", "/"}:
-            return raw + "/api/v4"
-        return raw
+        return api_base(connector.base_url or "https://gitlab.com", "/api/v4")
 
     @staticmethod
     def _project(connector: IntegrationConnector, project: str | None) -> str:

@@ -76,7 +76,7 @@ def _connector(**config) -> IntegrationConnector:
     return IntegrationConnector(
         kind="argocd",
         name="Argo CD",
-        base_url="http://argocd.example:8081",
+        base_url="https://argocd.example:8081",
         auth_type="pat",
         config=config,
     )
@@ -93,7 +93,7 @@ async def test_a_working_scoped_token_passes_on_the_configured_application():
         "Argo CD accepted the token; application 'intg1-bookinfo' is readable."
     )
     assert [str(r.url) for r in requests] == [
-        "http://argocd.example:8081/api/v1/applications/intg1-bookinfo"
+        "https://argocd.example:8081/api/v1/applications/intg1-bookinfo"
     ]
 
 
@@ -201,9 +201,9 @@ async def test_an_untrusted_certificate_says_what_to_change():
     assert result.error == (
         "Argo CD's TLS certificate is not trusted by OpsMender: it is "
         "self-signed or issued by a private certificate authority. Give the "
-        "server a certificate from a trusted authority, or run OpsMender with "
-        "SSL_CERT_FILE pointing at a bundle that holds your authority (or the "
-        "server's own certificate when it is self-signed) and the public ones. "
+        "server a certificate from a trusted authority, or paste your "
+        "authority's certificate (or the server's own certificate when it is "
+        "self-signed) into this connector's CA certificate field. "
         "Certificate verification stays on for this connector."
     )
 

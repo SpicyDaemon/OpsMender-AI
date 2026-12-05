@@ -98,14 +98,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer has, and a missing script answered the HTML 404 page. The
   pages, route data and other files outside `/_next/static/` now answer
   `Cache-Control: no-cache`, so the browser checks them with the server on
-  each use and gets a 304 while they are unchanged; the files under
+  each use. Their ETag names the build, and only a matching ETag gets a
+  304, so a page kept from another build is always sent again, even when
+  both builds give their files the same size and time. The files under
   `/_next/static/`, named by their content, answer
-  `public, max-age=31536000, immutable`; and a missing file there answers a
-  plain 404 that is not cached. A tab left open across an upgrade that
+  `public, max-age=31536000, immutable`, and a missing file there answers
+  a plain 404 that is not cached. A tab left open across an upgrade that
   still asks for a script of the old version reloads the page once. If the
   page fails the same way again within a minute, or the browser keeps no
   session storage, the error page says that OpsMender was updated and
-  offers a Reload page button.
+  offers a Reload page button. This protects upgrades from this version
+  on: a browser holding pages from an earlier version can still show the
+  error page once after upgrading to it.
 - The Session Orchestration page no longer prints `None` where a session
   has no value. The Running table's Model column read `None` for a session
   with no saved model config, the Priority column of both tables read

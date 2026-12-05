@@ -157,3 +157,91 @@ async def test_replaced_file_answers_200_to_the_old_etag(
     assert resp.status_code == 200
     assert "new build" in resp.text
     assert resp.headers["cache-control"] == REVALIDATE
+
+
+# Two builds whose pages differ only in the hashed chunk names they reference:
+# the hashes have a fixed length, so the pages have the same size, and an
+# image builder that clamps timestamps gives them the same modification time.
+BUILD_TIME = 1_700_000_000
+
+
+def _export_naming(root: pathlib.Path, chunk: str) -> pathlib.Path:
+    files = {
+        "dashboard/approvals.html": f'<script src="/_next/static/chunks/{chunk}">',
+        "dashboard/approvals.txt": f'1:I[1,["/_next/static/chunks/{chunk}"]]',
+        "404.html": "<html>not found page</html>",
+        f"_next/static/chunks/{chunk}": "console.log('chunk')",
+        "_next/static/build-id/_buildManifest.js": "self.__BUILD_MANIFEST={}",
+    }
+    for rel, body in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        os.utime(path, (BUILD_TIME, BUILD_TIME))
+    return root
+
+
+async def _get(root: pathlib.Path, path: str, headers: dict[str, str] | None = None):
+    app = FastAPI()
+    mount_frontend(app, root)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        return await c.get(path, headers=headers)
+
+
+@pytest.mark.parametrize("path", ["/dashboard/approvals", "/dashboard/approvals.txt"])
+async def test_a_new_build_with_equal_page_size_and_time_answers_200(
+    tmp_path: pathlib.Path, path: str
+):
+    old = _export_naming(tmp_path / "old", "0aaaaaaaaaaaa.js")
+    new = _export_naming(tmp_path / "new", "0bbbbbbbbbbbb.js")
+    rel = path.lstrip("/") + ("" if path.endswith(".txt") else ".html")
+    old_stat, new_stat = (old / rel).stat(), (new / rel).stat()
+    assert (old_stat.st_size, old_stat.st_mtime) == (
+        new_stat.st_size,
+        new_stat.st_mtime,
+    )
+
+    cached = await _get(old, path)
+    current = await _get(new, path)
+    assert cached.headers["etag"] != current.headers["etag"]
+
+    resp = await _get(
+        new,
+        path,
+        headers={
+            "If-None-Match": cached.headers["etag"],
+            "If-Modified-Since": cached.headers.get(
+                "last-modified", "Tue, 14 Nov 2023 22:13:20 GMT"
+            ),
+        },
+    )
+    assert resp.status_code == 200
+    assert "0bbbbbbbbbbbb.js" in resp.text
+    assert resp.headers["cache-control"] == REVALIDATE
+
+    same = await _get(new, path, headers={"If-None-Match": current.headers["etag"]})
+    assert same.status_code == 304
+    assert same.headers["cache-control"] == REVALIDATE
+
+
+async def test_if_modified_since_alone_never_answers_304_for_a_page(
+    tmp_path: pathlib.Path,
+):
+    root = _export_naming(tmp_path / "new", "0bbbbbbbbbbbb.js")
+    resp = await _get(
+        root,
+        "/dashboard/approvals",
+        headers={"If-Modified-Since": "Fri, 01 Jan 2100 00:00:00 GMT"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == REVALIDATE
+
+
+async def test_the_404_page_etag_names_the_build(tmp_path: pathlib.Path):
+    old = _export_naming(tmp_path / "old", "0aaaaaaaaaaaa.js")
+    new = _export_naming(tmp_path / "new", "0bbbbbbbbbbbb.js")
+    old_404 = await _get(old, "/no-such-page")
+    new_404 = await _get(new, "/no-such-page")
+    assert old_404.status_code == new_404.status_code == 404
+    assert old_404.headers["etag"] != new_404.headers["etag"]

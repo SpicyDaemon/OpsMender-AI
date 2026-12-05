@@ -149,19 +149,35 @@ approved call sends exactly it:
 - A Terraform apply carries the run's workspace. A run of a workspace outside
   the connector's organization, or one that cannot be applied, is not put to
   anyone, and the run is read again before the apply.
-- A Terraform `create_run` carries the workspace's id and name. It queues a
-  run that plans and then waits for confirmation (auto-apply off), whose
-  `run_id` a later `apply` confirms. A workspace outside the connector's
-  organization is not put to anyone, and neither is one whose own
-  auto-apply setting is on (or not reported): there, queuing the run would
-  be the apply. The workspace is read again before the run is queued.
+- A Terraform `create_run` carries the workspace's id, name and
+  organization, whether it is locked, and its current run with that run's
+  status, so the approver knows whether the new run will wait. It queues a
+  run that plans and then waits for confirmation (auto-apply off). The
+  result gives its `run_id`; `apply` can confirm it only once `get_run`
+  shows it planned and confirmable, so an apply straight away is refused.
+  A workspace outside the connector's organization is not put to anyone.
+  As a safeguard, neither is one whose own auto-apply setting is on or not
+  reported: HCP Terraform documents that the run's own auto-apply off
+  wins, but that every Terraform Enterprise version honours it is not
+  confirmed. The workspace is read again before the run is queued.
   Queuing a run changes the workspace's run queue and may lock it until
   the run is applied or discarded, so `create_run` is destructive and
   always asked; `plan` stays a speculative plan that cannot be applied.
-- A Statuspage `update_incident` carries the incident's status and name as
-  read, and whether subscribers will be told. An incident of another page,
-  or a scheduled maintenance, is not put to anyone, and an incident whose
-  status changed after the approval is not updated.
+  An organization API token cannot start runs; use a team or user token.
+- A Statuspage `update_incident` carries the configured page, the
+  incident's status and name as read, and whether subscribers will be
+  told. An incident of another page, a resolved one (OpsMender does not
+  reopen a resolved incident), a scheduled maintenance, or an update that
+  keeps the status and gives no body is not put to anyone, and an incident
+  whose status changed after the approval is not updated. Resolving does
+  not change the incident's components.
+- A Jira `public_comment_issue` carries the issue's id, summary and
+  project, read before anyone is asked; the comment goes to that issue id,
+  so a key moved to another issue since cannot retarget it. An issue that
+  cannot be read is not put to anyone.
+- The approval shows a comment's or an update's text as it was given:
+  Jira Data Center wiki markup and Statuspage formatting are not rendered
+  there.
 - An Ansible launch reads which fields the job template prompts for. A
   launch with a `limit`, `inventory`, `job_tags` or `extra_vars` the
   template would ignore is not put to anyone, and the check runs again
@@ -441,8 +457,10 @@ may use a custom API v2 base. Store `{"api_key":"..."}` and configure
 `{"organization":"acme","workspace_id":"ws-..."}`. Workspace/run reads are
 safe. Plan, create run and apply always require Operator Approval. A plan
 is speculative and cannot be applied; `create_run` queues a run that waits
-for confirmation, refused on a workspace that applies runs automatically,
-and an apply confirms it. An apply is limited to runs of the configured
+for confirmation (refused, as a safeguard, on a workspace whose auto-apply
+is on or not reported), and an apply confirms it once it is planned.
+`create_run` needs a team or user token: an organization token cannot
+start runs. An apply is limited to runs of the configured
 organization's workspaces, and its result says the apply was queued, not
 that it finished.
 
@@ -504,7 +522,9 @@ requires Operator Approval. It posts only to the configured page and notifies
 subscribers only when `deliver_notifications` is true. Updating or resolving
 an incident of the configured page (`update_incident`) is the same: always
 asked, quiet unless `deliver_notifications` is true, and the approval names
-the incident and its current status.
+the page, the incident and its current status. A resolved incident is not
+reopened or updated, and resolving does not change the incident's
+components.
 
 ## 2. Incident Ingest Adapters
 

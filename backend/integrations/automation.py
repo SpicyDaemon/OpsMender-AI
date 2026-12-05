@@ -16,6 +16,7 @@ from backend.integrations.base import (
     unpinned,
 )
 from backend.integrations.http import (
+    bounded,
     connector_http_client,
     HttpClientFactory,
     default_http_client,
@@ -26,6 +27,10 @@ from backend.integrations.http import (
 )
 from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
+
+# OpsMender's own bound on a queued run's message (M1-195); Terraform's own
+# limit was not found in its documentation.
+_RUN_MESSAGE_LIMIT = 2_000
 
 
 class TerraformCloudAdapter(IntegrationAdapter):
@@ -234,17 +239,33 @@ class TerraformCloudAdapter(IntegrationAdapter):
         workspace_id: str | None = None,
         message: str | None = None,
         workspace_name: str | None = None,
+        workspace_organization: str | None = None,
+        workspace_locked: bool | None = None,
+        current_run: str | None = None,
     ):
         workspace_id = required(
             workspace_id or connector.config.get("workspace_id"), "workspace_id"
         )
+        bounded(message, "message", _RUN_MESSAGE_LIMIT)
         if not workspace_name:
             return unpinned("terraform_cloud.create_run", "workspace")
         # Read again just before queuing: still in the connector's
-        # organization, and still not applying runs by itself.
-        _, refused = await self._runnable_workspace(connector, auth, workspace_id)
+        # organization, the one the approver saw, and auto-apply still
+        # reported off.
+        workspace, refused = await self._runnable_workspace(
+            connector, auth, workspace_id
+        )
         if refused:
             return refused
+        if workspace_organization and (
+            str(workspace_organization) != workspace["organization"]
+        ):
+            return IntegrationResult.failure(
+                f"Workspace {str(workspace_id)[:80]} is now in the organization "
+                f"'{workspace['organization']}', not "
+                f"'{str(workspace_organization)[:80]}' as approved; no run was "
+                "queued."
+            )
         payload = {
             "data": {
                 "type": "runs",
@@ -264,7 +285,11 @@ class TerraformCloudAdapter(IntegrationAdapter):
             connector, auth, "POST", "/runs", json=payload
         )
         if failure:
-            return failure
+            return IntegrationResult.failure(
+                f"{failure.error}. No run was queued. If the connector uses an "
+                "organization API token: HCP Terraform does not let "
+                "organization tokens start runs; use a team or user token."
+            )
         data = response.json().get("data") or {}
         return IntegrationResult.success(
             run_id=data.get("id"),
@@ -273,25 +298,62 @@ class TerraformCloudAdapter(IntegrationAdapter):
             # Terraform plans the run, then waits: nothing is applied until
             # an approved apply confirms this run.
             needs_confirmation=True,
+            next_step=(
+                "Terraform plans the run first. apply can confirm it only once "
+                "get_run shows it planned and confirmable; an apply before "
+                "then is refused. A run queued behind another waits for it."
+            ),
             run=data,
         )
 
     async def pin_create_run(
-        self, connector, auth, workspace_id: str | None = None, **_: Any
+        self,
+        connector,
+        auth,
+        workspace_id: str | None = None,
+        message: str | None = None,
+        **_: Any,
     ):
         """The workspace the run is queued in, read before the approval
-        (M1-195), and named on it. A workspace outside the connector's
-        organization, or one that applies runs by itself, is refused."""
+        (M1-195): its name and organization, whether it is locked, and its
+        current run, so the approver knows whether the run will wait. A
+        workspace outside the connector's organization, or one whose
+        auto-apply is not reported off, is refused."""
         workspace_id = required(
             workspace_id or connector.config.get("workspace_id"), "workspace_id"
         )
-        name, refused = await self._runnable_workspace(connector, auth, workspace_id)
+        bounded(message, "message", _RUN_MESSAGE_LIMIT)
+        workspace, refused = await self._runnable_workspace(
+            connector, auth, workspace_id
+        )
         if refused:
             return refused
-        return IntegrationResult.success(workspace_id=workspace_id, workspace_name=name)
+        current = workspace["current_run"]
+        if current:
+            # Its status says whether the new run waits behind it; a run
+            # that cannot be read is shown as such, not refused.
+            response, failure = await self._request(
+                connector, auth, "GET", f"/runs/{path_segment(current, 'run_id')}"
+            )
+            status = (
+                "status not read"
+                if failure
+                else ((response.json().get("data") or {}).get("attributes") or {}).get(
+                    "status"
+                )
+                or "status not reported"
+            )
+            current = f"{current} ({status})"
+        return IntegrationResult.success(
+            workspace_id=workspace_id,
+            workspace_name=workspace["name"],
+            workspace_organization=workspace["organization"],
+            workspace_locked=workspace["locked"],
+            current_run=current or "none",
+        )
 
     async def _runnable_workspace(self, connector, auth, workspace_id):
-        """The workspace's name when a run may be queued there, or the
+        """The workspace as read when a run may be queued there, or the
         refusal."""
         response, failure = await self._request(
             connector,
@@ -316,15 +378,25 @@ class TerraformCloudAdapter(IntegrationAdapter):
                 "organization; no run was queued."
             )
         if attributes.get("auto-apply") is not False:
-            # On such a workspace queuing the run would be the apply, with
-            # no second approval.
+            # A safeguard: the run is created with auto-apply off, which
+            # HCP Terraform documents as overriding the workspace's setting,
+            # but that every Terraform Enterprise version honours it is not
+            # confirmed, and an unreported setting is not known to be off.
             return None, IntegrationResult.failure(
-                f"Workspace {shown} applies runs automatically (its auto-apply "
-                "setting is on or not reported), so a run queued there could "
-                "apply without a second approval; no run was queued. Use plan "
+                f"Workspace {shown} has auto-apply on, or does not report the "
+                "setting. OpsMender queues runs only on workspaces with "
+                "auto-apply off: the run would ask Terraform not to apply "
+                "by itself, but that every Terraform Enterprise version "
+                "honours this is not confirmed. No run was queued. Use plan "
                 "for a speculative plan, or turn auto-apply off on the workspace."
             )
-        return str(attributes.get("name") or workspace_id), None
+        current = ((relationships.get("current-run") or {}).get("data") or {}).get("id")
+        return {
+            "name": str(attributes.get("name") or workspace_id),
+            "organization": organization,
+            "locked": bool(attributes.get("locked")),
+            "current_run": str(current) if current else None,
+        }, None
 
     async def apply(
         self,

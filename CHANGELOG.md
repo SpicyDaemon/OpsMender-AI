@@ -63,17 +63,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ordinary comment on any other project), while `comment_issue` stays
   internal; Terraform Cloud `create_run` queues a run that plans and then
   waits for confirmation, with auto-apply off, whose `run_id` a later
-  `apply` confirms (`plan` stays speculative). All three are destructive
-  and always ask an operator; the Statuspage and Jira actions are marked
-  customer-facing. As with the other pinned actions, the target is read
-  before anyone is asked: the Statuspage approval names the incident, its
-  current status and whether subscribers will be told (only with
-  `deliver_notifications` true, sent as false otherwise), and an incident
-  whose status changed since, or one of another page or a scheduled
-  maintenance, is refused; the Terraform approval names the workspace, and
-  a workspace outside the connector's organization, or one whose own
-  auto-apply setting is on (where queuing the run would be the apply), is
-  refused when asked and again before the run is queued.
+  `apply` confirms once the run is planned (`plan` stays speculative). All
+  three are destructive and always ask an operator; the Statuspage and Jira
+  actions are marked customer-facing. As with the other pinned actions, the
+  target is read before anyone is asked. The Statuspage approval names the
+  page, the incident, its current status and whether subscribers will be
+  told (only with `deliver_notifications` true, sent as false otherwise);
+  an incident of another page, a resolved one (OpsMender does not reopen
+  it), a scheduled maintenance, an update with the same status and no
+  body, or an incident whose status changed since, is refused. The Jira
+  approval names the issue's summary and project, and the comment goes to
+  the issue id read then. The Terraform approval names the workspace, its
+  organization, whether it is locked and its current run; a workspace
+  outside the connector's organization is refused, and so, as a safeguard,
+  is one whose own auto-apply setting is on or not reported (the run asks
+  Terraform not to apply by itself, but that every Terraform Enterprise
+  version honours this is not confirmed), when asked and again before the
+  run is queued. A refused queue names the organization token, which
+  cannot start runs. A Statuspage update is at most 20,000 characters, a
+  Jira public comment 32,767 and a Terraform run message 2,000.
 
 ### Changed
 

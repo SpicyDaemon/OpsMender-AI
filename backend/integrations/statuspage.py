@@ -12,6 +12,7 @@ from backend.integrations.base import (
     unpinned,
 )
 from backend.integrations.http import (
+    bounded,
     connector_http_client,
     HttpClientFactory,
     default_http_client,
@@ -188,22 +189,33 @@ class StatuspageAdapter(IntegrationAdapter):
         deliver_notifications: bool = False,
         current_status: str | None = None,
         incident_name: str | None = None,
+        configured_page_id: str | None = None,
     ):
-        refused = _status_refusal(status)
+        refused = _update_refusal(status, body)
         if refused:
             return refused
         if not current_status:
             return unpinned("statuspage.update_incident", "incident's status")
-        # Read again just before the update: still an incident of the
-        # configured page, in the status the approver saw.
+        # Read again just before the update: still an open incident of the
+        # page the approver saw, in the status the approver saw.
         incident, failure = await self._incident(connector, auth, incident_id)
         if failure:
             return failure
+        page = str(connector.config.get("page_id") or "").strip()
+        if configured_page_id and str(configured_page_id) != page:
+            return IntegrationResult.failure(
+                f"The connector's page is now '{page}', not "
+                f"'{str(configured_page_id)[:80]}' as approved; the incident "
+                "was not updated."
+            )
         if incident["status"] != current_status:
             return IntegrationResult.failure(
                 f"Incident {str(incident_id)[:80]} is now '{incident['status']}', "
                 f"not '{str(current_status)[:40]}' as approved; it was not updated."
             )
+        refused = _unchanged_refusal(status, body, incident["status"])
+        if refused:
+            return refused
         # Statuspage notifies subscribers of an update unless told not to,
         # so the flag is always sent (M1-195).
         update: dict[str, Any] = {
@@ -231,27 +243,33 @@ class StatuspageAdapter(IntegrationAdapter):
         auth,
         incident_id: str,
         status: str,
+        body: str | None = None,
         deliver_notifications: bool = False,
         **_: Any,
     ):
-        """The incident's status and name, read before the approval
-        (M1-195), and whether subscribers will be told, so the approver
-        sees all three. An incident of another page, or a scheduled
-        maintenance, is refused."""
-        refused = _status_refusal(status)
+        """The page, the incident's status and name, read before the
+        approval (M1-195), and whether subscribers will be told, so the
+        approver sees them. An incident of another page, a resolved one, a
+        scheduled maintenance, or an update that would change nothing is
+        refused."""
+        refused = _update_refusal(status, body)
         if refused:
             return refused
         incident, failure = await self._incident(connector, auth, incident_id)
         if failure:
             return failure
+        refused = _unchanged_refusal(status, body, incident["status"])
+        if refused:
+            return refused
         return IntegrationResult.success(
+            configured_page_id=str(connector.config.get("page_id") or "").strip(),
             current_status=incident["status"],
             incident_name=incident["name"],
             deliver_notifications=bool(deliver_notifications),
         )
 
     async def _incident(self, connector, auth, incident_id):
-        """An incident of the configured page, or the refusal."""
+        """An open incident of the configured page, or the refusal."""
         page = str(connector.config.get("page_id") or "").strip()
         if not page:
             return None, IntegrationResult.failure(
@@ -280,24 +298,62 @@ class StatuspageAdapter(IntegrationAdapter):
                 f"configured page '{page}'; it is not updated."
             )
         status = str(data.get("status") or "")
-        if status not in _INCIDENT_STATUSES:
+        if status not in _OPEN_STATUSES:
             return None, IntegrationResult.failure(
-                f"Incident {shown} is '{status[:40]}', a scheduled maintenance "
-                "or a state OpsMender does not update; it is not updated."
+                f"Incident {shown} is '{status[:40]}'. "
+                + _CLOSED.get(
+                    status, "OpsMender does not update an incident in that state."
+                )
+                + " It is not updated."
             )
         return {"status": status, "name": str(data.get("name") or "")}, None
 
 
-# The statuses of an incident; a scheduled maintenance has its own.
+# The statuses an update may set, and those of an incident it may update:
+# reopening a resolved public incident is not asked of OpsMender (M1-195).
 _INCIDENT_STATUSES = ("investigating", "identified", "monitoring", "resolved")
+_OPEN_STATUSES = ("investigating", "identified", "monitoring")
+_MAINTENANCE = "A scheduled maintenance is not updated through an incident update."
+_CLOSED = {
+    "resolved": "OpsMender does not reopen or update a resolved incident.",
+    "postmortem": (
+        "The incident is resolved and has a postmortem; OpsMender does not "
+        "reopen or update it."
+    ),
+    "scheduled": _MAINTENANCE,
+    "in_progress": _MAINTENANCE,
+    "verifying": _MAINTENANCE,
+    "completed": _MAINTENANCE,
+}
+# OpsMender's own bound on an update's text; Statuspage's own limit was not
+# found in its documentation.
+_BODY_LIMIT = 20_000
 
 
-def _status_refusal(status: Any) -> IntegrationResult | None:
-    if status in _INCIDENT_STATUSES:
+def _update_refusal(status: Any, body: Any) -> IntegrationResult | None:
+    if status not in _INCIDENT_STATUSES:
+        return IntegrationResult.failure(
+            f"statuspage.update_incident: status must be one of "
+            f"{', '.join(_INCIDENT_STATUSES)}, not '{str(status)[:40]}'."
+        )
+    try:
+        bounded(body, "body", _BODY_LIMIT)
+    except ValueError as exc:
+        return IntegrationResult.failure(f"statuspage.update_incident: {exc}")
+    return None
+
+
+def _unchanged_refusal(
+    status: str, body: Any, current: str
+) -> IntegrationResult | None:
+    """An update that keeps the status and says nothing would change
+    nothing, yet be reported as done."""
+    if status != current or str(body or "").strip():
         return None
     return IntegrationResult.failure(
-        f"statuspage.update_incident: status must be one of "
-        f"{', '.join(_INCIDENT_STATUSES)}, not '{str(status)[:40]}'."
+        f"statuspage.update_incident: the incident is already '{current}' and "
+        "no body was given, so the update would change nothing. Give a body "
+        "or a new status."
     )
 
 

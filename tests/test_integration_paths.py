@@ -26,6 +26,7 @@ IDENTIFIERS = {
     "task_id": ("321", "322"),
     # A Statuspage incident's statuses are a fixed list (M1-195).
     "status": ("investigating", "resolved"),
+    "issue_id": ("10042", "10043"),
 }
 TRAVERSAL = (
     ".",
@@ -107,6 +108,7 @@ PINNED = {
     # approval was asked.
     ("statuspage", "update_incident"): {"current_status": "investigating"},
     ("terraform_cloud", "create_run"): {"workspace_name": "api-prod"},
+    ("jira", "public_comment_issue"): {"issue_id": "10042"},
     ("zendesk", "update_ticket"): {"fields": {"status": "open"}},
     ("freshservice", "update_ticket"): {"fields": {"status": 2}},
     ("linear", "update_issue"): {"fields": {"title": "Fixture title"}},

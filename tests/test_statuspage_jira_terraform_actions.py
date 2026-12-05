@@ -186,7 +186,8 @@ class _StatusPage:
 
     def handler(self, request):
         self.seen.append(request)
-        if request.url.path.endswith("/pages/page-1/incidents/inc-1"):
+        # Served under any page: the adapter must check the page itself.
+        if request.url.path.endswith("/incidents/inc-1"):
             if request.method == "GET":
                 return httpx.Response(200, json=self.incident)
             if request.method == "PATCH":
@@ -231,13 +232,15 @@ async def test_the_approved_update_is_the_update_the_request_showed(
 
     stored = await _asked_and_approved(factory, org_id, session, gate, tool, asked)
 
-    # The operator sees the incident's name and status as read, and whether
-    # subscribers will be told, also when the model left that out.
+    # The operator sees the page, the incident's name and status as read,
+    # and whether subscribers will be told, also when the model left that
+    # out.
     assert stored == {
         "incident_id": "inc-1",
         "status": "resolved",
         "body": "Fixed.",
         "deliver_notifications": bool(notify),
+        "configured_page_id": "page-1",
         "current_status": "investigating",
         "incident_name": "Checkout is slow",
     }
@@ -369,6 +372,117 @@ async def test_a_scheduled_maintenance_is_not_updated_through_an_incident():
     assert not pinned.ok and "maintenance" in pinned.error
 
 
+@pytest.mark.parametrize(
+    ("current", "said"),
+    [
+        ("resolved", "does not reopen or update a resolved incident"),
+        ("postmortem", "has a postmortem"),
+    ],
+)
+async def test_a_resolved_incident_is_not_reopened(factory, monkeypatch, current, said):
+    """Update and resolve were asked for; reopening a resolved public
+    incident was not, so nobody is asked about it."""
+    page = _StatusPage()
+    page.incident["status"] = current
+    _, session, _, tool, gate = await _session(
+        factory,
+        monkeypatch,
+        "statuspage",
+        PAGE,
+        {"api_key": "fixture-token"},
+        _mocked("statuspage", page.handler),
+        "update_incident",
+    )
+    reason = await _nobody_asked(
+        factory,
+        session,
+        gate,
+        tool,
+        {"incident_id": "inc-1", "status": "investigating", "body": "Back."},
+    )
+    assert said in reason and "maintenance" not in reason
+    assert page.updates() == []
+
+
+async def test_an_update_that_would_change_nothing_is_not_asked(factory, monkeypatch):
+    page = _StatusPage()
+    _, session, _, tool, gate = await _session(
+        factory,
+        monkeypatch,
+        "statuspage",
+        PAGE,
+        {"api_key": "fixture-token"},
+        _mocked("statuspage", page.handler),
+        "update_incident",
+    )
+    reason = await _nobody_asked(
+        factory,
+        session,
+        gate,
+        tool,
+        {"incident_id": "inc-1", "status": "investigating"},
+    )
+    assert "would change nothing" in reason
+    assert page.updates() == []
+
+
+async def test_an_update_that_would_change_nothing_is_not_sent():
+    page = _StatusPage()
+    adapter = _mocked("statuspage", page.handler)
+    connector = _connector("statuspage", PAGE)
+    asked = {"incident_id": "inc-1", "status": "investigating", "body": "Still on it."}
+    pinned = await adapter.pin("update_incident", connector, AUTH, asked)
+    assert pinned.ok, pinned.error
+    # The same status with a body is an update; without one it is nothing.
+    result = await adapter.safe_invoke(
+        "update_incident",
+        connector,
+        AUTH,
+        {"incident_id": "inc-1", "status": "investigating", **pinned.data},
+    )
+    assert not result.ok and "would change nothing" in result.error
+    assert page.updates() == []
+    result = await adapter.safe_invoke(
+        "update_incident", connector, AUTH, {**asked, **pinned.data}
+    )
+    assert result.ok, result.error
+    assert len(page.updates()) == 1
+
+
+async def test_a_page_changed_on_the_connector_after_the_approval_gets_no_update():
+    page = _StatusPage()
+    adapter = _mocked("statuspage", page.handler)
+    connector = _connector("statuspage", PAGE)
+    asked = {"incident_id": "inc-1", "status": "resolved"}
+    pinned = await adapter.pin("update_incident", connector, AUTH, asked)
+    assert pinned.data["configured_page_id"] == "page-1"
+    connector.config = {"page_id": "page-2"}
+    result = await adapter.safe_invoke(
+        "update_incident", connector, AUTH, {**asked, **pinned.data}
+    )
+    assert not result.ok and "page-2" in result.error
+    # Even when the incident read under the new page is that page's.
+    page.incident["page_id"] = "page-2"
+    result = await adapter.safe_invoke(
+        "update_incident", connector, AUTH, {**asked, **pinned.data}
+    )
+    assert not result.ok and "not 'page-1' as approved" in result.error
+    assert page.updates() == []
+
+
+async def test_an_update_body_over_the_limit_is_refused_before_anyone_is_asked():
+    page = _StatusPage()
+    adapter = _mocked("statuspage", page.handler)
+    pinned = await adapter.pin(
+        "update_incident",
+        _connector("statuspage", PAGE),
+        AUTH,
+        {"incident_id": "inc-1", "status": "resolved", "body": "x" * 20_001},
+    )
+    assert not pinned.ok and "20,000" in pinned.error
+    assert page.seen == []
+
+
 async def test_an_update_without_the_incident_read_for_its_approval_is_refused():
     page = _StatusPage()
     adapter = _mocked("statuspage", page.handler)
@@ -394,39 +508,116 @@ def test_a_public_jira_comment_is_destructive_asked_and_customer_facing():
     assert not _capability("jira", "comment_issue").customer_facing
 
 
+class _Issues:
+    """OPS-1 is issue 10042, "Checkout fails" in project OPS."""
+
+    def __init__(self, status=200):
+        self.status = status
+        self.seen: list[httpx.Request] = []
+
+    def handler(self, request):
+        self.seen.append(request)
+        if request.method == "GET" and request.url.path.endswith("/issue/OPS-1"):
+            if self.status != 200:
+                return httpx.Response(self.status, json={"errorMessages": ["No"]})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "10042",
+                    "key": "OPS-1",
+                    "fields": {
+                        "summary": "Checkout fails",
+                        "project": {"key": "OPS", "name": "Operations"},
+                    },
+                },
+            )
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "10"})
+        return httpx.Response(404, json={"errorMessages": ["No"]})
+
+    def comments(self):
+        return [r for r in self.seen if r.method == "POST"]
+
+
 async def test_the_approved_public_comment_is_the_comment_the_request_showed(
     factory, monkeypatch
 ):
-    seen: list[httpx.Request] = []
-
-    def handler(request):
-        seen.append(request)
-        return httpx.Response(201, json={"id": "10"})
-
+    issues = _Issues()
     org_id, session, runtime, tool, gate = await _session(
         factory,
         monkeypatch,
         "jira",
         {"edition": "cloud"},
         JIRA_AUTH,
-        _mocked("jira", handler),
+        _mocked("jira", issues.handler),
         "public_comment_issue",
     )
     asked = {"issue_key": "OPS-1", "body": "We have restored checkout."}
     stored = await _asked_and_approved(factory, org_id, session, gate, tool, asked)
-    # Nothing to read: the request is the call.
-    assert stored == asked and seen == []
+    # The approver sees which request the reply goes to.
+    assert stored == {
+        **asked,
+        "issue_id": "10042",
+        "issue_summary": "Checkout fails",
+        "issue_project": "OPS (Operations)",
+    }
+    assert issues.comments() == []
 
     call = await runtime.call_tool(None, tool, stored)
     assert not call.isError, _result(call)
-    (sent,) = seen
-    assert sent.method == "POST"
-    assert sent.url.path == "/rest/api/3/issue/OPS-1/comment"
+    (sent,) = issues.comments()
+    # Sent to the issue read for the approval, by its id: a key moved to
+    # another issue since cannot retarget it.
+    assert sent.url.path == "/rest/api/3/issue/10042/comment"
     body = _body(sent)
     assert body["body"]["content"][0]["content"][0]["text"] == asked["body"]
     assert body["properties"] == [
         {"key": "sd.public.comment", "value": {"internal": False}}
     ]
+
+
+async def test_an_issue_that_cannot_be_read_gets_no_public_comment(
+    factory, monkeypatch
+):
+    issues = _Issues(status=404)
+    _, session, _, tool, gate = await _session(
+        factory,
+        monkeypatch,
+        "jira",
+        {"edition": "cloud"},
+        JIRA_AUTH,
+        _mocked("jira", issues.handler),
+        "public_comment_issue",
+    )
+    reason = await _nobody_asked(
+        factory, session, gate, tool, {"issue_key": "OPS-1", "body": "Hello."}
+    )
+    assert "could not be read" in reason
+    assert issues.comments() == []
+
+
+async def test_a_public_comment_without_the_issue_read_for_its_approval_is_refused():
+    issues = _Issues()
+    result = await _mocked("jira", issues.handler).safe_invoke(
+        "public_comment_issue",
+        _connector("jira", {"edition": "cloud"}),
+        JIRA_AUTH,
+        {"issue_key": "OPS-1", "body": "Hello."},
+    )
+    assert not result.ok and "Ask for the action again" in result.error
+    assert issues.seen == []
+
+
+async def test_a_public_comment_over_the_limit_is_refused_before_anyone_is_asked():
+    issues = _Issues()
+    pinned = await _mocked("jira", issues.handler).pin(
+        "public_comment_issue",
+        _connector("jira", {"edition": "cloud"}),
+        JIRA_AUTH,
+        {"issue_key": "OPS-1", "body": "x" * 32_768},
+    )
+    assert not pinned.ok and "32,767" in pinned.error
+    assert issues.seen == []
 
 
 async def test_a_data_center_public_comment_is_plain_text_and_public():
@@ -442,11 +633,11 @@ async def test_a_data_center_public_comment_is_plain_text_and_public():
         "public_comment_issue",
         connector,
         JIRA_AUTH,
-        {"issue_key": "OPS-1", "body": "Restored."},
+        {"issue_key": "OPS-1", "body": "Restored.", "issue_id": "10042"},
     )
     assert result.ok, result.error
     (sent,) = seen
-    assert sent.url.path == "/rest/api/2/issue/OPS-1/comment"
+    assert sent.url.path == "/rest/api/2/issue/10042/comment"
     assert _body(sent) == {
         "body": "Restored.",
         "properties": [{"key": "sd.public.comment", "value": {"internal": False}}],
@@ -487,12 +678,20 @@ class _Workspaces:
         self.auto_apply = False
         self.workspace = "ws-1"
         self.confirmable = True
+        self.locked = False
+        self.current_run = None
+        self.create_status = 201
         self.seen: list[httpx.Request] = []
 
     def handler(self, request):
         self.seen.append(request)
         path = request.url.path
         if request.method == "GET" and path.endswith("/workspaces/ws-1"):
+            relationships = {"organization": {"data": {"id": self.organization}}}
+            if self.current_run:
+                relationships["current-run"] = {
+                    "data": {"id": self.current_run, "type": "runs"}
+                }
             return httpx.Response(
                 200,
                 json={
@@ -502,14 +701,22 @@ class _Workspaces:
                         "attributes": {
                             "name": "api-prod",
                             "auto-apply": self.auto_apply,
+                            "locked": self.locked,
                         },
-                        "relationships": {
-                            "organization": {"data": {"id": self.organization}}
-                        },
+                        "relationships": relationships,
                     }
                 },
             )
+        if request.method == "GET" and path.endswith("/runs/run-old"):
+            return httpx.Response(
+                200,
+                json={"data": {"id": "run-old", "attributes": {"status": "planning"}}},
+            )
         if request.method == "POST" and path.endswith("/runs"):
+            if self.create_status != 201:
+                return httpx.Response(
+                    self.create_status, json={"errors": [{"status": "404"}]}
+                )
             return httpx.Response(
                 201,
                 json={
@@ -581,11 +788,15 @@ async def test_the_approved_run_is_the_run_the_request_showed_and_its_apply_foll
         factory, org_id, session, gate, tool, {"message": "Roll out the fix"}
     )
     # The workspace the run goes to is named on the approval, also when the
-    # model left it to the connector's default.
+    # model left it to the connector's default, with its organization and
+    # its queue.
     assert stored == {
         "message": "Roll out the fix",
         "workspace_id": "ws-1",
         "workspace_name": "api-prod",
+        "workspace_organization": "acme",
+        "workspace_locked": False,
+        "current_run": "none",
     }
     call = await runtime.call_tool(None, tool, stored)
     assert not call.isError, _result(call)
@@ -600,6 +811,8 @@ async def test_the_approved_run_is_the_run_the_request_showed_and_its_apply_foll
     result = _result(call)["data"]
     assert result["run_id"] == "run-new" and result["workspace_id"] == "ws-1"
     assert result["needs_confirmation"] is True
+    # An apply straight away is expected to be refused: the run plans first.
+    assert "planned and confirmable" in result["next_step"]
 
     # The run it queued is the one a later apply confirms, pinned as before.
     adapter = _ADAPTERS["terraform_cloud"]
@@ -626,7 +839,7 @@ async def test_an_apply_of_a_run_that_moved_workspace_after_the_approval_fails()
 
 @pytest.mark.parametrize(
     ("change", "said"),
-    [("auto_apply", "applies runs automatically"), ("organization", "someone-else")],
+    [("auto_apply", "is not confirmed"), ("organization", "someone-else")],
 )
 async def test_a_workspace_that_would_apply_or_is_outside_the_organization_is_not_asked(
     factory, monkeypatch, change, said
@@ -656,14 +869,72 @@ async def test_a_workspace_that_changed_after_the_approval_gets_no_run(change):
     adapter = _mocked("terraform_cloud", terraform.handler)
     connector = _connector("terraform_cloud", TERRAFORM)
     pinned = await adapter.pin("create_run", connector, AUTH, {})
-    assert pinned.data == {"workspace_id": "ws-1", "workspace_name": "api-prod"}
+    assert pinned.data["workspace_name"] == "api-prod"
     if change == "auto_apply":
         terraform.auto_apply = True
     else:
         terraform.organization = "someone-else"
     result = await adapter.safe_invoke("create_run", connector, AUTH, pinned.data)
-    assert not result.ok and "no run was queued" in result.error
+    assert not result.ok and "no run was queued" in result.error.lower()
     assert terraform.created() == []
+
+
+async def test_the_approval_shows_a_locked_workspace_and_the_run_it_waits_behind(
+    factory, monkeypatch
+):
+    terraform = _Workspaces()
+    terraform.locked = True
+    terraform.current_run = "run-old"
+    org_id, session, runtime, tool, gate = await _session(
+        factory,
+        monkeypatch,
+        "terraform_cloud",
+        TERRAFORM,
+        {"api_key": "fixture-token"},
+        _mocked("terraform_cloud", terraform.handler),
+        "create_run",
+    )
+    stored = await _asked_and_approved(factory, org_id, session, gate, tool, {})
+    # Shown, not refused: the new run waits behind the current one.
+    assert stored["workspace_locked"] is True
+    assert stored["current_run"] == "run-old (planning)"
+    call = await runtime.call_tool(None, tool, stored)
+    assert not call.isError, _result(call)
+    assert len(terraform.created()) == 1
+
+
+async def test_a_run_terraform_refuses_to_queue_names_the_organization_token():
+    terraform = _Workspaces()
+    terraform.create_status = 404
+    adapter = _mocked("terraform_cloud", terraform.handler)
+    connector = _connector("terraform_cloud", TERRAFORM)
+    pinned = await adapter.pin("create_run", connector, AUTH, {})
+    result = await adapter.safe_invoke("create_run", connector, AUTH, pinned.data)
+    assert not result.ok
+    assert "404" in result.error and "organization tokens" in result.error
+
+
+async def test_an_organization_changed_on_the_connector_after_the_approval_gets_no_run():
+    terraform = _Workspaces()
+    adapter = _mocked("terraform_cloud", terraform.handler)
+    connector = _connector("terraform_cloud", TERRAFORM)
+    pinned = await adapter.pin("create_run", connector, AUTH, {})
+    connector.config = {**TERRAFORM, "organization": "other"}
+    result = await adapter.safe_invoke("create_run", connector, AUTH, pinned.data)
+    assert not result.ok and "'other'" in result.error
+    assert terraform.created() == []
+
+
+async def test_a_run_message_over_the_limit_is_refused_before_anyone_is_asked():
+    terraform = _Workspaces()
+    pinned = await _mocked("terraform_cloud", terraform.handler).pin(
+        "create_run",
+        _connector("terraform_cloud", TERRAFORM),
+        AUTH,
+        {"message": "x" * 2_001},
+    )
+    assert not pinned.ok and "2,000" in pinned.error
+    assert terraform.seen == []
 
 
 async def test_a_run_without_the_workspace_read_for_its_approval_is_refused():

@@ -18,6 +18,7 @@ from backend.integrations.base import (
 )
 from backend.integrations.http import (
     api_base,
+    bounded,
     connector_http_client,
     HttpClientFactory,
     default_http_client,
@@ -497,6 +498,9 @@ _INTERNAL_COMMENT = {"key": "sd.public.comment", "value": {"internal": True}}
 # Management request the customer sees it; elsewhere it is an ordinary
 # comment.
 _PUBLIC_COMMENT = {"key": "sd.public.comment", "value": {"internal": False}}
+# Jira's default limit on a comment's text (Cloud cannot change it; Data
+# Center can), checked before anyone is asked.
+_COMMENT_LIMIT = 32_767
 
 
 def _adf(text: str) -> dict[str, Any]:
@@ -686,20 +690,67 @@ class JiraAdapter(IntegrationAdapter):
         )
         return failure or IntegrationResult.success(comment=response.json())
 
-    async def public_comment_issue(self, connector, auth, issue_key: str, body: str):
-        text = required(body, "body")
+    async def public_comment_issue(
+        self,
+        connector,
+        auth,
+        issue_key: str,
+        body: str,
+        issue_id: str | None = None,
+        issue_summary: str | None = None,
+        issue_project: str | None = None,
+    ):
+        text = bounded(required(body, "body"), "body", _COMMENT_LIMIT)
+        _issue_key(issue_key)
+        if not issue_id:
+            return unpinned("jira.public_comment_issue", "issue")
         value = _adf(text) if self._cloud(connector) else text
         response, failure = await self._request(
             connector,
             auth,
             "POST",
-            f"/issue/{_issue_key(issue_key)}/comment",
+            # The issue read for the approval, by its id: a key that has
+            # since moved to another issue cannot retarget the comment.
+            f"/issue/{numeric_id(issue_id, 'issue_id')}/comment",
             # The issue comment route with the property, not the Service
             # Management request route, so that on any other project the
             # comment is an ordinary comment instead of a refusal.
             json={"body": value, "properties": [_PUBLIC_COMMENT]},
         )
         return failure or IntegrationResult.success(comment=response.json())
+
+    async def pin_public_comment_issue(
+        self, connector, auth, issue_key: str, body: str, **_: Any
+    ):
+        """The issue's id, summary and project, read before the approval
+        (M1-195), so the approver sees which request the customer reply
+        goes to. An issue that cannot be read is not put to anyone."""
+        bounded(required(body, "body"), "body", _COMMENT_LIMIT)
+        response, failure = await self._request(
+            connector,
+            auth,
+            "GET",
+            f"/issue/{_issue_key(issue_key)}",
+            params={"fields": "summary,project"},
+        )
+        if failure:
+            return failure
+        issue = response.json()
+        issue = issue if isinstance(issue, dict) else {}
+        fields = issue.get("fields") or {}
+        project = fields.get("project") or {}
+        return IntegrationResult.success(
+            issue_id=numeric_id(issue.get("id"), "issue_id"),
+            issue_summary=str(fields.get("summary") or ""),
+            issue_project=" ".join(
+                part
+                for part in (
+                    str(project.get("key") or ""),
+                    f"({project['name']})" if project.get("name") else "",
+                )
+                if part
+            ),
+        )
 
     async def list_transitions(self, connector, auth, issue_key: str):
         response, failure = await self._request(

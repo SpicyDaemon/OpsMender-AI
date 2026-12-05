@@ -14,6 +14,9 @@ from typing import Any
 
 from dotenv import dotenv_values
 
+# The secret-name rule tool output is masked by, reused for the settings.
+from backend.agent.hygiene import _secret_key
+
 DEFAULT_ENV_FILE = ".env"
 DEFAULT_LOCAL_POSTGRES_URL = (
     "postgresql+asyncpg://opsmender:opsmender@localhost:5432/opsmender"
@@ -788,3 +791,48 @@ class AppConfig:
 
 
 Config = AppConfig
+
+
+MASKED = "[masked]"
+# Settings that hold a secret although their name does not say so: the SAML
+# private key, half of an access key pair, and an MCP server's environment,
+# which is how a server is usually given its credentials.
+_SECRET_SETTINGS = frozenset({"sp_key", "archive_aws_access_key_id", "env"})
+
+
+def mask_url(url: str) -> str:
+    """*url* with its user name, password and query replaced by a marker.
+
+    The scheme, host, port and path stay. The credentials end at the last
+    "@", as a database driver reads a password that holds "@", "/" or "?".
+    """
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        return url
+    if "@" in rest:
+        rest = f"{MASKED}@{rest.rsplit('@', 1)[1]}"
+    path, query, _ = rest.partition("?")
+    return f"{scheme}://{path}" + (f"?{MASKED}" if query else "")
+
+
+def _masked(value: Any, secret: bool) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _masked(item, secret or key in _SECRET_SETTINGS or _secret_key(key))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_masked(item, secret) for item in value]
+    if not isinstance(value, str) or not value:
+        return value
+    return MASKED if secret else mask_url(value)
+
+
+def masked_settings(config: AppConfig) -> dict[str, Any]:
+    """The settings as JSON-ready data, with no secret in them.
+
+    A set setting whose name says it is a secret (hygiene's rule) or that is
+    listed in ``_SECRET_SETTINGS`` reads ``[masked]``; an unset one stays
+    unset. Every URL loses its credentials and query (``mask_url``).
+    """
+    return _masked(dataclasses.asdict(config), False)

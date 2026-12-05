@@ -97,3 +97,11 @@ This setup:
 Behind a reverse proxy, set `FORWARDED_ALLOW_IPS` in `.env` to the proxy's
 address so the app sees each client's real address; sign-in limits count per
 address (see `docs/wiki/auth-guide.md`).
+
+After an upgrade, a browser tab left open on the old version reloads its page
+once when it asks for a script the new version no longer has. The app tells
+browsers to check its pages and route data with the server on every use and
+to keep the files under `/_next/static/`, whose names change with their
+content, for good. A reverse proxy or CDN in front must not cache the pages
+or the `.txt` route data, and may cache `/_next/static/` for as long as it
+likes.

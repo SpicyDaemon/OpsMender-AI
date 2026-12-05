@@ -6,6 +6,7 @@ import type { BotConnectorResponse, RoutingChannel } from "@/lib/types";
 import { useAuth } from "@/context/auth";
 import { notificationPlatformIcon } from "@/lib/brand-icons";
 import { Badge } from "@/components/ui/Badge";
+import { Button } from "@/components/ui/Button";
 import {
   BotConnectorSection,
   ConfigPageSkeleton,
@@ -36,23 +37,49 @@ export function NotificationChannelsPage({ embedded = false }: { embedded?: bool
   );
 }
 
-/** The admin's management view, on the admin-only channel list. */
+/** The admin's management view, on the admin-only channel list. A list that
+ *  could not be loaded says so, with a retry, rather than showing no
+ *  channels. */
 function ManagedChannels() {
-  const [connectors, setConnectors] = useState<BotConnectorResponse[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [connectors, setConnectors] = useState<BotConnectorResponse[] | null>(null);
+  const [loadError, setLoadError] = useState("");
 
   const reload = useCallback(async () => {
-    const r = await listBotConnectors().catch(() => ({ items: [], total: 0 }));
-    setConnectors(r.items);
+    try {
+      const r = await listBotConnectors();
+      setConnectors(r.items);
+      setLoadError("");
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
+    }
   }, []);
 
   useEffect(() => {
-    void Promise.resolve()
-      .then(reload)
-      .finally(() => setLoading(false));
+    void Promise.resolve().then(reload);
   }, [reload]);
 
-  if (loading) return <ConfigPageSkeleton />;
+  if (loadError) {
+    return (
+      <div
+        role="alert"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border-subtle bg-bg-base px-4 py-6 text-sm text-fg-secondary"
+      >
+        <span>Notification channels could not be loaded: {loadError}</span>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => {
+            setLoadError("");
+            setConnectors(null);
+            void reload();
+          }}
+        >
+          Retry
+        </Button>
+      </div>
+    );
+  }
+  if (connectors === null) return <ConfigPageSkeleton />;
   return (
     <BotConnectorSection connectors={connectors} onReload={reload} canEdit />
   );

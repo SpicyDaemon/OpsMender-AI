@@ -18,6 +18,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -72,11 +73,15 @@ class StatuspageAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(
-            connector, auth, "GET", self._path(connector, None, "")
+        page = self._page(connector)
+        _, failure = await probe(
+            "Statuspage",
+            self._request(connector, auth, "GET", self._path(connector, None, "")),
+            expect="id",
+            scope=f"page '{page}'",
         )
         return failure or IntegrationResult.success(
-            detail=f"Status page credentials accepted ({response.status_code})."
+            detail=f"Statuspage accepted the key for page {page}."
         )
 
     async def list_components(self, connector, auth, page_id: str | None = None):

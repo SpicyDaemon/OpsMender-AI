@@ -22,6 +22,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -76,15 +77,38 @@ class JenkinsAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            "/api/json",
-            params={"tree": "mode,nodeDescription"},
+        job = str(connector.config.get("job") or "").strip()
+        if job:
+            # Builds run on the default job: read it (M1-151).
+            _, failure = await probe(
+                "Jenkins",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"{self._job_path(connector, None)}/api/json",
+                    params={"tree": "name"},
+                ),
+                expect="name",
+                scope=f"job '{job}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Jenkins accepted the credentials for job {job}."
+            )
+        _, failure = await probe(
+            "Jenkins",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                "/api/json",
+                params={"tree": "mode,nodeDescription"},
+            ),
+            expect="mode",
         )
         return failure or IntegrationResult.success(
-            detail=f"Jenkins connection accepted ({response.status_code})."
+            detail="Jenkins accepted the credentials. No default job is set, so "
+            "none was checked."
         )
 
     async def get_job(self, connector, auth, job: str | None = None):
@@ -193,9 +217,25 @@ class CircleCIAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/me")
+        slug = str(connector.config.get("project_slug") or "").strip()
+        if slug:
+            # Pipelines run in the default project: read it (M1-151).
+            project = path_segment(slug, "project_slug", allow_slash=True)
+            _, failure = await probe(
+                "CircleCI",
+                self._request(connector, auth, "GET", f"/project/{project}"),
+                expect="slug",
+                scope=f"project '{slug}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"CircleCI accepted the token for project {slug}."
+            )
+        data, failure = await probe(
+            "CircleCI", self._request(connector, auth, "GET", "/me"), expect="id"
+        )
         return failure or IntegrationResult.success(
-            detail=f"CircleCI credentials accepted ({response.status_code})."
+            detail=f"CircleCI accepted the token ({data.get('login') or 'user'}). "
+            "No default project is set, so none was checked."
         )
 
     async def list_pipelines(
@@ -314,11 +354,13 @@ class AzurePipelinesAdapter(IntegrationAdapter):
         return required(project or connector.config.get("project"), "project")
 
     async def _request(self, connector, auth, method, path, **kwargs):
+        headers = self._headers(connector, auth)
+        headers.update(kwargs.pop("headers", {}))
         async with connector_http_client(self._factory()) as client:
             response = await client.request(
                 method,
                 f"{self._base(connector)}{path}",
-                headers=self._headers(connector, auth),
+                headers=headers,
                 **kwargs,
             )
         return (
@@ -332,15 +374,24 @@ class AzurePipelinesAdapter(IntegrationAdapter):
         return f"/{project}/_apis/pipelines{suffix}"
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            self._path(connector, None, ""),
-            params={"api-version": "7.1", "$top": 1},
+        project = self._project(connector)
+        _, failure = await probe(
+            "Azure Pipelines",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                self._path(connector, None, ""),
+                params={"api-version": "7.1", "$top": 1},
+                # Ask for a 401 rather than the sign-in page (203) a token
+                # that is not accepted would otherwise draw (M1-151).
+                headers={"X-TFS-FedAuthRedirect": "Suppress"},
+            ),
+            expect="value",
+            scope=f"project '{project}'",
         )
         return failure or IntegrationResult.success(
-            detail=f"Azure Pipelines connection accepted ({response.status_code})."
+            detail=f"Azure Pipelines accepted the token for project {project}."
         )
 
     async def list_pipelines(

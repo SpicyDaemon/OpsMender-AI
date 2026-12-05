@@ -19,7 +19,24 @@ infrastructure connectors at **Admin → Integrations**.
   the row to delete that key.
 - `base_url` supports self-hosted editions where relevant.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
-  status, timestamp, and the last error.
+  status, timestamp, and the last error. The probe is a read that needs the
+  credential, and it passes only on the provider's own JSON answer: a
+  rejected credential, a page from a proxy or a sign-in screen answering
+  200, and Azure DevOps' sign-in answer (HTTP 203) all fail. When the
+  connector has a default (repository, project, job, team, workspace,
+  namespace, table, page, application, space), **Test** reads that default,
+  so a credential limited to it passes and one that cannot reach it fails
+  with the default named; with no default it reads the account and says
+  none was checked. A rejected credential, a missing permission, a wrong
+  address, an untrusted certificate and an unreachable default each get
+  their own message. Kubernetes needs a token or request headers, and lists
+  one pod of the default namespace; Ansible reads the job templates rather
+  than the ping route, which answers without a credential; Zendesk fails
+  for an end user or the anonymous user; Freshservice reads the ticket
+  list. Custom HTTP probes whatever path you name, so it still passes on
+  any answer below 400.
+- **Test** is the operator's: AI sessions are not given the connection
+  test as a tool, so a session cannot change a connector's health.
 - Disabled connectors are not exposed to incident sessions.
 - Enabled capabilities become internal tools governed by the same Skill Gate,
   safety tier, approval queue, and audit trail as MCP tools. Mutating actions

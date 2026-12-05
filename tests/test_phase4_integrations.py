@@ -127,6 +127,9 @@ async def test_jira_and_confluence_cloud_contracts_use_adf_and_storage():
         path = request.url.path
         if path.endswith("/myself"):
             return httpx.Response(200, json={"displayName": "Admin"})
+        if path.endswith("/project/OPS"):
+            # The connection test reads the default project (M1-151).
+            return httpx.Response(200, json={"id": "1", "key": "OPS"})
         if path.endswith("/issue") and request.method == "POST":
             return httpx.Response(201, json={"id": "10", "key": "OPS-10"})
         if path.endswith("/comment"):
@@ -433,6 +436,11 @@ async def test_linear_graphql_and_notion_document_contracts():
         query = body["query"]
         if "query Viewer" in query:
             return httpx.Response(200, json={"data": {"viewer": {"name": "Admin"}}})
+        if "query Team(" in query:
+            # The connection test reads the default team (M1-151).
+            return httpx.Response(
+                200, json={"data": {"team": {"id": "team-1", "name": "Ops"}}}
+            )
         if "query Issue(" in query:
             return httpx.Response(
                 200,
@@ -513,6 +521,9 @@ async def test_linear_graphql_and_notion_document_contracts():
         path = request.url.path
         if path.endswith("/users/me"):
             return httpx.Response(200, json={"id": "bot"})
+        if path.endswith("/pages/parent-1") and request.method == "GET":
+            # The connection test reads the default parent page (M1-151).
+            return httpx.Response(200, json={"object": "page", "id": "parent-1"})
         if path.endswith("/pages/page-1/markdown"):
             return httpx.Response(200, json={"markdown": "# Runbook"})
         if path.endswith("/pages") and request.method == "POST":

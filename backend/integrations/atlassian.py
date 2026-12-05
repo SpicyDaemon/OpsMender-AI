@@ -25,6 +25,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -173,13 +174,44 @@ class BitbucketAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        if self._edition(connector) == "cloud":
-            path = "/user"
-        else:
-            path = "/application-properties"
-        response, failure = await self._request(connector, auth, "GET", path)
+        cloud = self._edition(connector) == "cloud"
+        if connector.config.get("repo"):
+            # A repository or workspace token cannot read the account, yet it
+            # works on its repository: read the default one (M1-151).
+            scope, repo = self._scope(connector)
+            path = (
+                f"/repositories/{path_segment(scope, 'workspace')}/{path_segment(repo, 'repo')}"
+                if cloud
+                else f"/projects/{path_segment(scope, 'project')}/repos/{path_segment(repo, 'repo')}"
+            )
+            _, failure = await probe(
+                "Bitbucket",
+                self._request(connector, auth, "GET", path),
+                expect="full_name" if cloud else "slug",
+                scope=f"repository '{scope}/{repo}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Bitbucket accepted the credential for repository {scope}/{repo}."
+            )
+        # Data Center's application properties answer without a credential;
+        # its user list does not.
+        request = (
+            self._request(connector, auth, "GET", "/user")
+            if cloud
+            else self._request(connector, auth, "GET", "/users", params={"limit": 1})
+        )
+        _, failure = await probe(
+            "Bitbucket", request, expect="uuid" if cloud else "values"
+        )
+        if failure and "refused this read" in (failure.error or ""):
+            return IntegrationResult.failure(
+                f"{failure.error} If this credential is limited to a repository "
+                "or workspace, set the connector's default repository and test "
+                "again."
+            )
         return failure or IntegrationResult.success(
-            detail=f"Bitbucket connection accepted ({response.status_code})."
+            detail="Bitbucket accepted the credential. No default repository is "
+            "set, so none was checked."
         )
 
     async def get_repository(
@@ -421,9 +453,33 @@ class JiraAdapter(IntegrationAdapter):
         return str(connector.config.get("edition") or "cloud") == "cloud"
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/myself")
+        project = str(connector.config.get("project_key") or "").strip()
+        if project:
+            # Issues are created in the default project: read it (M1-151).
+            _, failure = await probe(
+                "Jira",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/project/{path_segment(project, 'project_key')}",
+                ),
+                expect="key",
+                scope=f"project '{project}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Jira accepted the credentials for project {project}."
+            )
+        data, failure = await probe(
+            "Jira",
+            self._request(connector, auth, "GET", "/myself"),
+            expect=lambda body: (
+                isinstance(body, dict)
+                and any(body.get(key) for key in ("accountId", "name", "key"))
+            ),
+        )
         return failure or IntegrationResult.success(
-            detail=f"Jira credentials accepted ({response.json().get('displayName', 'user')})."
+            detail=f"Jira credentials accepted ({data.get('displayName') or 'user'})."
         )
 
     async def get_issue(self, connector, auth, issue_key: str):
@@ -604,16 +660,14 @@ class ConfluenceAdapter(IntegrationAdapter):
         space_path = (
             f"{collection}/{path_segment(space, 'space_id')}" if space else None
         )
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            collection,
-            params={"limit": 1},
+        _, failure = await probe(
+            "Confluence",
+            self._request(connector, auth, "GET", collection, params={"limit": 1}),
+            expect="results",
         )
         if failure:
             return failure
-        accepted = f"Confluence connection accepted ({response.status_code})."
+        accepted = "Confluence accepted the credentials."
         if space_path is None:
             return IntegrationResult.success(
                 detail=f"{accepted} No default space is set, so none was checked."

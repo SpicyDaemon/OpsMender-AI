@@ -19,6 +19,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -83,9 +84,42 @@ class NotionAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/users/me")
+        # Pages are written under the defaults; Notion shows a page or a data
+        # source only to an integration it is shared with (M1-151).
+        defaults = [
+            (field, route, kind, label)
+            for field, route, kind, label in (
+                ("parent_page_id", "pages", "page", "parent page"),
+                ("data_source_id", "data_sources", "data_source", "data source"),
+            )
+            if connector.config.get(field)
+        ]
+        for field, route, kind, label in defaults:
+            value = str(connector.config[field]).strip()
+            _, failure = await probe(
+                "Notion",
+                self._request(
+                    connector, auth, "GET", f"/{route}/{path_segment(value, field)}"
+                ),
+                expect=lambda body, kind=kind: (
+                    isinstance(body, dict) and body.get("object") == kind
+                ),
+                scope=f"{label} '{value}'",
+            )
+            if failure:
+                return failure
+        if defaults:
+            return IntegrationResult.success(
+                detail="Notion accepted the key, and the defaults are shared with it."
+            )
+        _, failure = await probe(
+            "Notion",
+            self._request(connector, auth, "GET", "/users/me"),
+            expect=lambda body: isinstance(body, dict) and body.get("object") == "user",
+        )
         return failure or IntegrationResult.success(
-            detail=f"Notion credentials accepted ({response.status_code})."
+            detail="Notion accepted the key. No default page or data source is "
+            "set, so none was checked."
         )
 
     async def read_doc(self, connector, auth, page_id: str):

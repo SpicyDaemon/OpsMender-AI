@@ -22,6 +22,7 @@ from backend.integrations.http import (
     response_error,
     untrusted_certificate,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -85,16 +86,44 @@ class TerraformCloudAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        organization = path_segment(self._organization(connector), "organization")
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            f"/organizations/{organization}/workspaces",
-            params={"page[size]": 1},
+        organization = self._organization(connector)
+        workspace = str(connector.config.get("workspace_id") or "").strip()
+        if workspace:
+            # Runs are read and applied in the default workspace: read it
+            # (M1-151).
+            _, failure = await probe(
+                "Terraform Cloud",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/workspaces/{path_segment(workspace, 'workspace_id')}",
+                ),
+                expect=lambda body: (
+                    isinstance(body, dict)
+                    and isinstance(body.get("data"), dict)
+                    and body["data"].get("id") is not None
+                ),
+                scope=f"workspace '{workspace}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Terraform Cloud accepted the token for workspace {workspace}."
+            )
+        _, failure = await probe(
+            "Terraform Cloud",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                f"/organizations/{path_segment(organization, 'organization')}/workspaces",
+                params={"page[size]": 1},
+            ),
+            expect="data",
+            scope=f"organization '{organization}'",
         )
         return failure or IntegrationResult.success(
-            detail=f"Terraform Cloud connection accepted ({response.status_code})."
+            detail=f"Terraform Cloud accepted the token for organization "
+            f"{organization}. No default workspace is set, so none was checked."
         )
 
     async def list_workspaces(self, connector, auth, organization: str | None = None):
@@ -463,9 +492,21 @@ class AnsibleControllerAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/api/v2/ping/")
+        # The ping route answers without a credential; the job templates,
+        # which the connector launches, do not (M1-151).
+        _, failure = await probe(
+            "Ansible Automation Controller",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                "/api/v2/job_templates/",
+                params={"page_size": 1},
+            ),
+            expect="results",
+        )
         return failure or IntegrationResult.success(
-            detail=f"Ansible controller connection accepted ({response.status_code})."
+            detail="Ansible Automation Controller accepted the credential."
         )
 
     async def list_job_templates(

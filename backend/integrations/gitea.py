@@ -21,6 +21,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -98,9 +99,29 @@ class GiteaAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/user")
+        if connector.config.get("repo"):
+            # The default repository proves the token and its reach (M1-151).
+            owner, repo = self._repo(connector)
+            _, failure = await probe(
+                "Gitea",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/repos/{path_segment(owner, 'owner')}/{path_segment(repo, 'repo')}",
+                ),
+                expect="full_name",
+                scope=f"repository '{owner}/{repo}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Gitea accepted the token for repository {owner}/{repo}."
+            )
+        data, failure = await probe(
+            "Gitea", self._request(connector, auth, "GET", "/user"), expect="login"
+        )
         return failure or IntegrationResult.success(
-            detail=f"Gitea credentials accepted ({response.status_code})."
+            detail=f"Gitea accepted the token ({data['login']}). No default "
+            "repository is set, so none was checked."
         )
 
     async def get_repository(

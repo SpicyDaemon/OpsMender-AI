@@ -20,6 +20,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -104,15 +105,52 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            "/_apis/projects",
-            params={"api-version": "7.1", "$top": 1},
+        # Ask for a 401 rather than the sign-in page (203) a token that is
+        # not accepted would otherwise draw (M1-151).
+        suppress = {"X-TFS-FedAuthRedirect": "Suppress"}
+        project = str(connector.config.get("project") or "").strip()
+        repository = str(connector.config.get("repository") or "").strip()
+        if project:
+            # Read the deepest default: it proves the token and its reach.
+            path = f"/_apis/projects/{path_segment(project, 'project')}"
+            scope = f"project '{project}'"
+            if repository:
+                path = (
+                    f"/{path_segment(project, 'project')}/_apis/git/repositories/"
+                    f"{path_segment(repository, 'repository')}"
+                )
+                scope = f"repository '{repository}' of project '{project}'"
+            _, failure = await probe(
+                "Azure DevOps",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    path,
+                    params={"api-version": "7.1"},
+                    headers=suppress,
+                ),
+                expect="id",
+                scope=scope,
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Azure DevOps accepted the token for the {scope}."
+            )
+        _, failure = await probe(
+            "Azure DevOps",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                "/_apis/projects",
+                params={"api-version": "7.1", "$top": 1},
+                headers=suppress,
+            ),
+            expect="value",
         )
         return failure or IntegrationResult.success(
-            detail=f"Azure DevOps connection accepted ({response.status_code})."
+            detail="Azure DevOps accepted the token. No default project is set, "
+            "so none was checked."
         )
 
     async def get_repository(

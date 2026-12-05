@@ -22,6 +22,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -137,12 +138,29 @@ class KubernetesAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/version")
-        if failure:
-            return failure
-        version = response.json().get("gitVersion") or "unknown version"
-        return IntegrationResult.success(
-            detail=f"Kubernetes API accepted credentials ({version})."
+        # The API server's version is readable without a credential, so it
+        # proves nothing: require one and list a pod of the namespace the
+        # connector works in (M1-151).
+        if not self._headers(connector, auth):
+            return IntegrationResult.failure(
+                "Kubernetes needs a credential: a bearer token, or request "
+                "headers that carry one."
+            )
+        namespace = self._namespace(connector, None)
+        _, failure = await probe(
+            "Kubernetes",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                f"/api/v1/namespaces/{_object_name(namespace, 'namespace')}/pods",
+                params={"limit": 1},
+            ),
+            expect="items",
+            scope=f"namespace '{namespace}'",
+        )
+        return failure or IntegrationResult.success(
+            detail=f"Kubernetes accepted the credential for namespace {namespace}."
         )
 
     async def list_pods(

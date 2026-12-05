@@ -56,7 +56,11 @@ def _recording(adapter_class):
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"accountId": "1", "results": []})
+        # Each probe needs the provider's own answer (M1-151): Jira's
+        # account, Confluence's space list, a Bitbucket repository.
+        return httpx.Response(
+            200, json={"accountId": "1", "results": [], "full_name": "acme/svc"}
+        )
 
     adapter = adapter_class(
         http_client_factory=lambda: httpx.AsyncClient(

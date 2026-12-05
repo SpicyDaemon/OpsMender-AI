@@ -108,6 +108,9 @@ async def test_circleci_reads_pipeline_and_job_and_triggers_pipeline():
         path = request.url.raw_path.decode().split("?", 1)[0]
         if path == "/api/v2/me":
             return httpx.Response(200, json={"id": "user-1"})
+        if path.endswith("/project/gh%2Facme%2Fservice"):
+            # The connection test reads the default project (M1-151).
+            return httpx.Response(200, json={"slug": "gh/acme/service"})
         if path.endswith("/project/gh%2Facme%2Fservice/pipeline"):
             if request.method == "GET":
                 return httpx.Response(200, json={"items": [{"id": "p-1"}]})

@@ -90,6 +90,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connector's **Test** now proves the credential and what the connector
+  is set up for. Before, several tests passed with a wrong credential or a
+  page from a proxy: Ansible read a ping route and Kubernetes the server
+  version, both answered without a credential; Kubernetes ran with none;
+  Bitbucket Data Center read properties anyone may read; Zendesk passed for
+  the anonymous user; Gitea, Bitbucket, Azure DevOps, Azure Pipelines,
+  Jenkins, CircleCI, Terraform Cloud, Ansible, ServiceNow, Statuspage,
+  Notion, Google Docs and Confluence with no default space passed on any
+  page answering 200; and GitHub, Gitea, Bitbucket, Azure DevOps, Jira,
+  Jenkins, CircleCI, Terraform Cloud, Linear, Notion and Asana never read
+  their default. Each test now reads a route that needs the credential
+  and passes only on the provider's own JSON answer; with a default set it
+  reads that default (repository, project, job, team, workspace,
+  namespace, table or page), so a credential limited to it passes and one
+  that cannot reach it fails with the default named. Kubernetes needs a
+  token or request headers and lists a pod of its namespace, Ansible reads
+  the job templates, Zendesk needs an agent or an admin, and Freshservice
+  reads the ticket list instead of an agent route nobody confirmed. A
+  rejected credential, a missing permission, a wrong address, an untrusted
+  certificate and an unreachable default each get their own message, and
+  Azure DevOps' sign-in answer (HTTP 203) is a rejected credential. AI
+  sessions are no longer given the connection test as a tool, so only an
+  operator's Test changes a connector's health.
 - The Session Orchestration page no longer prints `None` where a session
   has no value. The Running table's Model column read `None` for a session
   with no saved model config, the Priority column of both tables read

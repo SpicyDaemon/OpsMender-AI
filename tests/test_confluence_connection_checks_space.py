@@ -87,7 +87,7 @@ async def test_the_configured_space_is_verified():
     )
     assert right.ok is True
     assert right.data["detail"] == (
-        "Confluence connection accepted (200). Default space 'INTG1' is readable."
+        "Confluence accepted the credentials. Default space 'INTG1' is readable."
     )
 
 
@@ -141,7 +141,7 @@ async def test_no_default_space_says_none_was_checked():
     )
     assert blank.ok is True
     assert blank.data["detail"] == (
-        "Confluence connection accepted (200). No default space is set, so "
+        "Confluence accepted the credentials. No default space is set, so "
         "none was checked."
     )
     assert len(requests) == 1
@@ -164,12 +164,29 @@ async def test_an_on_premises_space_is_checked_by_its_key():
     assert [r.url.path for r in requests] == ["/rest/api/space", "/rest/api/space/OPS"]
 
 
-@pytest.mark.parametrize("status", [401, 403])
-async def test_wrong_credentials_fail_before_the_space_is_looked_at(status):
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        # M1-151: a rejected credential and a missing permission are told
+        # apart, each with the provider's own words kept.
+        (
+            401,
+            "Confluence rejected the credential (Confluence HTTP 401: "
+            "Unauthorized). Check it, and the username or email where one is "
+            "needed, and save it again.",
+        ),
+        (
+            403,
+            "Confluence refused this read (Confluence HTTP 403: Unauthorized): "
+            "the credential lacks a permission or scope it needs.",
+        ),
+    ],
+)
+async def test_wrong_credentials_fail_before_the_space_is_looked_at(status, message):
     adapter, requests = _adapter({"98765": {"name": "INTG1"}}, account_status=status)
     result = await adapter.safe_invoke(
         "test_connection", _connector(edition="cloud", space_id="98765"), AUTH
     )
     assert result.ok is False
-    assert result.error == f"Confluence HTTP {status}: Unauthorized"
+    assert result.error == message
     assert len(requests) == 1

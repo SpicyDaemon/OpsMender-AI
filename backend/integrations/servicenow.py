@@ -21,6 +21,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -91,15 +92,20 @@ class ServiceNowAdapter(IntegrationAdapter):
 
     async def test_connection(self, connector, auth):
         table = self._table(connector, None)
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            f"/{path_segment(table, 'table')}",
-            params={"sysparm_limit": 1, "sysparm_fields": "sys_id"},
+        _, failure = await probe(
+            "ServiceNow",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                f"/{path_segment(table, 'table')}",
+                params={"sysparm_limit": 1, "sysparm_fields": "sys_id"},
+            ),
+            expect="result",
+            scope=f"table '{table}'",
         )
         return failure or IntegrationResult.success(
-            detail=f"ServiceNow connection accepted ({response.status_code})."
+            detail=f"ServiceNow accepted the credentials for table {table}."
         )
 
     async def get_record(self, connector, auth, sys_id: str, table: str | None = None):

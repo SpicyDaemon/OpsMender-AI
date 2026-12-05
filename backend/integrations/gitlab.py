@@ -20,6 +20,7 @@ from backend.integrations.http import (
     path_parts,
     path_segment,
 )
+from backend.integrations.probe import judge
 from backend.integrations.registry import register_adapter
 
 
@@ -191,7 +192,9 @@ class GitLabAdapter(IntegrationAdapter):
                     "the connector's default project and test again."
                 )
             return failure
-        data = response.json()
+        data, failure = judge("GitLab", response, expect="username")
+        if failure:
+            return failure
         return IntegrationResult.success(
             detail=(
                 "GitLab credentials accepted "

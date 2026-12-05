@@ -13,12 +13,27 @@ never applied to Python's logging system or uvicorn, so the level was always
 effectively INFO regardless of env var, UI, or restart.
 
 ``configure_logging`` is idempotent and safe to call repeatedly.
+
+Every server process also keeps a masked copy of its log in a rotating file
+(``attach_log_file``, M1-182), so ``opsmender doctor`` can show the warnings
+and errors behind a problem without access to the console output.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import logging.handlers
+import os
 import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+# The field masker tool output goes through; reused so a quoted JSON field is
+# masked the same way in the log.
+from backend.agent.hygiene import _REDACTED, _redact_text_fields
 
 VALID_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -121,3 +136,313 @@ def configure_logging(level: str | None) -> str:
         access.addFilter(AccessSecretFilter())
 
     return normalized
+
+
+# ---------------------------------------------------------------------------
+# The log file (M1-182)
+# ---------------------------------------------------------------------------
+
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+LOG_DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # UTC
+LOG_FILE_MAX_BYTES = 5 * 1024 * 1024
+LOG_FILE_BACKUPS = 2
+# How much of one log file the doctor reads: a whole rotated file.
+LOG_READ_BYTES = LOG_FILE_MAX_BYTES
+
+_DEFAULT_LOG_NAME = "opsmender.log"
+
+# SQLAlchemy prints a failed statement's bound values in its error text.
+_SQL_PARAMETERS = re.compile(r"\[parameters: [^\r\n]*")
+# A URL's "user:password@", up to the line's last "@": SQLAlchemy reads a
+# password that holds "@", ":", "/", quotes, spaces or angle brackets, so
+# nothing short of that "@" is safe to keep. A ":" before a port is not one.
+_USERINFO = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9+.\-]*://)[^\s:/@]*:(?!\d+(?:[/?#\s]|$))[^\n]*@"
+)
+# Every URL keeps its scheme and host only: this drops a webhook or bot
+# token in the path and a signed query.
+_URL = re.compile(r"\b([A-Za-z][A-Za-z0-9+.\-]*)://([^\s\"'<>]+)")
+# A value after a name that ends like a secret's: a password, secret, token,
+# API, access or private key, authorization or cookie, any prefix and any
+# length (client_secret=..., PGPASSWORD=..., 'X-Vault-Token': '...').
+_SECRET_NAME = (
+    r"[\w.-]*?(?:pass(?:word|wd)|pwd|secret|token|"
+    r"(?:api|access|private|secret)[_-]?key|authorization|cookie)"
+)
+_KEY_VALUE = re.compile(
+    rf"(?<![\w.-])({_SECRET_NAME})([\"']?[ \t]*[:=][ \t]*)(?!\[redacted)"
+    r"(\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'"
+    r"|(?:(?:bearer|basic|token|digest)[ \t]+)?[^\s\"',;&)\]}]+)",
+    re.I,
+)
+# An unquoted authorization or cookie header value runs to the end of its
+# line (a scheme and its credentials, or several cookies).
+_HEADER_LINE = re.compile(
+    r"(?<![\w.-])((?:proxy-)?authorization|(?:set-)?cookie)"
+    r"([ \t]*[:=][ \t]*)(?![\"'\[])[^\r\n]+",
+    re.I,
+)
+# A bearer token of any length that has a digit (not "the bearer token"),
+# and a Slack app-level token.
+_BEARER = re.compile(r"\b(bearer)[ \t]+(?=\S*\d)(?!\[)[A-Za-z0-9._~+/=-]+", re.I)
+_APP_TOKEN = re.compile(r"\bxapp-[A-Za-z0-9-]{10,}")
+
+
+def _cut_url(match: re.Match[str]) -> str:
+    rest = match[2].rsplit("@", 1)[-1]
+    host = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return f"{match[1]}://{host}" + ("/..." if len(rest) > len(host) else "")
+
+
+def _mask_value(match: re.Match[str]) -> str:
+    value = match[3]
+    quote = value[0] if value[0] in "\"'" else ""
+    return f"{match[1]}{match[2]}{quote}{_REDACTED}{quote}"
+
+
+def redact_log_text(text: str) -> str:
+    """Mask what looks like a credential in log text, best-effort.
+
+    SQL parameters; a URL's user and password, and everything past its
+    host; the access log's intake and query tokens; quoted JSON fields
+    with a secret's name (``hygiene``'s field masker) and the token shapes
+    it knows; authorization and cookie header values; any value after a
+    name that ends like a secret's; bearer and Slack app-level tokens.
+    """
+    text = _SQL_PARAMETERS.sub("[parameters: masked]", text)
+    # No space in the marker: the URL cut below reads up to a space.
+    text = _USERINFO.sub(r"\1[masked]@", text)
+    text = _URL.sub(_cut_url, text)
+    text = redact_access_secrets(text)
+    text = _redact_text_fields(text)[0]
+    text = _HEADER_LINE.sub(rf"\1\2{_REDACTED}", text)
+    text = _KEY_VALUE.sub(_mask_value, text)
+    text = _BEARER.sub(rf"\1 {_REDACTED}", text)
+    return _APP_TOKEN.sub(_REDACTED, text)
+
+
+def log_file_path(
+    setting: str | None,
+    audit_output: str,
+    mode: str = "monolith",
+    role: str = "all",
+) -> Path | None:
+    """Where this process keeps its log: ``OPSMENDER_LOG_FILE`` as given,
+    ``None`` when it is ``off``, else ``opsmender.log`` beside the audit log
+    (``opsmender-<role>.log`` for a distributed role, so roles that share the
+    directory never write or rotate one file)."""
+    value = (setting or "").strip()
+    if value.lower() == "off":
+        return None
+    if value:
+        return Path(value)
+    name = f"opsmender-{role}.log" if mode == "distributed" else _DEFAULT_LOG_NAME
+    return Path(audit_output).parent / name
+
+
+def _owner_only(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
+
+
+# Every control character but tab and line feed.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+class _MaskingFormatter(logging.Formatter):
+    """UTC timestamps; the message and traceback masked (not the time,
+    level and logger name before them, which the code sets), with control
+    characters written as escapes. Every line after the first is indented,
+    so no line of a message can pass for a record of its own."""
+
+    converter = time.gmtime
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = _CONTROL.sub(lambda m: f"\\x{ord(m[0]):02x}", super().format(record))
+        head, sep, rest = text.partition(": ")
+        return (head + sep + redact_log_text(rest)).replace("\n", "\n  ")
+
+
+def _not_access(record: logging.LogRecord) -> bool:
+    # Health probes would fill the file, and the lines carry client addresses.
+    return not record.name.startswith("uvicorn.access")
+
+
+class _LogFileHandler(logging.handlers.RotatingFileHandler):
+    """Creates the file owner-only, and after a failed write (an OSError:
+    disk full, permissions, a rotation that cannot rename) says so once on
+    stderr and stops writing, instead of a "Logging error" traceback for
+    every record. Any other error (a record whose message cannot be
+    formatted) is reported as logging reports it, and the file stays on."""
+
+    failed = False
+
+    def _open(self):
+        return self._builtin_open(
+            self.baseFilename,
+            self.mode,
+            encoding=self.encoding,
+            errors=self.errors,
+            opener=_owner_only,
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not self.failed:
+            super().emit(record)
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        exc = sys.exc_info()[1]
+        if not isinstance(exc, OSError):
+            super().handleError(record)
+            return
+        if self.failed:
+            return
+        self.failed = True
+        sys.stderr.write(
+            f"OpsMender: writing the log file {self.baseFilename} failed "
+            f"({type(exc).__name__}: {exc}); the log stays on the console only.\n"
+        )
+
+
+# Paths this process could not open: not tried, nor warned about, again.
+_UNOPENED: set[str] = set()
+
+
+def _attached_file_handler() -> _LogFileHandler | None:
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, _LogFileHandler):
+            return handler
+    return None
+
+
+def _follow_uvicorn(handler: _LogFileHandler) -> None:
+    """uvicorn's logging setup stops its loggers propagating to root; the
+    handler is on ``uvicorn`` then, and only then, or its records would be
+    written twice."""
+    uvicorn = logging.getLogger("uvicorn")
+    attached = handler in uvicorn.handlers
+    if uvicorn.propagate and attached:
+        uvicorn.removeHandler(handler)
+    elif not uvicorn.propagate and not attached:
+        uvicorn.addHandler(handler)
+
+
+def attach_log_file(path: Path | None) -> Path | None:
+    """Keep a masked copy of the log in *path*, or none for ``None``.
+
+    The handler goes on root and, once uvicorn has stopped its loggers
+    propagating, on ``uvicorn`` too, so startup failures and unhandled errors
+    are in the file; access lines never are. It has no level of its own, so
+    it follows ``configure_logging``. Call it after ``configure_logging``:
+    on a handler-less root that adds the console handler, and again once
+    uvicorn has set up its logging (the lifespan does), for an app built
+    before that. Another call with the same path only follows uvicorn's
+    setup; another path replaces the file. When the file cannot be opened,
+    or a write to it failed, the log stays on the console until the process
+    restarts, with one warning. A directory it creates is owner-only.
+    Returns the path written, or ``None``.
+    """
+    current = _attached_file_handler()
+    target = None if path is None else os.path.abspath(path)
+    if current is not None and current.baseFilename == target:
+        # A file that failed to write stays off until the process restarts.
+        if current.failed:
+            return None
+        _follow_uvicorn(current)
+        return path
+    if current is not None:
+        logging.getLogger().removeHandler(current)
+        logging.getLogger("uvicorn").removeHandler(current)
+        current.close()
+    if path is None or target in _UNOPENED:
+        return None
+
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handler = _LogFileHandler(
+            path,
+            maxBytes=LOG_FILE_MAX_BYTES,
+            backupCount=LOG_FILE_BACKUPS,
+            encoding="utf-8",
+            errors="backslashreplace",
+        )
+    except OSError as exc:
+        _UNOPENED.add(target)
+        logging.getLogger(__name__).warning(
+            "Not keeping a log file at %s (%s: %s); the log stays on the console.",
+            path.absolute(),
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    handler.setFormatter(_MaskingFormatter(LOG_FORMAT, LOG_DATE_FORMAT))
+    handler.addFilter(_not_access)
+    logging.getLogger().addHandler(handler)
+    _follow_uvicorn(handler)
+    return path
+
+
+@dataclasses.dataclass
+class LogEntry:
+    """One record of a log file: its first line parsed, then every line."""
+
+    time: datetime
+    level: str
+    name: str
+    message: str
+    lines: list[str]
+
+
+_RECORD_START = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) "
+    r"(DEBUG|INFO|WARNING|ERROR|CRITICAL) (\S+?): (.*)$"
+)
+
+
+def _read_lines(path: Path, max_bytes: int) -> list[str]:
+    """The complete lines in the last *max_bytes* of *path*."""
+    with open(path, "rb") as handle:
+        start = max(0, handle.seek(0, os.SEEK_END) - max_bytes)
+        handle.seek(max(0, start - 1))
+        data = handle.read()
+    if start:
+        # Drop the line the read started inside (none when the byte before
+        # the window ends a line).
+        data = data[data.find(b"\n") + 1 :] if b"\n" in data else b""
+    text = data.decode("utf-8", "replace")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
+def tail_lines(path: Path, count: int, max_bytes: int | None = None) -> list[str]:
+    """Up to the last *count* lines of *path* (of its last *max_bytes*,
+    ``LOG_READ_BYTES`` by default)."""
+    if count <= 0:
+        return []
+    return _read_lines(path, max_bytes or LOG_READ_BYTES)[-count:]
+
+
+def read_log_records(path: Path, max_bytes: int | None = None) -> list[LogEntry]:
+    """The records in the last *max_bytes* (``LOG_READ_BYTES`` by default)
+    of a log file this module wrote.
+
+    A line that does not start a record (a traceback, a multi-line message)
+    belongs to the record before it; lines before the first record are
+    dropped."""
+    entries: list[LogEntry] = []
+    for line in _read_lines(path, max_bytes or LOG_READ_BYTES):
+        match = _RECORD_START.match(line)
+        when = None
+        if match:
+            try:
+                when = datetime.strptime(match[1], LOG_DATE_FORMAT).replace(
+                    tzinfo=timezone.utc
+                )
+            except ValueError:
+                when = None
+        if when is not None:
+            entries.append(LogEntry(when, match[2], match[3], match[4], [line]))
+        elif entries and line.strip():
+            entries[-1].lines.append(line)
+    return entries

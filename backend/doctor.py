@@ -7,26 +7,53 @@ or ``fail``. The CLI runs the checks in order, prints a one-line glyph
 Checks are intentionally pure - no side effects beyond the connections
 they explicitly make (DB ping, MCP transport probe, file touch). The
 CLI is the only place that prints; the functions return data.
+
+The last check reads the server's log file (M1-182): its warnings and
+errors of the last day come back as the check's evidence.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import pathlib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from backend.api.health import current_revision, migration_head
 from backend.config_loader import (
     AppConfig,
+    AuditConfig,
+    DeploymentConfig,
+    POSTGRESQL_REQUIRED,
     _DEFAULT_JWT_SECRETS,
+    production_problems,
     resolve_deployment_config,
+)
+from backend import logging_config
+from backend.logging_config import (
+    LOG_DATE_FORMAT,
+    LOG_FILE_BACKUPS,
+    LogEntry,
+    log_file_path,
+    read_log_records,
 )
 
 
 Status = str  # "ok" | "warn" | "fail"
+
+DB_TIMEOUT_SECONDS = 10.0
+LOG_WINDOW = timedelta(hours=24)
+LOG_CLOCK_SLACK = timedelta(minutes=5)
+LOG_PROBLEM_LINES = 10
+_PROBLEM_LEVELS = frozenset({"WARNING", "ERROR", "CRITICAL"})
+_ERROR_LEVELS = frozenset({"ERROR", "CRITICAL"})
 
 
 @dataclass
@@ -34,6 +61,8 @@ class CheckResult:
     name: str
     status: Status  # "ok" | "warn" | "fail"
     detail: str
+    # Lines that back the result up, printed after the checks.
+    evidence: list[str] = field(default_factory=list)
 
     @property
     def glyph(self) -> str:
@@ -41,16 +70,103 @@ class CheckResult:
         return {"ok": "[ok]", "warn": "[!!]", "fail": "[XX]"}.get(self.status, "[??]")
 
 
+def describe_error(exc: BaseException) -> str:
+    """The exception's type and the first line of its message."""
+    lines = str(exc).strip().splitlines()
+    return f"{type(exc).__name__}: {lines[0]}" if lines else type(exc).__name__
+
+
+def describe_database(url: str | None) -> str:
+    """The driver, host, port and database of *url*, never its user, password
+    or query. A password with an "@" in it ends up in the host SQLAlchemy
+    reads, so the host starts after its last "@"; a URL that cannot be read
+    is not described at all (``get_engine`` names the error's type)."""
+    if not url:
+        return "the database"
+    try:
+        parsed = make_url(url)
+    except Exception:  # noqa: BLE001 - never echo a URL that did not parse
+        return "the configured database"
+    if parsed.get_backend_name() == "sqlite":
+        return f"{parsed.drivername} {parsed.database or ':memory:'}"
+    host = (parsed.host or "").rsplit("@", 1)[-1]
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    return f"{parsed.drivername} {host}/{parsed.database or ''}"
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def _deployment(config: AppConfig) -> DeploymentConfig:
+    return getattr(config, "deployment", None) or resolve_deployment_config()
+
+
 # ---------------------------------------------------------------------------
 # Individual checks
 # ---------------------------------------------------------------------------
 
 
+def check_configuration(config: AppConfig) -> CheckResult:
+    """Which settings the doctor read. A server started from another
+    directory, host or container may read others."""
+    env_file = pathlib.Path(config.env_file)
+    deployment = _deployment(config)
+    if deployment.mode == "distributed":
+        where = f"{deployment.environment}, distributed, role {deployment.service_role}"
+    else:
+        where = f"{deployment.environment}, {deployment.mode}"
+    if env_file.is_file():
+        source = f"read {env_file.absolute()} and the process environment"
+    else:
+        source = (
+            f"no {env_file.name} file in {env_file.parent.absolute()}; "
+            "read the process environment"
+        )
+    return CheckResult("Configuration", "ok", f"{source} ({where}).")
+
+
+def check_production_settings(
+    config: AppConfig, database_url: str | None
+) -> list[CheckResult]:
+    """The production startup guard's verdict, without starting a server:
+    each refusal fails and each warning warns. On SQLite the refusal of a
+    database that is not PostgreSQL is a warning instead."""
+    name = "Production settings"
+    if _deployment(config).environment == "development":
+        return [
+            CheckResult(
+                name,
+                "ok",
+                "development environment; the startup guard applies in "
+                "production only.",
+            )
+        ]
+    sqlite = (database_url or config.db.url or "").startswith("sqlite")
+    refusals, warnings = production_problems(config)
+    results = [
+        CheckResult(
+            name,
+            "warn",
+            "SQLite is for evaluation only. `opsmender serve` runs it in "
+            "development, and a production server started another way "
+            "refuses it. Set OPSMENDER_DATABASE_URL to PostgreSQL.",
+        )
+        if sqlite and refusal == POSTGRESQL_REQUIRED
+        else CheckResult(name, "fail", refusal)
+        for refusal in refusals
+    ]
+    results.extend(CheckResult(name, "warn", warning) for warning in warnings)
+    return results or [
+        CheckResult(name, "ok", "the startup guard accepts this configuration.")
+    ]
+
+
 def check_jwt_secret(config: AppConfig) -> CheckResult:
     """Verify the JWT secret is not a placeholder and is reasonably long."""
     secret = (config.auth.jwt_secret or "").strip()
-    deployment = getattr(config, "deployment", None) or resolve_deployment_config()
-    is_dev = deployment.environment == "development"
+    is_dev = _deployment(config).environment == "development"
 
     if secret in _DEFAULT_JWT_SECRETS:
         if is_dev:
@@ -61,15 +177,16 @@ def check_jwt_secret(config: AppConfig) -> CheckResult:
             )
         return CheckResult(
             "JWT secret",
-            "fail",
-            "OPSMENDER_JWT_SECRET is the default placeholder. Generate one "
-            "via `openssl rand -hex 32` before deploying.",
+            "warn",
+            "Still the default placeholder, which the server refuses in "
+            "production (see Production settings).",
         )
     if len(secret) < 32 and not is_dev:
         return CheckResult(
             "JWT secret",
             "warn",
-            f"OPSMENDER_JWT_SECRET is only {len(secret)} chars. Recommended ≥ 32.",
+            f"OPSMENDER_JWT_SECRET is only {len(secret)} chars. "
+            "Recommended at least 32.",
         )
     return CheckResult("JWT secret", "ok", f"{len(secret)}-char secret set.")
 
@@ -111,20 +228,74 @@ def check_audit_log(config: AppConfig) -> CheckResult:
     return CheckResult("Audit log", "ok", f"{target} writeable.")
 
 
-async def check_database(factory: async_sessionmaker | None) -> CheckResult:
-    """Open a session and run a trivial SELECT to confirm reachability."""
+async def _select_one(factory: async_sessionmaker) -> None:
+    async with factory() as session:
+        await session.execute(text("SELECT 1"))
+
+
+async def check_database(
+    factory: async_sessionmaker | None,
+    *,
+    target: str | None = None,
+    error: BaseException | None = None,
+    timeout: float = DB_TIMEOUT_SECONDS,
+) -> CheckResult:
+    """Run SELECT 1 on *target* (``describe_database``), within *timeout*.
+
+    *error* is why no connection could be set up, when *factory* is None.
+    """
+    where = target or "the database"
     if factory is None:
-        return CheckResult(
-            "Database",
-            "fail",
-            "No DATABASE_URL resolved, so it can't connect.",
-        )
+        if error is not None:
+            return CheckResult(
+                "Database",
+                "fail",
+                f"could not set up a connection to {where}: {describe_error(error)}",
+            )
+        return CheckResult("Database", "fail", "No database connection was set up.")
     try:
-        async with factory() as session:
-            await session.execute(text("SELECT 1"))
-        return CheckResult("Database", "ok", "SELECT 1 succeeded.")
+        await asyncio.wait_for(_select_one(factory), timeout)
+    except TimeoutError:
+        return CheckResult(
+            "Database", "fail", f"{where} did not answer within {timeout:g} seconds."
+        )
     except Exception as exc:  # noqa: BLE001
-        return CheckResult("Database", "fail", f"Connection failed: {exc}")
+        return CheckResult(
+            "Database", "fail", f"{where} did not answer: {describe_error(exc)}"
+        )
+    return CheckResult("Database", "ok", f"SELECT 1 succeeded on {where}.")
+
+
+async def check_schema_revision(factory: async_sessionmaker) -> CheckResult:
+    """The schema must be at this build's newest migration, as the readiness
+    probe requires."""
+    name = "Database schema"
+    how = (
+        "`opsmender serve` and the container apply migrations at start; a "
+        "failed upgrade prints its error to the server's console output."
+    )
+    try:
+        head = migration_head()
+        async with factory() as session:
+            connection = await session.connection()
+            revision = await connection.run_sync(current_revision)
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(
+            name, "fail", f"could not read the revision: {describe_error(exc)}"
+        )
+    if revision is None:
+        return CheckResult(
+            name,
+            "fail",
+            f"no migration revision recorded; this build's newest is {head}. {how}",
+        )
+    if revision != head:
+        return CheckResult(
+            name,
+            "fail",
+            f"at {revision}, but this build's newest migration is {head}. {how}",
+        )
+    return CheckResult(name, "ok", f"at {head}, the newest migration in this build.")
 
 
 async def _probe_mcp_server(server_cfg) -> tuple[bool, str]:
@@ -136,7 +307,7 @@ async def _probe_mcp_server(server_cfg) -> tuple[bool, str]:
             tools = await list_tools(session)
             return True, f"{len(tools)} tool(s) reachable."
     except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+        return False, describe_error(exc)
 
 
 async def check_mcp_servers(factory: async_sessionmaker | None) -> list[CheckResult]:
@@ -161,12 +332,20 @@ async def check_mcp_servers(factory: async_sessionmaker | None) -> list[CheckRes
                 ).scalar_one_or_none()
         except Exception as exc:  # noqa: BLE001
             return [
-                CheckResult("MCP servers", "fail", f"Workspace lookup failed: {exc}")
+                CheckResult(
+                    "MCP servers",
+                    "fail",
+                    f"Workspace lookup failed: {describe_error(exc)}",
+                )
             ]
     try:
         servers = await pool.list_servers(org_id, active_only=True)
     except Exception as exc:  # noqa: BLE001
-        return [CheckResult("MCP servers", "fail", f"Pool query failed: {exc}")]
+        return [
+            CheckResult(
+                "MCP servers", "fail", f"Pool query failed: {describe_error(exc)}"
+            )
+        ]
 
     if not servers:
         integrations = []
@@ -262,7 +441,9 @@ async def check_tool_source_overlaps(
                 if overlaps:
                     findings.append((service.name, overlaps))
     except Exception as exc:  # noqa: BLE001 - advisory check never fails the run
-        return [CheckResult(name, "warn", f"Overlap check skipped: {exc}")]
+        return [
+            CheckResult(name, "warn", f"Overlap check skipped: {describe_error(exc)}")
+        ]
 
     if not findings:
         return [
@@ -303,7 +484,9 @@ async def check_paging_chain_age(
             )
             stale = (await session.execute(stmt)).scalars().all()
     except Exception as exc:  # noqa: BLE001
-        return CheckResult("Paging chains", "fail", f"Query failed: {exc}")
+        return CheckResult(
+            "Paging chains", "fail", f"Query failed: {describe_error(exc)}"
+        )
 
     if not stale:
         return CheckResult("Paging chains", "ok", "No long-running chains.")
@@ -357,7 +540,11 @@ async def check_slack_socket_mode(
                 except ValueError:
                     states[c.id] = {}
     except Exception as exc:  # noqa: BLE001
-        return [CheckResult("Slack Socket Mode", "fail", f"Query failed: {exc}")]
+        return [
+            CheckResult(
+                "Slack Socket Mode", "fail", f"Query failed: {describe_error(exc)}"
+            )
+        ]
 
     results: list[CheckResult] = []
     now = datetime.now(timezone.utc)
@@ -457,24 +644,210 @@ async def check_slack_socket_mode(
 
 
 # ---------------------------------------------------------------------------
+# The server's log file (M1-182)
+# ---------------------------------------------------------------------------
+
+
+def log_files(
+    config: AppConfig | None, env: Mapping[str, str] | None = None
+) -> tuple[pathlib.Path | None, list[pathlib.Path]]:
+    """The server's log file for *config* (``None`` when it is off) and the
+    files to read: that one, or with the default name every
+    ``opsmender*.log`` beside it, so one role's doctor sees the others'.
+
+    Without a configuration (it could not be loaded) the settings come from
+    *env*: the env file the loader read under the process environment, or
+    the process environment alone."""
+    if config is not None:
+        deployment = _deployment(config)
+        setting, audit_output = config.app.log_file, config.audit.output
+    else:
+        env = os.environ if env is None else env
+        try:
+            deployment = resolve_deployment_config(env)
+        except ValueError:
+            deployment = DeploymentConfig()
+        setting = env.get("OPSMENDER_LOG_FILE")
+        audit_output = env.get("OPSMENDER_AUDIT_LOG") or AuditConfig().output
+    path = log_file_path(
+        setting, audit_output, deployment.mode, deployment.service_role
+    )
+    if path is None:
+        return None, []
+    if (setting or "").strip():
+        return path, [path] if path.is_file() else []
+    return path, sorted(p for p in path.parent.glob("opsmender*.log") if p.is_file())
+
+
+def _with_copies(file: pathlib.Path) -> list[pathlib.Path]:
+    """The rotated copies of *file* that exist, oldest first, then *file*."""
+    copies = [
+        file.with_name(f"{file.name}.{n}") for n in range(LOG_FILE_BACKUPS, 0, -1)
+    ]
+    return [copy for copy in copies if copy.is_file()] + [file]
+
+
+def _recent(entries: list[LogEntry], now: datetime) -> list[LogEntry]:
+    # A clock a little ahead (another container's) still counts; a stamp
+    # further in the future (forged, or a wrong clock) never does.
+    return [
+        e
+        for e in entries
+        if e.level in _PROBLEM_LEVELS and -LOG_CLOCK_SLACK <= now - e.time <= LOG_WINDOW
+    ]
+
+
+def recent_problems(
+    entries: list[LogEntry],
+    *,
+    now: datetime | None = None,
+    limit: int = LOG_PROBLEM_LINES,
+) -> list[str]:
+    """The warnings and errors of the last day, newest last. A repeated
+    message (same level, logger and first line) is one line with its count
+    and first time; a record with more lines also shows its last, the
+    exception of a traceback. At most *limit* messages."""
+    now = now or datetime.now(timezone.utc)
+    groups: dict[tuple[str, str, str], list[LogEntry]] = {}
+    for entry in sorted(_recent(entries, now), key=lambda e: e.time):
+        groups.setdefault((entry.level, entry.name, entry.message), []).append(entry)
+    lines: list[str] = []
+    for group in sorted(groups.values(), key=lambda g: g[-1].time)[-limit:]:
+        first, last = group[0], group[-1]
+        line = last.lines[0]
+        if len(group) > 1:
+            line += (
+                f" ({len(group)} times since {first.time.strftime(LOG_DATE_FORMAT)})"
+            )
+        lines.append(line)
+        if len(last.lines) > 1:
+            lines.append("    " + last.lines[-1].strip())
+    return lines
+
+
+def check_application_log(
+    config: AppConfig | None,
+    *,
+    now: datetime | None = None,
+    env: Mapping[str, str] | None = None,
+) -> CheckResult:
+    """Warn when the server logged an error in the last day; never fail.
+    The warnings and errors themselves are the result's evidence. Each file
+    is read with its rotated copies; a file too large to read whole is read
+    from its end, and the window is then said to start where its records
+    begin."""
+    name = "Application log"
+    path, files = log_files(config, env)
+    if path is None:
+        return CheckResult(
+            name,
+            "ok",
+            "OPSMENDER_LOG_FILE is off, so the server logs to its console only.",
+        )
+    if not files:
+        return CheckResult(
+            name,
+            "warn",
+            f"{path.absolute()} does not exist. The server writes it when it "
+            "starts, unless it cannot create it there (it then says so on its "
+            "console); OPSMENDER_LOG_FILE moves it.",
+        )
+    entries: list[LogEntry] = []
+    since: datetime | None = None
+    for part in (part for file in files for part in _with_copies(file)):
+        try:
+            records = read_log_records(part)
+            cut = part.stat().st_size > logging_config.LOG_READ_BYTES
+        except OSError as exc:
+            return CheckResult(
+                name,
+                "warn",
+                f"{part.absolute()} could not be read: {describe_error(exc)}",
+            )
+        if cut and records:
+            since = max(since or records[0].time, records[0].time)
+        entries.extend(records)
+    where = ", ".join(str(file.absolute()) for file in files)
+    if not entries:
+        return CheckResult(name, "ok", f"{where} has no records yet.")
+    entries.sort(key=lambda e: e.time)
+    now = now or datetime.now(timezone.utc)
+    window = "in the last 24 hours"
+    if since is not None and since > now - LOG_WINDOW:
+        window = (
+            f"since {since.strftime(LOG_DATE_FORMAT)}, where the records read begin"
+        )
+    recent = _recent(entries, now)
+    errors = sum(e.level in _ERROR_LEVELS for e in recent)
+    warnings = _count(len(recent) - errors, "warning")
+    evidence = recent_problems(entries, now=now)
+    if errors:
+        distinct = len({(e.level, e.name, e.message) for e in recent})
+        return CheckResult(
+            name,
+            "warn",
+            f"{_count(errors, 'error')} and {warnings} {window} "
+            f"({_count(distinct, 'distinct message')}) in {where}.",
+            evidence,
+        )
+    last = f"last line at {entries[-1].time.strftime(LOG_DATE_FORMAT)}"
+    if recent:
+        return CheckResult(
+            name,
+            "ok",
+            f"{where}, {last}; {warnings} and no errors {window}.",
+            evidence,
+        )
+    return CheckResult(name, "ok", f"{where}, {last}; no warnings or errors {window}.")
+
+
+# ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
 
 
 async def run_all_checks(
-    config: AppConfig, factory: async_sessionmaker | None
+    config: AppConfig,
+    factory: async_sessionmaker | None,
+    *,
+    database_url: str | None = None,
+    engine_error: BaseException | None = None,
+    db_timeout: float = DB_TIMEOUT_SECONDS,
 ) -> list[CheckResult]:
-    """Run every check in display order."""
-    results: list[CheckResult] = [
-        check_jwt_secret(config),
-        check_frontend_static(config),
-        check_audit_log(config),
-        await check_database(factory),
-    ]
-    results.extend(await check_mcp_servers(factory))
-    results.extend(await check_tool_source_overlaps(factory))
-    results.append(await check_paging_chain_age(factory))
-    results.extend(await check_slack_socket_mode(factory))
+    """Run every check in display order. When the database check fails, the
+    checks that read the database are skipped in one line."""
+    results: list[CheckResult] = [check_configuration(config)]
+    results.extend(check_production_settings(config, database_url))
+    results.extend(
+        [
+            check_jwt_secret(config),
+            check_frontend_static(config),
+            check_audit_log(config),
+        ]
+    )
+    database = await check_database(
+        factory,
+        target=describe_database(database_url),
+        error=engine_error,
+        timeout=db_timeout,
+    )
+    results.append(database)
+    if database.status == "ok":
+        results.append(await check_schema_revision(factory))
+        results.extend(await check_mcp_servers(factory))
+        results.extend(await check_tool_source_overlaps(factory))
+        results.append(await check_paging_chain_age(factory))
+        results.extend(await check_slack_socket_mode(factory))
+    else:
+        results.append(
+            CheckResult(
+                "Database checks",
+                "warn",
+                "skipped (schema, MCP servers, tool sources, paging chains, "
+                "Slack Socket Mode) because the database check failed.",
+            )
+        )
+    results.append(check_application_log(config))
     return results
 
 

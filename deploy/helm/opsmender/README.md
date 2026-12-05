@@ -101,7 +101,7 @@ trusted.
 | `service.port` | Service port | `8000` |
 | `ingress.enabled` | Create Ingress | `false` |
 | `ingress.trustedProxies` | Sets `FORWARDED_ALLOW_IPS` when ingress is enabled | `"*"` |
-| `persistence.enabled` | PVC for `/app/logs` (audit JSONL fallback) | `true` |
+| `persistence.enabled` | PVC for `/app/logs` (application log and audit JSONL) | `true` |
 | `persistence.size` | Logs PVC size | `5Gi` |
 | `postgresql.enabled` | Deploy Bitnami Postgres subchart | `true` |
 | `externalDatabase.url` | Async SQLAlchemy URL when subchart disabled | `""` |

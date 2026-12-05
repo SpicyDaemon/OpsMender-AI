@@ -12,6 +12,7 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -20,8 +21,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.api.health import readiness_status
-from backend.config_loader import AppConfig, check_production_safety
-from backend.logging_config import configure_logging
+from backend.config_loader import (
+    AppConfig,
+    InsecureProductionConfigError,
+    check_production_safety,
+)
+from backend.logging_config import attach_log_file, configure_logging, log_file_path
 from backend.api.deps import set_app_config, set_mcp_pool, set_session_factory
 from backend.db.engine import get_engine, get_session_factory, resolve_database_url
 from backend.mcp.mcp_json import MCPJSONSyncer
@@ -46,6 +51,17 @@ def _workflow_concurrency_from_env(default: int = 1) -> int:
         return default
 
 
+def _attach_log_file(config: AppConfig) -> None:
+    attach_log_file(
+        log_file_path(
+            config.app.log_file,
+            config.audit.output,
+            config.deployment.mode,
+            config.deployment.service_role,
+        )
+    )
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     """Startup / shutdown lifecycle.
@@ -58,6 +74,9 @@ async def _lifespan(app: FastAPI):
     - Dispose the engine and connection pool
     """
     config: AppConfig = app.state.config
+    # An app built before uvicorn set up its logging (scripts/dev_server.py)
+    # puts uvicorn's own loggers on the log file now (M1-182).
+    _attach_log_file(config)
     database_url = resolve_database_url(config.db)
 
     engine = get_engine(database_url)
@@ -316,12 +335,19 @@ async def _lifespan(app: FastAPI):
 def create_app(config: AppConfig | None = None) -> FastAPI:
     """Build and return the fully-configured FastAPI application."""
     config = config or AppConfig.load()
-    check_production_safety(config)
 
     # Apply the env-var / .env log level immediately (process-global). The
     # lifespan startup re-applies any persisted dashboard override on top of
-    # this once the DB is reachable.
+    # this once the DB is reachable. The log file goes on after the console
+    # handler, and both before the production guard, so a refused start is
+    # in the file too (M1-182).
     configure_logging(config.app.log_level)
+    _attach_log_file(config)
+    try:
+        check_production_safety(config)
+    except InsecureProductionConfigError as exc:
+        logging.getLogger(__name__).error("Startup refused: %s", exc)
+        raise
 
     # Interactive API docs (/docs, /redoc, /openapi.json) enumerate the full
     # attack surface, so they are disabled by default in production. Operators

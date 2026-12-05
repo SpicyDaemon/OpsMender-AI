@@ -19,6 +19,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 _SCOPES = (
@@ -60,15 +61,19 @@ class GoogleDocsAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            "https://www.googleapis.com/drive/v3/about",
-            params={"fields": "user"},
+        _, failure = await probe(
+            "Google Drive",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                "https://www.googleapis.com/drive/v3/about",
+                params={"fields": "user"},
+            ),
+            expect="user",
         )
         return failure or IntegrationResult.success(
-            detail=f"Google Drive credentials accepted ({response.status_code})."
+            detail="Google Drive accepted the credentials."
         )
 
     async def read_doc(self, connector, auth, document_id: str):

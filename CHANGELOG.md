@@ -90,6 +90,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connector's **Test** now proves the credential and what the connector
+  is set up for. Before, on test doubles of each provider, several tests
+  passed with a wrong credential or a page from a proxy: Ansible read a
+  ping route and Kubernetes the server version, both answered without a
+  credential; Kubernetes ran with none; Bitbucket Data Center read
+  properties anyone may read; Zendesk passed for the anonymous user;
+  Confluence listed spaces a wrong credential may list as an anonymous
+  caller; Gitea, Bitbucket, Azure DevOps, Azure Pipelines, Jenkins,
+  CircleCI, Terraform Cloud, Ansible, ServiceNow, Statuspage, Notion,
+  Google Docs and Confluence with no default space passed on any page
+  answering 200; and GitHub, Gitea, Bitbucket, Azure DevOps, Jira,
+  Jenkins, CircleCI, Terraform Cloud, Linear, Notion and Asana never read
+  their default. Every kind but Custom HTTP now passes only on the
+  provider's own JSON answer to a read that needs the credential. Where a
+  provider may serve a wrong credential as an anonymous caller (Jira
+  does), the test first reads a route about the caller (the account, the
+  current user, the connection data, the page list) and fails on a
+  refusal or an anonymous answer; ServiceNow instead fails a table read
+  marked `X-Is-Logged-In: false`. A credential granted only what the
+  connector's calls need may be refused that route: a 403, Atlassian's
+  "scope does not match", or on Azure DevOps any 401 or 403, is then left
+  to the default's read, which must succeed (on Azure DevOps the project
+  must also be private, since a public one answers anyone), and with no
+  default set it is reported as a missing scope, not a wrong credential.
+  The test reads only the default where the provider is known or believed
+  to refuse a wrong credential with 401 even on a public default (GitHub,
+  GitLab, Jenkins, Kubernetes, Terraform Cloud). With a default set it then
+  reads that default (repository, project, job, team, workspace,
+  namespace, table or page), so a credential that cannot reach it fails
+  with the default named. Kubernetes needs a token or request headers and
+  lists a pod of its namespace, Ansible reads the job templates, Zendesk
+  needs an agent or an admin, and Freshservice reads the ticket list
+  instead of an agent route nobody confirmed. A rejected credential, a
+  missing permission, a rate limit, a wrong address, an untrusted
+  certificate and an unreachable default each get their own message;
+  Azure DevOps' sign-in answer (HTTP 203) and a GraphQL authentication
+  error are rejected credentials. Custom HTTP still passes on any answer
+  below 400 from the path you name, and Argo CD keeps its own test. AI
+  sessions are no longer given the connection test as a tool, so only an
+  operator's Test changes a connector's health.
 - An open dashboard keeps working after OpsMender is upgraded. A browser
   that had used the previous version could show "Something went wrong"
   with a `ChunkLoadError` when it next opened a page, and a second load

@@ -19,7 +19,41 @@ infrastructure connectors at **Admin → Integrations**.
   the row to delete that key.
 - `base_url` supports self-hosted editions where relevant.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
-  status, timestamp, and the last error.
+  status, timestamp, and the last error. The probe is a read that needs the
+  credential, and it passes only on the provider's own JSON answer: a
+  rejected credential, a page from a proxy or a sign-in screen answering
+  200, and Azure DevOps' sign-in answer (HTTP 203) all fail. Some providers
+  serve a wrong credential as an anonymous caller, who may read a public
+  repository or project, so **Test** first reads a route about the caller
+  (the account, the current user, Azure DevOps' connection data) and fails
+  on a refusal or an anonymous answer; ServiceNow instead fails a table
+  read that says the caller is not signed in. A credential granted only the
+  scopes the connector's calls need (for example a Confluence token with
+  page and space scopes, or an Asana grant without the user scope) may be
+  refused that route; with a default set, **Test** then passes if the
+  default's read succeeds, and with none it says the credential lacks a
+  scope rather than calling it wrong. An Azure DevOps token refused the
+  connection data passes only on a private project: a public project
+  answers anyone, so its read proves nothing.
+  GitHub, GitLab, Jenkins, Kubernetes and Terraform Cloud refuse a wrong
+  credential everywhere, so there it reads only the default (for Jenkins
+  this is not confirmed). When the connector has a default (repository,
+  project, job, team, workspace, namespace, table, page, application,
+  space), **Test** reads that default, so a credential that cannot reach it
+  fails with the default named; with no default it says none was checked.
+  A Bitbucket token limited to a repository may be refused the account: it
+  passes on a private repository, and on a public one it cannot be told
+  from a wrong credential. A rejected credential, a missing permission, a
+  rate limit, a wrong address, an untrusted certificate and an unreachable
+  default each get their own message. Kubernetes needs a token or request
+  headers, and lists one pod of the namespace (`default` when none is set);
+  Ansible reads the job templates rather
+  than the ping route, which answers without a credential; Zendesk fails
+  for an end user or the anonymous user; Freshservice reads the ticket
+  list. Custom HTTP probes whatever path you name, so it still passes on
+  any answer below 400.
+- **Test** is the operator's: AI sessions are not given the connection
+  test as a tool, so a session cannot change a connector's health.
 - Disabled connectors are not exposed to incident sessions.
 - Enabled capabilities become internal tools governed by the same Skill Gate,
   safety tier, approval queue, and audit trail as MCP tools. Mutating actions

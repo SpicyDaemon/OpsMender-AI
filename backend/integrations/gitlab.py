@@ -19,7 +19,9 @@ from backend.integrations.http import (
     default_http_client,
     path_parts,
     path_segment,
+    status_text,
 )
+from backend.integrations.probe import judge, refusal
 from backend.integrations.registry import register_adapter
 
 
@@ -123,7 +125,7 @@ class GitLabAdapter(IntegrationAdapter):
             )
         except ValueError:
             detail = None
-        return f"GitLab HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        return status_text("GitLab", response) + (f": {detail}" if detail else "")
 
     async def _request(
         self,
@@ -183,6 +185,8 @@ class GitLabAdapter(IntegrationAdapter):
         response, failure = await self._request(connector, auth, "GET", "/user")
         if failure:
             reason = (failure.error or "").rstrip(". ")
+            if "(rate limited)" in reason:
+                return refusal("GitLab", failure)
             if reason.startswith("GitLab HTTP 403"):
                 # The token may be account-wide and lack a scope, or limited
                 # to a project: only the second is cured by a default project.
@@ -191,7 +195,9 @@ class GitLabAdapter(IntegrationAdapter):
                     "the connector's default project and test again."
                 )
             return failure
-        data = response.json()
+        data, failure = judge("GitLab", response, expect="username")
+        if failure:
+            return failure
         return IntegrationResult.success(
             detail=(
                 "GitLab credentials accepted "

@@ -55,7 +55,8 @@ def _connector(kind, config=None, base_url="https://vendor.example.test"):
         id=uuid.uuid4(),
         kind=kind,
         name=kind,
-        base_url=base_url,
+        # A kind that takes no address uses the provider's own (M1-157).
+        base_url=base_url if KINDS[kind].supports_base_url else None,
         auth_type=KINDS[kind].auth_types[0],
         config=config or {},
         is_enabled=True,

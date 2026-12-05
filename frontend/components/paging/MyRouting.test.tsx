@@ -4,14 +4,14 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 // Mock the API surface used by the My Routing panel.
 const getMyNotificationPreferences = vi.fn();
 const getChannelAvailability = vi.fn();
-const listBotConnectors = vi.fn();
+const listRoutingChannels = vi.fn();
 const updateMyNotificationPreferences = vi.fn();
 const testMyNotificationPreferences = vi.fn();
 
 vi.mock("@/lib/api", () => ({
   getMyNotificationPreferences: () => getMyNotificationPreferences(),
   getChannelAvailability: () => getChannelAvailability(),
-  listBotConnectors: () => listBotConnectors(),
+  listRoutingChannels: () => listRoutingChannels(),
   updateMyNotificationPreferences: (body: unknown) =>
     updateMyNotificationPreferences(body),
   testMyNotificationPreferences: () => testMyNotificationPreferences(),
@@ -62,7 +62,7 @@ beforeEach(() => {
   mockUser.phone = "+14155550100";
   getMyNotificationPreferences.mockResolvedValue(basePref);
   getChannelAvailability.mockResolvedValue({ sms: false, voice: false });
-  listBotConnectors.mockResolvedValue({ items: CONNECTORS, total: CONNECTORS.length });
+  listRoutingChannels.mockResolvedValue({ items: CONNECTORS, total: CONNECTORS.length });
   updateMyNotificationPreferences.mockResolvedValue(basePref);
   testMyNotificationPreferences.mockResolvedValue({ results: [], tested: 0 });
 });
@@ -143,7 +143,7 @@ describe("NotificationPreferencesPanel (My Routing, staged)", () => {
   });
 
   it("shows the empty channel state + CTA when no channels are configured", async () => {
-    listBotConnectors.mockResolvedValue({ items: [], total: 0 });
+    listRoutingChannels.mockResolvedValue({ items: [], total: 0 });
     const onGoToChannels = vi.fn();
     render(<NotificationPreferencesPanel onGoToChannels={onGoToChannels} />);
     expect(

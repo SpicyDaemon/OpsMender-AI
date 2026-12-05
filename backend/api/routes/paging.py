@@ -84,6 +84,7 @@ from backend.api.schemas import (
 )
 from backend.db.models import User
 from backend.db.repos import (
+    BotConnectorRepo,
     EscalationChainRepo,
     EscalationStepRepo,
     IncidentRepo,
@@ -108,7 +109,11 @@ from backend.integrations.overlap import (
 )
 from backend.paging.on_call import on_call_at
 from backend.paging.on_call_context import load_on_call_context
-from backend.paging.routing import TEAMS_CHANNEL_KEYS, TEAMS_SKIP_REASON
+from backend.paging.routing import (
+    LEGACY_CHANNEL_KEYS,
+    TEAMS_CHANNEL_KEYS,
+    TEAMS_SKIP_REASON,
+)
 
 
 router = APIRouter(tags=["paging"])
@@ -2007,6 +2012,42 @@ async def get_my_notification_preferences(
     return UserNotificationPrefResponse.model_validate(pref)
 
 
+def _routed_channel_ids(routing: dict | None) -> set[str]:
+    """The channel of every P0 to P3 stage, in either saved shape."""
+    ids: set[str] = set()
+    for key, stages in (routing or {}).items():
+        if key == "in_app" or not isinstance(stages, list):
+            continue
+        for stage in stages:
+            ids.add(stage if isinstance(stage, str) else stage.get("channel_id"))
+    return ids
+
+
+async def _refuse_unroutable_channels(
+    db: AsyncSession, org_id: uuid.UUID, routing: dict, saved: dict | None
+) -> None:
+    """A new stage names a delivery key or an enabled chat channel of this
+    workspace. A channel already saved may stay: one disabled or removed since
+    is skipped when paging and never blocks saving the rest."""
+    new = _routed_channel_ids(routing) - _routed_channel_ids(saved)
+    new -= LEGACY_CHANNEL_KEYS
+    if not new:
+        return
+    enabled = {
+        str(connector.id)
+        for connector in await BotConnectorRepo.list_all(db, org_id, enabled_only=True)
+    }
+    unknown = sorted(new - enabled)
+    if unknown:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "A stage names a channel that is not an enabled notification "
+                f"channel of this workspace: {', '.join(unknown)}"
+            ),
+        )
+
+
 @router.put(
     "/users/me/notification-preferences",
     response_model=UserNotificationPrefResponse,
@@ -2024,6 +2065,9 @@ async def update_my_notification_preferences(
         # Inbox preferences page stores under routing.in_app, key by key, so a
         # body that names only one of them never drops the other (M1-59).
         existing = await UserNotificationPrefRepo.get_for_user(db, org_id, user.id)
+        await _refuse_unroutable_channels(
+            db, org_id, routing, existing.routing if existing else None
+        )
         in_app = (existing.routing or {}).get("in_app") if existing else None
         if in_app is not None:
             routing = {**routing, "in_app": {**in_app, **routing.get("in_app", {})}}

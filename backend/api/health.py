@@ -24,7 +24,8 @@ def migration_head() -> str:
     return heads[0]
 
 
-def _current_revision(connection: Any) -> str | None:
+def current_revision(connection: Any) -> str | None:
+    """The Alembic revision a (synchronous) connection's database is at."""
     return MigrationContext.configure(connection).get_current_revision()
 
 
@@ -58,9 +59,9 @@ async def readiness_status(app: Any) -> tuple[dict[str, str], int]:
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
             if check_migrations:
-                current_revision = await connection.run_sync(_current_revision)
+                revision = await connection.run_sync(current_revision)
             else:
-                current_revision = None
+                revision = None
     except Exception:  # noqa: BLE001 - readiness must convert failures to 503
         return (
             {
@@ -88,12 +89,12 @@ async def readiness_status(app: Any) -> tuple[dict[str, str], int]:
             503,
         )
 
-    if current_revision != expected_revision:
+    if revision != expected_revision:
         return (
             {
                 "status": "not_ready",
                 "database": "ok",
-                "migrations": "behind" if current_revision else "unknown",
+                "migrations": "behind" if revision else "unknown",
                 "reason": "migration_revision_mismatch",
             },
             503,

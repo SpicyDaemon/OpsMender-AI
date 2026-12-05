@@ -15,7 +15,10 @@ from backend.config_loader import (
     InsecureProductionConfigError,
     PeopleConfig,
     check_production_safety,
+    production_problems,
+    set_env_path,
 )
+from backend.logging_config import attach_log_file, read_log_records
 
 
 def _production_config(tmp_path) -> AppConfig:
@@ -133,3 +136,78 @@ class TestProductionSafetyGuard:
             check_production_safety(config)
 
         assert "OPSMENDER_ENABLE_API_DOCS" in caplog.text
+
+
+class TestProductionProblems:
+    """The guard's findings as data, for `opsmender doctor` (M1-182)."""
+
+    def test_every_refusal_and_warning_is_listed(self, tmp_path, caplog):
+        config = _production_config(tmp_path)
+        config.auth.jwt_secret = "change-me-in-production"
+        config.db.url = "sqlite+aiosqlite:///opsmender.db"
+        config.cors.origins = ["*"]
+        config.app.api_docs_enabled = True
+
+        with caplog.at_level(logging.WARNING, logger="backend.config_loader"):
+            refusals, warnings = production_problems(config)
+
+        assert len(refusals) == 2
+        assert "OPSMENDER_JWT_SECRET" in refusals[0]
+        assert "Production requires PostgreSQL" in refusals[1]
+        assert len(warnings) == 2
+        assert "OPSMENDER_CORS_ORIGINS" in warnings[0]
+        assert "OPSMENDER_ENABLE_API_DOCS" in warnings[1]
+        # Listing them logs nothing; only the startup guard does.
+        assert caplog.records == []
+
+    def test_a_well_formed_production_config_has_none(self, tmp_path):
+        assert production_problems(_production_config(tmp_path)) == ([], [])
+
+    def test_development_has_none(self, tmp_path):
+        config = _production_config(tmp_path)
+        config.deployment = DeploymentConfig(environment="development")
+        config.auth.jwt_secret = "change-me-in-production"
+        config.db.url = None
+        config.cors.origins = ["*"]
+
+        assert production_problems(config) == ([], [])
+
+    def test_the_guard_raises_the_first_refusal_before_any_warning(
+        self, tmp_path, caplog
+    ):
+        config = _production_config(tmp_path)
+        config.auth.jwt_secret = "change-me-in-production"
+        config.db.url = None
+        config.cors.origins = ["*"]
+
+        with caplog.at_level(logging.WARNING, logger="backend.config_loader"):
+            with pytest.raises(InsecureProductionConfigError, match="JWT_SECRET"):
+                check_production_safety(config)
+
+        assert caplog.records == []
+
+
+def test_a_refused_start_is_in_the_log_file(tmp_path, monkeypatch):
+    from backend.api.app import create_app
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("")
+    log_file = tmp_path / "logs" / "server.log"
+    monkeypatch.setenv("OPSMENDER_ENVIRONMENT", "production")
+    monkeypatch.delenv("OPSMENDER_DEPLOYMENT_MODE", raising=False)
+    monkeypatch.setenv("OPSMENDER_JWT_SECRET", "change-me-in-production")
+    monkeypatch.setenv(
+        "OPSMENDER_DATABASE_URL", "postgresql+asyncpg://opsmender@db:5432/opsmender"
+    )
+    monkeypatch.setenv("OPSMENDER_LOG_FILE", str(log_file))
+    set_env_path(env_file)
+    try:
+        with pytest.raises(InsecureProductionConfigError):
+            create_app()
+    finally:
+        set_env_path(None)
+        attach_log_file(None)
+
+    records = read_log_records(log_file)
+    assert [(r.level, r.name) for r in records] == [("ERROR", "backend.api.app")]
+    assert records[0].message.startswith("Startup refused: OPSMENDER_JWT_SECRET")

@@ -40,6 +40,12 @@ class InsecureProductionConfigError(RuntimeError):
     """Raised when the API would start in production with an unsafe default."""
 
 
+POSTGRESQL_REQUIRED = (
+    "Production requires PostgreSQL. Set OPSMENDER_DATABASE_URL to a "
+    "postgresql+asyncpg URL."
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class DeploymentConfig:
     """Process topology and security environment."""
@@ -98,19 +104,22 @@ def is_development_environment() -> bool:
     return resolve_deployment_config().environment == "development"
 
 
-def check_production_safety(config: "AppConfig") -> None:
-    """Reject unsafe production settings and warn about risky omissions.
+def production_problems(config: "AppConfig") -> tuple[list[str], list[str]]:
+    """What the production startup guard refuses, and what it warns about.
 
-    Activated when the resolved security environment is production.
-    ``OPSMENDER_DEPLOYMENT_MODE=development`` remains a legacy alias;
-    new topology values use ``OPSMENDER_ENVIRONMENT``.
+    Both lists are empty when the resolved security environment is
+    development. ``OPSMENDER_DEPLOYMENT_MODE=development`` remains a legacy
+    alias; new topology values use ``OPSMENDER_ENVIRONMENT``.
     """
     deployment = getattr(config, "deployment", None) or resolve_deployment_config()
     if deployment.environment == "development":
-        return
+        return [], []
+    refusals: list[str] = []
+    warnings: list[str] = []
+
     secret = (config.auth.jwt_secret or "").strip()
     if secret in _DEFAULT_JWT_SECRETS:
-        raise InsecureProductionConfigError(
+        refusals.append(
             "OPSMENDER_JWT_SECRET is still the default placeholder "
             f"({secret!r}). Set a strong value before starting the API in "
             "production (e.g. `openssl rand -hex 32`), or set "
@@ -119,41 +128,51 @@ def check_production_safety(config: "AppConfig") -> None:
 
     database_url = (config.db.url or "").strip()
     if not database_url.startswith("postgresql+asyncpg://"):
-        raise InsecureProductionConfigError(
-            "Production requires PostgreSQL. Set OPSMENDER_DATABASE_URL to a "
-            "postgresql+asyncpg URL."
-        )
+        refusals.append(POSTGRESQL_REQUIRED)
 
     if config.people.bootstrap_configured:
         password = (config.people.bootstrap_admin_password or "").strip().lower()
         if password in _WEAK_BOOTSTRAP_PASSWORDS:
-            raise InsecureProductionConfigError(
+            refusals.append(
                 "OPSMENDER_BOOTSTRAP_ADMIN_PASSWORD is a known weak default. "
                 "Set a strong, unique bootstrap password before starting the API "
                 "in production."
             )
 
     if config.app.tier not in {0, 1, 2}:
-        raise InsecureProductionConfigError(
+        refusals.append(
             "OPSMENDER_TIER must be 0, 1, or 2 in production. "
             f"Received {config.app.tier!r}."
         )
 
     if any(origin.strip() == "*" for origin in config.cors.origins):
-        _LOGGER.warning(
+        warnings.append(
             "Production CORS allows every origin. Set OPSMENDER_CORS_ORIGINS "
             "to the dashboard origin."
         )
     if not (config.people.public_base_url or "").strip():
-        _LOGGER.warning(
+        warnings.append(
             "OPSMENDER_PUBLIC_BASE_URL is unset; invite, SSO, and callback links "
             "may use an incorrect host."
         )
     if config.app.api_docs_enabled:
-        _LOGGER.warning(
+        warnings.append(
             "Interactive API docs are enabled in production. Unset "
             "OPSMENDER_ENABLE_API_DOCS unless the instance is network-restricted."
         )
+    return refusals, warnings
+
+
+def check_production_safety(config: "AppConfig") -> None:
+    """Reject unsafe production settings and warn about risky omissions.
+
+    Raises on the first refusal, before any warning is logged.
+    """
+    refusals, warnings = production_problems(config)
+    if refusals:
+        raise InsecureProductionConfigError(refusals[0])
+    for warning in warnings:
+        _LOGGER.warning("%s", warning)
 
 
 _ENV_PATH_OVERRIDE: pathlib.Path | None = None
@@ -371,6 +390,9 @@ class AppSettings:
     version: str = dataclasses.field(default_factory=_package_version)
     tier: int = 2
     log_level: str = "INFO"
+    # OPSMENDER_LOG_FILE: unset keeps the log file beside the audit log,
+    # "off" turns it off (see backend.logging_config.log_file_path).
+    log_file: str | None = None
     skill_definition_path: str = "./examples/SKILL.md"
     audit_output: str = "./logs/audit.jsonl"
     frontend_static_dir: str = "./frontend/out"
@@ -590,6 +612,7 @@ class AppConfig:
         app = AppSettings(
             tier=_env_int(env, "OPSMENDER_TIER", 2),
             log_level=_env_str(env, "OPSMENDER_LOG_LEVEL", "INFO") or "INFO",
+            log_file=_env_str(env, "OPSMENDER_LOG_FILE"),
             skill_definition_path=_env_str(
                 env,
                 "OPSMENDER_SKILL_DEFINITION",

@@ -90,6 +90,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The columns of the Approvals page's table no longer paint over each
+  other at laptop widths. The table gave each column a fixed share of its
+  width, but the Tier and Status chips, the Requested date, the Time left
+  value and the Approve and Reject buttons do not shrink or wrap, so in a
+  column narrower than them they ran into the next one: at a 1024 px wide
+  window the Tier chip, the Status chip and the Requested date overlapped
+  and the Time left value lay under the Approve button, and at 1280 px
+  the Requested date still ran into the Time left value and that value
+  into the Approve button. The page now shows its request cards in
+  windows narrower than 1280 px (the `xl` breakpoint), where it showed
+  them only below 640 px, and the table from 1280 px up. The cards stand
+  in two columns from 768 px, so each is about as wide as on a phone, and
+  a card's action details stay behind its "Show action details" toggle
+  at every width. Measured with four pending requests at 768 px and
+  1024 px, every card's Approve and Reject buttons are inside the window
+  and nothing scrolls sideways. In the table each column now takes the
+  width its content needs. With the same requests the table is at least
+  888 px wide, more than the 718 px card at 1024 px, and it fills the
+  974 px card at 1280 px and the 1134 px card at 1440 px without
+  scrolling. If the card is ever narrower than the table, the table
+  scrolls sideways inside it, as the dashboard's shared tables do. A
+  request's one-line reason in the table is still cut off with an
+  ellipsis at 320 px or the column's width, and it no longer holds the
+  Action column at 320 px, which would have made the table scroll at
+  1440 px.
 - `opsmender check` lists and probes the MCP servers registered through the
   app. It asked the server pool for its list without naming the workspace,
   and the pool then answered with the environment's servers only, so with

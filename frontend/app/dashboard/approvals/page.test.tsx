@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/components/ui/Toast", () => ({
@@ -331,5 +331,52 @@ describe("Approvals page", () => {
     expect(await screen.findByText("2 total requests")).toBeTruthy();
     expect(screen.getByText("3 approvals waiting for review. Click to view.")).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Approvals3");
+  });
+
+  it("shows cards below xl and a content-sized table from xl up (M1-184)", async () => {
+    // At 1024 px a fixed layout gave the columns less room than their chips,
+    // dates and buttons need, and they painted over each other. The table
+    // needs at least 888 px; the card has 718 px at 1024 and 974 px at 1280.
+    apiMocks.listApprovals.mockResolvedValue({ items: [LATER_ROUND_APPROVAL], total: 1 });
+
+    render(<ApprovalsPage />);
+
+    const table = (await screen.findByRole("table")) as HTMLTableElement;
+
+    // The cards are the copy below xl, the table the copy from xl up.
+    const cards = document.querySelector("article")?.parentElement as HTMLElement;
+    expect(cards.className).toContain("xl:hidden");
+    expect(cards.className).not.toContain("sm:hidden");
+    const tableCopy = table.parentElement as HTMLElement;
+    expect(tableCopy.className).toContain("hidden");
+    expect(tableCopy.className).toContain("xl:block");
+    expect(tableCopy.className).not.toContain("sm:block");
+
+    // A card keeps its action details behind the toggle at every width it
+    // is shown, not only below sm.
+    const toggle = within(document.querySelector("article") as HTMLElement).getByRole("button", {
+      name: /show action details/i,
+    });
+    expect(toggle.className).not.toContain("sm:hidden");
+    const details = document.getElementById(toggle.getAttribute("aria-controls") as string);
+    expect(details?.className).toContain("hidden");
+    expect(details?.className).not.toContain("sm:block");
+
+    expect(table.className).not.toContain("table-fixed");
+    expect(table.className).toContain("min-w-full");
+    expect(table.querySelector("colgroup")).toBeNull();
+
+    const wrapper = table.parentElement as HTMLElement;
+    expect(wrapper.className).toContain("overflow-x-auto");
+    expect(wrapper.className).not.toContain("overflow-hidden");
+    expect(wrapper.className).toContain("rounded-xl");
+
+    // The one-line justification truncates; it must not hold the Action
+    // column at its 320 px cap, which made the table scroll even at 1440 px.
+    const justification = Array.from(table.querySelectorAll("p")).find(
+      (p) => p.textContent === LATER_ROUND_APPROVAL.justification,
+    ) as HTMLElement;
+    expect(justification.className).toContain("truncate");
+    expect(justification.className).toContain("contain-inline-size");
   });
 });

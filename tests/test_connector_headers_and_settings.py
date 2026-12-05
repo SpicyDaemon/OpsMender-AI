@@ -29,6 +29,7 @@ from sqlalchemy import select
 import backend.integrations  # noqa: F401  (registers every adapter)
 from backend.db.models import AuditEntry, IntegrationConnector
 from backend.db.repos import IntegrationConnectorRepo
+from backend.integrations.base import INVALID_HEADER, failure_text
 from backend.integrations.generic import GenericHTTPAdapter
 from backend.integrations.http import connector_scope, default_http_client
 from backend.integrations.registry import get_adapter
@@ -200,6 +201,13 @@ HEADER_SECRET = "ENC-HDR-SECRET"
         (
             "custom",
             "custom",
+            {"": "x"},
+            "Request headers: a header name is not a valid HTTP field name "
+            "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces).",
+        ),
+        (
+            "custom",
+            "custom",
             {"Host": "elsewhere.example.test"},
             "Request headers: Host cannot be set; OpsMender sets it for each request.",
         ),
@@ -211,7 +219,15 @@ HEADER_SECRET = "ENC-HDR-SECRET"
             "another control character or a character outside ASCII.",
         ),
     ],
-    ids=["custom-lf", "custom-nul", "name-space", "name-lf", "host", "kubernetes"],
+    ids=[
+        "custom-lf",
+        "custom-nul",
+        "name-space",
+        "name-lf",
+        "name-blank",
+        "host",
+        "kubernetes",
+    ],
 )
 async def test_a_header_http_refuses_is_refused_on_save_without_its_value(
     client, auth_headers, kind, auth_type, headers, detail
@@ -231,6 +247,89 @@ async def test_a_header_http_refuses_is_refused_on_save_without_its_value(
     assert response.status_code == 400
     assert response.json()["detail"] == detail
     assert HEADER_SECRET not in response.text
+
+
+@pytest.mark.parametrize(
+    "header, detail",
+    [
+        (
+            f"X-{HEADER_SECRET}:",
+            "Header name: a header name is not a valid HTTP field name "
+            "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces).",
+        ),
+        (
+            f"X-{HEADER_SECRET}\nInjected",
+            "Header name: a header name is not a valid HTTP field name "
+            "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces).",
+        ),
+        (
+            "Content-Length",
+            "Header name: Content-Length cannot be set; OpsMender sets it for "
+            "each request.",
+        ),
+    ],
+    ids=["colon", "line-break", "reserved"],
+)
+async def test_the_api_key_header_name_is_checked_on_save(
+    client, auth_headers, header, detail
+):
+    response = await client.post(
+        "/integrations",
+        headers=auth_headers,
+        json=_body(auth_type="api_key", auth={"api_key": TOKEN, "header": header}),
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == detail
+    assert HEADER_SECRET not in response.text
+
+
+async def test_a_valid_api_key_header_name_is_stored_stripped(
+    app, client, auth_headers
+):
+    for header, stored in ((" X-Api-Key ", "X-Api-Key"), ("", "")):
+        created = await client.post(
+            "/integrations",
+            headers=auth_headers,
+            json=_body(
+                name=f"Key {header!r}",
+                auth_type="api_key",
+                auth={"api_key": TOKEN, "header": header},
+            ),
+        )
+        assert created.status_code == 201, created.text
+        row = await _row(app, created.json()["id"])
+        assert IntegrationConnectorRepo.decrypt_auth(row)["header"] == stored
+
+
+def test_an_unrelated_failure_keeps_its_own_text():
+    """A failure raised while an encode error was being handled is not a
+    header problem: it keeps its own words."""
+    try:
+        try:
+            "é".encode("ascii")
+        except UnicodeEncodeError:
+            {}["missing setting"]
+    except KeyError as exc:
+        assert failure_text(exc) == "'missing setting'"
+
+
+async def test_a_token_outside_ascii_fails_with_the_fixed_message():
+    seen, factory = _recording({"results": []})
+    adapter = type(get_adapter("ansible"))(http_client_factory=factory)
+    connector = IntegrationConnector(
+        kind="ansible",
+        name="AAP",
+        base_url="https://gateway.example.test",
+        auth_type="pat",
+        config={},
+    )
+    result = await adapter.safe_invoke(
+        "test_connection", connector, {"token": f"{HEADER_SECRET}-töken"}
+    )
+    assert result.ok is False
+    assert result.error == INVALID_HEADER
+    assert HEADER_SECRET not in result.error
+    assert seen == []
 
 
 async def test_spaces_and_line_breaks_around_a_header_value_are_dropped(

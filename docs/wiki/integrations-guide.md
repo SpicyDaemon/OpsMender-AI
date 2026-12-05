@@ -61,6 +61,7 @@ infrastructure connectors at **Admin → Integrations**.
   dropped, a value with a line break, another control character or a
   character outside ASCII inside it is refused, and `Host`,
   `Content-Length`, `Transfer-Encoding` and `Connection` cannot be set.
+  Custom HTTP's API key **Header name** follows the same name rules.
   An update checks only what it changes, so a connector saved before
   these rules can still be renamed or disabled. The admin audit records
   the old and new scheme, host and port.

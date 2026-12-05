@@ -825,7 +825,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fields: spaces and line breaks around a value are dropped, a value with
   a line break, another control character or a character outside ASCII
   inside it is refused without quoting it, and `Host`, `Content-Length`,
-  `Transfer-Encoding` and `Connection` cannot be set. A call the HTTP
+  `Transfer-Encoding` and `Connection` cannot be set; Custom HTTP's API
+  key header name is held to the same name rules. A call the HTTP
   library refuses to build (an older header or a token with a stray line
   break, an address it cannot read), for every kind, now fails with a
   fixed message instead of the library's error, which quoted the header

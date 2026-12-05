@@ -30,12 +30,18 @@ def failure_text(exc: BaseException) -> str:
     The HTTP library's errors about the request it was asked to build quote
     the header or address it refused, which can hold a credential (a token
     with a stray line break gave "Illegal header value b'...'"). Those, also
-    when another exception wraps them, become a fixed message.
+    when another exception wraps them, become a fixed message. An encode
+    error counts only where sending the request raised it: as the failure
+    itself (the library encodes header values as ASCII) or as the direct
+    cause of the library's own error, not when some other failure merely
+    happened while one was being handled.
     """
     import h11
     import httpcore
     import httpx
 
+    if isinstance(exc, UnicodeEncodeError):
+        return INVALID_HEADER
     cause: BaseException | None = exc
     for _ in range(8):
         if cause is None:
@@ -46,8 +52,11 @@ def failure_text(exc: BaseException) -> str:
                 httpx.LocalProtocolError,
                 httpcore.LocalProtocolError,
                 h11.LocalProtocolError,
-                UnicodeEncodeError,
             ),
+        ):
+            return INVALID_HEADER
+        if isinstance(cause, (httpx.HTTPError, httpcore.ProtocolError)) and isinstance(
+            cause.__cause__, UnicodeEncodeError
         ):
             return INVALID_HEADER
         if isinstance(cause, httpx.InvalidURL):

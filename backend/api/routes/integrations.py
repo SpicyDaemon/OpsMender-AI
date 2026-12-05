@@ -37,7 +37,11 @@ from backend.integrations.addresses import (
     normalize_base_url,
 )
 from backend.integrations.base import IntegrationFieldSpec
-from backend.integrations.http import certificate_context, checked_headers
+from backend.integrations.http import (
+    certificate_context,
+    checked_header_name,
+    checked_headers,
+)
 from backend.integrations.registry import (
     base_url_metadata,
     coerce_config,
@@ -210,21 +214,20 @@ def _check_headers(body: IntegrationConnectorUpsert) -> None:
     """A kind's request headers credential (Custom HTTP, Kubernetes) must be
     a JSON object of valid HTTP fields, so a value cannot carry a line break
     into a request, or into the HTTP library's error and from there into
-    the connector's last error (M1-193)."""
-    if (body.auth or {}).get("headers") is None:
-        return
+    the connector's last error (M1-193). So must a header name credential
+    (Custom HTTP's API key header)."""
+    auth = body.auth or {}
     # Any sign-in method: an adapter reads the headers it is given.
-    header_field = next(
-        (
-            field
-            for fields in credential_fields_by_auth(body.kind).values()
-            for field in fields
-            if field.name == "headers"
-        ),
-        None,
-    )
-    if header_field is not None:
-        body.auth["headers"] = checked_headers(body.auth["headers"], header_field.label)
+    fields = {
+        field.name: field
+        for fields in credential_fields_by_auth(body.kind).values()
+        for field in fields
+    }
+    if "headers" in fields and auth.get("headers") is not None:
+        auth["headers"] = checked_headers(auth["headers"], fields["headers"].label)
+    if "header" in fields and str(auth.get("header") or "").strip():
+        # Blank means the adapter's default name.
+        auth["header"] = checked_header_name(auth["header"], fields["header"].label)
 
 
 def _move(

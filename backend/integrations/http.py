@@ -450,6 +450,22 @@ _RESERVED_HEADERS = frozenset(
 )
 
 
+def checked_header_name(value: Any, label: str) -> str:
+    """One HTTP field name, stripped, or a ValueError that does not quote a
+    name that is not a valid field name (M1-193)."""
+    name = str(value).strip()
+    if not _FIELD_NAME.fullmatch(name):
+        raise ValueError(
+            f"{label}: a header name is not a valid HTTP field name "
+            "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces)."
+        )
+    if name.lower() in _RESERVED_HEADERS:
+        raise ValueError(
+            f"{label}: {name} cannot be set; OpsMender sets it for each request."
+        )
+    return name
+
+
 def checked_headers(value: Any, label: str = "Request headers") -> dict[str, str]:
     """A headers credential as a JSON object of valid HTTP fields (M1-193),
     or a ValueError that never quotes a value, nor a name that is not a
@@ -477,16 +493,7 @@ def checked_headers(value: Any, label: str = "Request headers") -> dict[str, str
         )
     headers: dict[str, str] = {}
     for raw_name, item in value.items():
-        name = raw_name.strip()
-        if not _FIELD_NAME.fullmatch(name):
-            raise ValueError(
-                f"{label}: a header name is not a valid HTTP field name "
-                "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces)."
-            )
-        if name.lower() in _RESERVED_HEADERS:
-            raise ValueError(
-                f"{label}: {name} cannot be set; OpsMender sets it for each request."
-            )
+        name = checked_header_name(raw_name, label)
         text = str(item).strip()
         if any((ord(char) < 32 and char != "\t") or ord(char) > 126 for char in text):
             raise ValueError(

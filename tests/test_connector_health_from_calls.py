@@ -440,6 +440,237 @@ async def test_azure_devops_sign_in_page_counts_as_a_rejected_credential(
     assert (row.status, row.auth_failures) == ("error", 4)
 
 
+# Calls in quick succession, and a Test or a save between them ---------------
+
+
+async def _raw_call(runtime, tool) -> bool:
+    """One call that does not wait for its health write."""
+    result = await runtime.call_tool(runtime, tool, {})
+    return not result.isError
+
+
+async def test_a_success_right_after_a_rejection_starts_the_count_again(setup):
+    factory, org_id, connector_id, provider, runtime, tool = setup
+    provider.answers = [REJECTED, ANSWERED]
+    # The second call reads the count before the first call's write lands.
+    assert await _raw_call(runtime, tool) is False
+    assert await _raw_call(runtime, tool) is True
+    await settle_health_writes()
+    row = await _row(factory, org_id, connector_id)
+    assert (row.status, row.auth_failures, row.last_error) == ("healthy", 0, None)
+
+
+async def test_rejected_rejected_accepted_rejected_leaves_one(setup):
+    factory, org_id, connector_id, provider, runtime, tool = setup
+    provider.answers = [REJECTED, REJECTED, ANSWERED, REJECTED]
+    for _ in range(4):
+        await _raw_call(runtime, tool)
+    await settle_health_writes()
+    row = await _row(factory, org_id, connector_id)
+    assert (row.status, row.auth_failures) == ("healthy", 1)
+
+
+async def test_writes_for_a_connector_land_in_the_order_they_were_issued(
+    setup, monkeypatch
+):
+    factory, org_id, connector_id, provider, runtime, tool = setup
+    release = asyncio.Event()
+    real = IntegrationConnectorRepo.note_rejected_credential
+
+    async def slow(*args, **kwargs):
+        await release.wait()
+        await real(*args, **kwargs)
+
+    monkeypatch.setattr(IntegrationConnectorRepo, "note_rejected_credential", slow)
+    provider.answers = [REJECTED, ANSWERED]
+    await _raw_call(runtime, tool)
+    await _raw_call(runtime, tool)
+    # The acceptance waits for the slowed rejection instead of overtaking it.
+    for _ in range(5):
+        await asyncio.sleep(0)
+    release.set()
+    await settle_health_writes()
+    row = await _row(factory, org_id, connector_id)
+    assert (row.status, row.auth_failures) == ("healthy", 0)
+
+
+async def _rejected_meanwhile(factory, org_id, connector_id) -> None:
+    """Three real calls rejected while a Test or a save holds the row."""
+    for _ in range(3):
+        async with factory() as db:
+            await IntegrationConnectorRepo.note_rejected_credential(
+                db, org_id, connector_id, "Statuspage HTTP 401"
+            )
+            await db.commit()
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [
+        ("failed-test", ("error", 0, "Test: the default page was not found.")),
+        ("passed-test", ("healthy", 0, None)),
+        ("reset", ("configured", 0, None)),
+        ("enabled-again", ("configured", 0, None)),
+    ],
+)
+async def test_a_test_or_a_save_stores_what_it_decided_over_calls_meanwhile(
+    setup, operation, expected
+):
+    factory, org_id, connector_id, provider, runtime, tool = setup
+    if operation == "enabled-again":
+        async with factory() as db:
+            row = await IntegrationConnectorRepo.get_by_id(db, org_id, connector_id)
+            row.status, row.is_enabled = "disabled", False
+            await db.commit()
+    async with factory() as db:
+        # The request loads the row before the calls are rejected.
+        row = await IntegrationConnectorRepo.get_by_id(db, org_id, connector_id)
+        if operation == "enabled-again":
+            async with factory() as other:
+                stored = await IntegrationConnectorRepo.get_by_id(
+                    other, org_id, connector_id
+                )
+                stored.is_enabled = True
+                await other.commit()
+        await _rejected_meanwhile(factory, org_id, connector_id)
+        if operation == "failed-test":
+            await IntegrationConnectorRepo.mark_status(
+                db, row, status="error", error="Test: the default page was not found."
+            )
+        elif operation == "passed-test":
+            await IntegrationConnectorRepo.mark_status(
+                db, row, status="healthy", error=None
+            )
+        elif operation == "reset":
+            await IntegrationConnectorRepo.reset_health(db, row)
+        else:
+            await IntegrationConnectorRepo.update(
+                db,
+                row,
+                kind=row.kind,
+                name=row.name,
+                base_url=row.base_url,
+                auth_type=row.auth_type,
+                config=row.config,
+                is_enabled=True,
+            )
+        await db.commit()
+        # The loaded row reads what was stored.
+        assert (row.status, row.auth_failures, row.last_error) == expected
+    row = await _row(factory, org_id, connector_id)
+    assert (row.status, row.auth_failures, row.last_error) == expected
+    if operation == "failed-test":
+        # The Test's own error outlives a later success.
+        async with factory() as db:
+            await IntegrationConnectorRepo.note_accepted_credential(
+                db, org_id, connector_id
+            )
+            await db.commit()
+        row = await _row(factory, org_id, connector_id)
+        assert (row.status, row.auth_failures, row.last_error) == expected
+
+
+# Shutdown --------------------------------------------------------------------
+
+
+async def test_shutdown_lands_the_health_writes_before_the_engine_goes(
+    tmp_path, monkeypatch
+):
+    import gc
+    import warnings
+    from types import SimpleNamespace
+
+    from backend.api import deps
+    from backend.api.app import create_app
+    from backend.config_loader import AppConfig
+
+    monkeypatch.setenv("OPSMENDER_SECRET_KEY", "integration-test-secret")
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'shutdown.db').as_posix()}"
+    engine = create_async_engine(url)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    org_id = uuid.uuid4()
+    async with maker() as db:
+        db.add(Organization(id=org_id, name="Shutdown", slug="shutdown"))
+        row = await IntegrationConnectorRepo.create(
+            db,
+            org_id,
+            kind="statuspage",
+            name="Status",
+            base_url="https://statuspage.example.test",
+            auth_type="api_key",
+            auth={"api_key": "fixture-key"},
+            config={"page_id": "p1"},
+            is_enabled=True,
+        )
+        await db.commit()
+        connector_id = row.id
+
+    async def refused(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"message": "Unauthorized"})
+
+    monkeypatch.setitem(
+        registry._ADAPTERS,
+        "statuspage",
+        StatuspageAdapter(
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=httpx.MockTransport(refused)
+            )
+        ),
+    )
+    monkeypatch.setenv("OPSMENDER_DEPLOYMENT_MODE", "monolith")
+    monkeypatch.setenv("OPSMENDER_ENVIRONMENT", "development")
+    monkeypatch.setenv("OPSMENDER_DATABASE_URL", url)
+    monkeypatch.delenv("OPSMENDER_SERVICE_ROLE", raising=False)
+    env_file = tmp_path / "shutdown.env"
+    env_file.write_text(
+        f"OPSMENDER_JWT_SECRET=shutdown-test-secret\nOPSMENDER_DATABASE_URL={url}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "backend.services.incident_events.IncidentEventPublisher",
+        lambda database_url: SimpleNamespace(database_url=database_url),
+    )
+    monkeypatch.setattr(deps, "_session_factory", deps._session_factory)
+    application = create_app(AppConfig.load(env_file))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        async with application.router.lifespan_context(application):
+            runtime = await IntegrationToolRuntime.create(
+                application.state.session_factory, org_id
+            )
+            tool = next(
+                d.name
+                for d in runtime.descriptors
+                if d.capability.action == "list_components"
+            )
+            for _ in range(5):
+                await runtime.call_tool(runtime, tool, {})
+        # Shutdown waited for every write before it disposed the engine.
+        assert not tools_module._HEALTH_WRITES
+        gc.collect()
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+    async with maker() as db:
+        row = await IntegrationConnectorRepo.get_by_id(db, org_id, connector_id)
+        assert (row.status, row.auth_failures) == ("error", 5)
+    await engine.dispose()
+
+
+async def test_shutdown_waits_a_bounded_time_then_cancels(monkeypatch):
+    stuck = asyncio.Event()
+
+    async def never() -> None:
+        await stuck.wait()
+
+    task = asyncio.create_task(never())
+    tools_module._HEALTH_WRITES.add(task)
+    task.add_done_callback(tools_module._HEALTH_WRITES.discard)
+    await asyncio.wait_for(settle_health_writes(timeout=0.05), 2)
+    assert task.cancelled()
+    assert not tools_module._HEALTH_WRITES
+
+
 # A save that changes what was tested ----------------------------------------
 
 

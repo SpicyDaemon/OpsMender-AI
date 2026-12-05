@@ -33,6 +33,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.db.models import (
     ApiToken,
@@ -5374,12 +5375,7 @@ class IntegrationConnectorRepo:
             )
         row.config = config
         row.is_enabled = is_enabled
-        if is_enabled and row.status == "disabled":
-            # Enabled again: not tested since, and what calls counted
-            # before it was disabled starts again (M1-190).
-            row.last_error = None
-            row.last_checked_at = None
-            row.auth_failures = 0
+        enabled_again = is_enabled and row.status == "disabled"
         row.status = (
             "disabled"
             if not is_enabled
@@ -5389,7 +5385,40 @@ class IntegrationConnectorRepo:
         )
         row.updated_at = datetime.now(timezone.utc)
         await db.flush()
+        if enabled_again:
+            # Not tested since, and what calls counted before it was
+            # disabled starts again (M1-190).
+            await IntegrationConnectorRepo._write_health(
+                db,
+                row,
+                status="configured",
+                last_error=None,
+                last_checked_at=None,
+                auth_failures=0,
+            )
         return row
+
+    @staticmethod
+    async def _write_health(
+        db: AsyncSession, row: IntegrationConnector, **values: Any
+    ) -> None:
+        """Store exactly these health values (M1-190), as one UPDATE of
+        the stored row rather than as changes to the loaded one: the ORM
+        leaves out a column set to the value it was loaded with, and real
+        calls may have changed the stored count, status or error since.
+        The loaded row is kept in step for the response."""
+        await db.flush()
+        await db.execute(
+            update(IntegrationConnector)
+            .where(
+                IntegrationConnector.id == row.id,
+                IntegrationConnector.org_id == row.org_id,
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        for name, value in values.items():
+            set_committed_value(row, name, value)
 
     @staticmethod
     async def mark_status(
@@ -5399,14 +5428,18 @@ class IntegrationConnectorRepo:
         status: str,
         error: str | None,
     ) -> None:
-        row.status = status
-        row.last_error = error
-        row.last_checked_at = datetime.now(timezone.utc)
-        row.updated_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
         # A Test judges the connector as it is now; real calls count again
         # from here (M1-190).
-        row.auth_failures = 0
-        await db.flush()
+        await IntegrationConnectorRepo._write_health(
+            db,
+            row,
+            status=status,
+            last_error=error,
+            last_checked_at=now,
+            updated_at=now,
+            auth_failures=0,
+        )
 
     @staticmethod
     async def reset_health(db: AsyncSession, row: IntegrationConnector) -> None:
@@ -5414,12 +5447,14 @@ class IntegrationConnectorRepo:
         another way or with other credentials than were tested (M1-190).
         It reads configured, saved but not tested, as a new connector does,
         until its next Test; a disabled one stays so."""
-        if row.status != "disabled":
-            row.status = "configured"
-        row.last_error = None
-        row.last_checked_at = None
-        row.auth_failures = 0
-        await db.flush()
+        await IntegrationConnectorRepo._write_health(
+            db,
+            row,
+            status="disabled" if row.status == "disabled" else "configured",
+            last_error=None,
+            last_checked_at=None,
+            auth_failures=0,
+        )
 
     @staticmethod
     async def note_rejected_credential(

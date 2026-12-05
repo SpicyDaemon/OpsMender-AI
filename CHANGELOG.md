@@ -116,16 +116,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before and after. A rename, another path on the same host or other
   settings keep its health. The count is a new column (`auth_failures`, zero
   for every existing connector). The health write runs after the call's
-  result is returned, in its own task: a healthy connector's successful
-  calls write nothing, and a slow, failed or cancelled write leaves the
-  call's result as it was. What this does not catch: a provider that answers
-  a wrong credential with something other than 401 never raises the count
-  (Linear, a failed Google token request, a redirect to a sign-in page); a
-  provider that serves a wrong credential as an anonymous caller (Jira on a
-  public project, Argo CD with anonymous access) can start the count again
-  with a success; a rejection and a success at the same moment can leave the
-  count at one; ticket sync and the reads made before an approval is asked
-  do not change health.
+  result is returned, in its own task, after the same server's earlier write
+  for that connector: a healthy connector's successful calls write nothing,
+  a slow, failed or cancelled write leaves the call's result as it was, and
+  a stopping server waits up to five seconds for these writes before it
+  closes its database connections. A Test, a save and enabling again store
+  exactly the health they decided, even when real calls changed it while
+  they ran. What this does not catch: a provider that answers a wrong
+  credential with something other than 401 never raises the count (Linear, a
+  failed Google token request, a redirect to a sign-in page); a provider
+  that serves a wrong credential as an anonymous caller (Jira on a public
+  project, Argo CD with anonymous access) can start the count again with a
+  success; a rejection and a success made at the same moment, or by two
+  server processes, can leave the count at one; ticket sync and the reads
+  made before an approval is asked do not change health.
 - A connector's **Test** now proves the credential and what the connector
   is set up for. Before, on test doubles of each provider, several tests
   passed with a wrong credential or a page from a proxy: Ansible read a

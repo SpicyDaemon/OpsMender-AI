@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import json
 import logging
 import uuid
@@ -41,8 +42,15 @@ _SIGN_IN_PAGE_KINDS = frozenset({"azure_devops", "azure_pipelines"})
 _SIGN_IN_PAGE = "the provider answered with its sign-in page (HTTP 203)"
 
 # Health writes still running, kept so they are not collected mid-write
-# and so tests can wait for them (``settle_health_writes``).
+# and so shutdown and tests can wait for them (``settle_health_writes``).
 _HEALTH_WRITES: set[asyncio.Task] = set()
+# Each connector's latest write: the next one waits for it, so this
+# process's writes for a connector land in the order they were issued.
+_LAST_WRITE: dict[uuid.UUID, asyncio.Task] = {}
+# Connectors this process wrote a rejection for that no later acceptance
+# of this process followed: a success then writes even when the count it
+# read before the call was zero, since that rejection may not have landed.
+_REJECTED_HERE: set[uuid.UUID] = set()
 
 
 def _credential_verdict(
@@ -72,10 +80,25 @@ def _credential_verdict(
     return None, cause
 
 
-async def settle_health_writes() -> None:
-    """Wait for the health writes started so far (tests, shutdown)."""
+def _forget_write(connector_id: uuid.UUID, task: asyncio.Task) -> None:
+    if _LAST_WRITE.get(connector_id) is task:
+        del _LAST_WRITE[connector_id]
+
+
+async def settle_health_writes(timeout: float | None = None) -> None:
+    """Wait for the health writes started so far; at shutdown, for at most
+    ``timeout`` seconds, after which what is left is cancelled."""
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout is None else loop.time() + timeout
     while _HEALTH_WRITES:
-        await asyncio.gather(*list(_HEALTH_WRITES), return_exceptions=True)
+        left = None if deadline is None else max(0.0, deadline - loop.time())
+        _, pending = await asyncio.wait(list(_HEALTH_WRITES), timeout=left)
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        # Let the finished writes leave the set.
+        await asyncio.sleep(0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -599,14 +622,25 @@ class IntegrationToolRuntime:
                         error=f"Invalid ticket sync payload: {exc}",
                     )
             await db.commit()
-        if verdict is True or (verdict is False and earlier_failures):
+        connector_id = descriptor.connector_id
+        if verdict is True:
+            _REJECTED_HERE.add(connector_id)
+        elif verdict is False and (earlier_failures or connector_id in _REJECTED_HERE):
+            _REJECTED_HERE.discard(connector_id)
+        else:
+            verdict = None
+        if verdict is not None:
             # Its own task: the call has committed, and its result returns
             # now, whether the write is slow, fails or is cancelled.
             task = asyncio.create_task(
-                self._note_credential(descriptor.connector_id, verdict, cause)
+                self._note_credential(
+                    connector_id, verdict, cause, _LAST_WRITE.get(connector_id)
+                )
             )
+            _LAST_WRITE[connector_id] = task
             _HEALTH_WRITES.add(task)
             task.add_done_callback(_HEALTH_WRITES.discard)
+            task.add_done_callback(functools.partial(_forget_write, connector_id))
         payload = {
             "ok": result.ok,
             "data": result.data,
@@ -618,11 +652,18 @@ class IntegrationToolRuntime:
         )
 
     async def _note_credential(
-        self, connector_id: uuid.UUID, rejected: bool, reason: str | None
+        self,
+        connector_id: uuid.UUID,
+        rejected: bool,
+        reason: str | None,
+        previous: asyncio.Task | None = None,
     ) -> None:
         """Write what a real call said about the credential (M1-190), after
         the call's own transaction, in a session and a task of their own, so
-        the call's result and its records stand whatever happens here."""
+        the call's result and its records stand whatever happens here, and
+        after this process's previous write for the connector."""
+        if previous is not None:
+            await asyncio.wait([previous])
         try:
             async with self._factory() as db:
                 if rejected:

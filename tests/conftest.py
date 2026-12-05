@@ -14,6 +14,9 @@ import pytest
 # production .env cannot leak into SQLite-backed tests.
 os.environ.setdefault("OPSMENDER_DEPLOYMENT_MODE", "development")
 os.environ.setdefault("OPSMENDER_ENVIRONMENT", "development")
+# Every app the suite builds would otherwise keep a copy of its log in
+# ./logs of the repository. Tests of the log file set their own path.
+os.environ.setdefault("OPSMENDER_LOG_FILE", "off")
 
 
 def pytest_addoption(parser):

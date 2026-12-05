@@ -2,6 +2,43 @@
 
 This guide covers common issues you might encounter while deploying, configuring, or operating the OpsMender AI (OpsMender).
 
+## Start with the doctor
+
+`opsmender doctor` checks the configuration, the production startup guard, the database and its schema, the MCP servers, tool sources, paging chains and Slack Socket Mode, and then reads the server's own log file and lists its warnings and errors of the last 24 hours. A failed check makes it exit with 1; warnings do not. Run it where the server runs, so it reads the same settings: its first line, **Configuration**, names the env file it read.
+
+| How OpsMender runs | Command |
+|---|---|
+| Standalone binary | `./opsmender doctor` |
+| From source | `uv run opsmender doctor` |
+| Docker Compose | `docker compose -f docker/docker-compose.yml exec app python -m cli.opsmender doctor` |
+| Docker Compose, container restarting | `docker compose -f docker/docker-compose.yml run --rm --no-deps app python -m cli.opsmender doctor` |
+| Distributed Compose | `docker compose -f docker/docker-compose.distributed.yml exec api python -m cli.opsmender doctor`, or `worker`, `scheduler` or `dispatcher` in place of `api` |
+| Helm | `kubectl exec deploy/<release>-opsmender -- python -m cli.opsmender doctor` (the Deployment is named after the release alone when the release name contains `opsmender`) |
+
+When the database does not answer, the checks that read it are skipped in one line, and the **Database** line names the database (driver, host, port and name, never the user or any part of the password, even one with an `@` in it) and the error's type. A database URL that cannot be read at all is named only by its error's type, here and in the server's startup traceback. A configuration that cannot be loaded, such as a value that is not a number, is reported as the failed **Configuration** check, and the log is still shown: the doctor finds it through the env file the loader read (`.env`, or the one `--config` names) and the process environment.
+
+**Where the log is.** Every server process keeps a copy of its log in `opsmender.log`, in the directory of `OPSMENDER_AUDIT_LOG` (`./logs` by default, `/app/logs` in the container, which Compose mounts from `logs/` and Helm from its persistent volume). In a distributed deployment each role writes its own, `opsmender-api.log`, `opsmender-worker.log` and so on, and the doctor reads every `opsmender*.log` in that directory, so the doctor in any role's container shows the other roles' errors too. The file holds the server's log records at the level the Config page sets, without the HTTP access lines. It is rotated at 5 MiB with two older copies kept (`.1`, `.2`), so each process keeps at most 15 MiB. The server creates the file, and the directory when it is missing, readable by their owner only, so on a Docker host `logs/opsmender.log` belongs to root: read it through the doctor, or with `sudo`. `OPSMENDER_LOG_FILE` moves it (the doctor then reads that one file and its copies) and `off` keeps the log on the console only. A server that cannot open or write the file says so once on the console and carries on with the console only until it restarts; a record that cannot be formatted is reported the way Python's logging reports it, and the file carries on. With Helm and `persistence.enabled: false` there is no `/app/logs` and the server, running as uid 10001, cannot create it, so the log stays on the pod's console; set `OPSMENDER_LOG_FILE` to a writable path such as `/tmp/opsmender.log` (lost when the pod restarts) or keep persistence on. Give each process its own file: several processes writing one file (uvicorn `--workers`, or Helm replicas sharing one volume) is not supported.
+
+**What the doctor reads.** The warnings and errors of the last 24 hours in each file and its rotated copies, newest last, with a repeated message shown once with its count. A file too large to read whole (one another program writes, for example) is read from its end, and the doctor then says from when the records it read begin instead of claiming 24 hours. A record stamped more than five minutes ahead of the doctor's clock is not counted. `opsmender doctor --logs 100` also prints the last 100 lines of each log file, at every level and with full tracebacks; N must be at least 1.
+
+**What is masked.** Before a record is written to the file (its message and traceback; its time, level and logger name are kept), and again before the doctor prints a line (past a check's name):
+- A URL's user and password are removed, up to the last `@` on its line, and the URL is cut to its scheme and host (no path or query).
+- Intake tokens in paths are cut to their first eight characters, and `token` and `access_token` query values are blanked.
+- A quoted JSON field with a secret's name is replaced, with the same field masker that tool output goes through, and so are strings shaped like keys and tokens: private key blocks, JWTs, bearer tokens (any length when they hold a digit), basic credentials, the key formats of common providers, and Slack app-level (`xapp-`) tokens.
+- An unquoted `Authorization`, `Proxy-Authorization`, `Cookie` or `Set-Cookie` value is replaced to the end of its line (a quoted one, within its quotes).
+- Any value after a name that ends in `password`, `passwd`, `pwd`, `secret`, `token`, an API, access, private or secret key, `authorization` or `cookie`, followed by `=` or `:`, is replaced at any length, quoted or not: `client_secret=...`, `PGPASSWORD=...`, `OPSMENDER_JWT_SECRET=...`, `jwt_secret='...'`, `'X-Vault-Token': '...'`. A name with no value after it, such as "token bucket", is kept.
+- The `[parameters: ...]` line of a database error is replaced.
+
+Control characters other than tab and line break are written as escapes, and every line of a record after its first is indented by two spaces, so no line of a logged message can pass for a record of its own. This is pattern matching, so it is best-effort: a webhook URL written without its scheme, query values under other names in a bare path (`auth=`, `key=`, `code=`), the second line of a `[parameters: ...]` block that spans lines, and values no pattern recognises are kept. The console output keeps the full records. The doctor prints ASCII only and shows control characters as escapes, so log text cannot change the terminal.
+
+**What is not in the file.** An error while the configuration loads happens before the server can open the file; the doctor reports it itself. The container's migration step (`alembic upgrade head`) runs before the server starts, so its error stays in the container output (`docker compose -f docker/docker-compose.yml logs app`); the doctor's **Database schema** line says whether the schema is at this build's newest migration.
+
+**Known limits.**
+- The server makes a new file owner-only, but a file that already exists keeps its mode, and a symbolic link at the file's path is followed.
+- On Windows, a rotation that falls at the moment the doctor reads the file can fail, and the server then writes no more to the file until it restarts.
+- At the DEBUG level libraries log values no pattern recognises; the SQLite driver, for one, logs every statement with its parameters.
+- A long outage can rotate its own earliest errors out: a stopped database logged about 280 KB in 90 seconds in one test, so the 15 MiB a process keeps hold roughly the last 80 minutes of such an outage.
+
 ## 1. Login Issues
 
 **Symptom:** Unable to log in with the default credentials, or getting a 401 Unauthorized error immediately after deployment.
@@ -24,7 +61,7 @@ This guide covers common issues you might encounter while deploying, configuring
 **Resolution:**
 - **For Stdio (Command-line) Servers:** Verify that the command saved on the **MCP Servers** page is available in the OpsMender backend's system `PATH` (e.g., `python`, `npx`). Ensure any necessary dependencies are installed in that environment.
 - **For SSE and HTTP Servers:** Ensure the OpsMender backend container can resolve the hostname of the MCP server. Check for network policies or firewalls blocking traffic between the OpsMender backend and the server's endpoint.
-- **Logs:** Check the OpsMender backend application logs for specific traceback errors related to the MCP client subprocess.
+- **Logs:** Run the doctor (see [Start with the doctor](#start-with-the-doctor)). It probes each MCP server and lists the server log's recent warnings and errors; `--logs 100` prints the log's last lines with full tracebacks.
 
 ## 4. Approval Stalls
 

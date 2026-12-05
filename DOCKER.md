@@ -82,6 +82,10 @@ docker compose -f docker/docker-compose.yml up -d
 
 # Run migrations (if not automatic)
 docker compose -f docker/docker-compose.yml exec app python -m alembic upgrade head
+
+# Check the deployment and see the server log's recent warnings and errors
+# (docs/wiki/troubleshooting.md)
+docker compose -f docker/docker-compose.yml exec app python -m cli.opsmender doctor
 ```
 
 This setup:

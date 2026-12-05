@@ -249,7 +249,15 @@ PLANTED_SECRETS = {
                 "name": "local-tools",
                 "transport": "stdio",
                 "command": "npx",
-                "args": ["--db", "postgresql://u:fake-arg-password-p24@db.test/x"],
+                "args": [
+                    "--db",
+                    "postgresql://u:fake-arg-password-p24@db.test/x",
+                    "--access-token",
+                    "fake-arg-token-p26",
+                    "--api-key=fake-arg-key-p27",
+                    "--port",
+                    "8080",
+                ],
                 "env": {"TOOL_CREDENTIAL": "fake-mcp-env-p25"},
             },
         ]
@@ -279,7 +287,7 @@ class TestConfigPrintsNoSecrets:
     def planted(self, tmp_path, monkeypatch):
         for key, value in PLANTED_SECRETS.items():
             monkeypatch.setenv(key, value)
-        assert len(PLANTED_VALUES) == 25
+        assert len(PLANTED_VALUES) == 27
         return _write_cfg(tmp_path, NON_SECRET_SETTINGS)
 
     def test_json_prints_no_planted_secret(self, planted, capsys):
@@ -301,6 +309,16 @@ class TestConfigPrintsNoSecrets:
         assert data["people"]["bootstrap_admin_email"] == "admin@example.test"
         assert data["mcp_servers"][1]["command"] == "npx"
         assert data["mcp_servers"][1]["env"] == {"TOOL_CREDENTIAL": "[masked]"}
+        # A secret flag's value is masked, in either form; other args show.
+        assert data["mcp_servers"][1]["args"] == [
+            "--db",
+            "postgresql://[masked]@db.test/x",
+            "--access-token",
+            "[masked]",
+            "--api-key=[masked]",
+            "--port",
+            "8080",
+        ]
         # A set secret reads as set; an unset one stays unset.
         assert data["auth"]["jwt_secret"] == "[masked]"
         assert data["smtp"]["password"] == "[masked]"

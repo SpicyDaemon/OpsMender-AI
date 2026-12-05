@@ -815,14 +815,31 @@ def mask_url(url: str) -> str:
     return f"{scheme}://{path}" + (f"?{MASKED}" if query else "")
 
 
+def _secret_name(name: str) -> bool:
+    return name in _SECRET_SETTINGS or _secret_key(name)
+
+
 def _masked(value: Any, secret: bool) -> Any:
     if isinstance(value, dict):
         return {
-            key: _masked(item, secret or key in _SECRET_SETTINGS or _secret_key(key))
+            key: _masked(item, secret or _secret_name(key))
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_masked(item, secret) for item in value]
+        items = [_masked(item, secret) for item in value]
+        # A command line: the value of a flag named like a secret, given as
+        # the next argument (--token x) or after "=" (--api-key=x).
+        for i, item in enumerate(value):
+            if not isinstance(item, str) or not item.startswith("-"):
+                continue
+            flag, equals, _ = item.partition("=")
+            if not _secret_name(flag.lstrip("-")):
+                continue
+            if equals:
+                items[i] = f"{flag}={MASKED}"
+            elif i + 1 < len(items) and isinstance(items[i + 1], str):
+                items[i + 1] = MASKED
+        return items
     if not isinstance(value, str) or not value:
         return value
     return MASKED if secret else mask_url(value)

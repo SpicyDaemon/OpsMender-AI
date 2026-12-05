@@ -52,6 +52,15 @@ def _plant(hint, name: str, planted: list[tuple[str, str]]):
     origin, args = typing.get_origin(hint), typing.get_args(hint)
     if origin in (typing.Union, types.UnionType):
         return _plant(next(a for a in args if a is not type(None)), name, planted)
+    if origin is list and args[0] is str:
+        # A command line: a flag's value shows unless the flag looks secret.
+        return [
+            "--port",
+            _plant(str, name, planted),
+            "--token",
+            _plant(str, "--token", planted),
+            "--api-key=" + _plant(str, "--api-key", planted),
+        ]
     if origin is list:
         return [_plant(args[0], name, planted)]
     if origin is dict:

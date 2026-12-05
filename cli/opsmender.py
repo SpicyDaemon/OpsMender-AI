@@ -24,7 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from backend.audit.logger import AuditEntry, AuditLogger
 from backend.approvals import ApprovalNotAsked, ApprovalService
 from backend.approvals.service import session_end_reason
-from backend.config_loader import Config
+from backend.config_loader import Config, mask_url, masked_settings
 from backend.db.engine import get_engine, get_session_factory, resolve_database_url
 from backend.db.models import Organization
 from backend.db.models import Session as SessionRow
@@ -145,7 +145,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         dest="json_output",
-        help="Output configuration as JSON",
+        help="Output configuration as JSON, secrets and URL credentials masked",
     )
     config_parser.add_argument(
         "--validate",
@@ -1352,18 +1352,7 @@ def _run_config(cfg: Config, args: argparse.Namespace) -> int:
         return asyncio.run(_run_config_model(cfg, args))
 
     if args.json_output:
-        import dataclasses as _dc
-
-        def _to_dict(obj):
-            if _dc.is_dataclass(obj) and not isinstance(obj, type):
-                return {k: _to_dict(v) for k, v in _dc.asdict(obj).items()}
-            if isinstance(obj, list):
-                return [_to_dict(i) for i in obj]
-            if isinstance(obj, dict):
-                return {k: _to_dict(v) for k, v in obj.items()}
-            return obj
-
-        print(json.dumps(_to_dict(cfg), indent=2))
+        print(json.dumps(masked_settings(cfg), indent=2))
         return 0
 
     if args.validate:
@@ -1376,7 +1365,7 @@ def _run_config(cfg: Config, args: argparse.Namespace) -> int:
     print(f"Audit log:   {cfg.audit.output}")
     print(f"MCP servers: {len(cfg.mcp_servers)}")
     for s in cfg.mcp_servers:
-        detail = s.command if s.transport == "stdio" else s.url
+        detail = s.command if s.transport == "stdio" else mask_url(s.url)
         print(f"  - {s.name} ({s.transport}) -> {detail}")
     if not cfg.mcp_servers:
         print("  (none configured)")

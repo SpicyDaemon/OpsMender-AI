@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `opsmender doctor` now shows the evidence for what it finds. Every server
+  process keeps a copy of its log in `opsmender.log` beside the audit log
+  (`opsmender-api.log` and so on for each role of a distributed
+  deployment), at the level the Config page sets, without HTTP access
+  lines. uvicorn's own records are in it too (from the app's start on when
+  the app is built before uvicorn sets up its logging, as
+  `scripts/dev_server.py` does), and a production start the guard refuses
+  is in it as "Startup refused". In the copy a URL loses its user and
+  password, also one that holds an `@`, and everything past its host;
+  SQL parameters, query tokens, authorization and cookie headers,
+  any value after a name that ends like a secret's (`client_secret=`,
+  `PGPASSWORD=`, `jwt_secret='...'`, at any length), quoted JSON fields
+  with such a name and strings shaped like keys and tokens are masked;
+  control characters are written as escapes, and a record's later lines
+  are indented so a logged message cannot pass for a record. The console
+  keeps the full records. The file, and its directory when the server
+  creates it, are readable by their owner only. The file is rotated at
+  5 MiB with two older copies kept, `OPSMENDER_LOG_FILE` moves it, and
+  `off` keeps the log on the console only. A server that cannot open or
+  write the file says so once and logs to the console only until it
+  restarts; a record that cannot be formatted is reported as Python's
+  logging reports it, and the file carries on. A database URL that cannot
+  be read is named by its error's type only, so the startup traceback no
+  longer quotes part of it. The doctor lists the warnings and errors of
+  the last 24 hours from its own log, its two older copies and the other
+  roles' logs beside it, newest last, a repeated message once with its
+  count, leaving out a record stamped more than five minutes ahead; a file
+  too large to read whole is read from its end, and the doctor then says
+  from when its records begin. `--logs N` prints the last N lines of each
+  log (N at least 1). The doctor now also reports the configuration it
+  read, and whether the production startup guard accepts it, each refusal
+  and warning on its own line, so the JWT secret check no longer fails on
+  the placeholder as well; on SQLite, which `opsmender serve` runs in
+  development, only the refusal of a database that is not PostgreSQL
+  becomes a warning. It names the database it checked (without its user
+  or any part of its password), the type of a connection error, and a
+  database that has not answered in 10 seconds, and says whether the
+  schema is at this build's newest migration. When the database does not
+  answer, the checks that read it are skipped in one line instead of
+  failing one by one, and a configuration that cannot be loaded is
+  reported as a failed check, with the log, found through the env file
+  the loader read, still shown. A check that fails on an error shows the
+  error's type and the first line of its message. Its output is ASCII
+  only, with control characters shown as escapes. The masking is pattern
+  matching; troubleshooting lists what it misses and the file's other
+  limits.
+
 ### Changed
 
 - The example plan the plan prompt shows names no tool. It was one action

@@ -59,6 +59,16 @@ def _read_keys(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     for relative_path in paths:
         tree = ast.parse((ROOT / relative_path).read_text())
         for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "config_flag"
+                and len(node.args) > 1
+                and isinstance(node.args[1], ast.Constant)
+            ):
+                # A yes-or-no setting read through the shared reader.
+                config_keys.add(node.args[1].value)
+                continue
             if not isinstance(node, ast.Call) or not isinstance(
                 node.func, ast.Attribute
             ):
@@ -114,7 +124,11 @@ def test_schema_field_names_are_read_by_their_adapter_paths():
     for definition in list_kinds():
         if definition.kind in CATALOG_ONLY_KINDS:
             continue
-        auth_keys, config_keys = _read_keys(SOURCE_FILES[definition.kind])
+        # The shared client builder reads the CA certificate and "Verify TLS"
+        # for every kind (M1-157).
+        auth_keys, config_keys = _read_keys(
+            SOURCE_FILES[definition.kind] + ("backend/integrations/http.py",)
+        )
         for auth_type in definition.auth_types:
             credential_fields, config_fields = field_schema(definition.kind, auth_type)
             assert {field.name for field in credential_fields} <= auth_keys, (

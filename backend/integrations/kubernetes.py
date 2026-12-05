@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import ssl
 from datetime import datetime, timezone
 from typing import Any
 
@@ -111,15 +110,8 @@ class KubernetesAdapter(IntegrationAdapter):
         connector: IntegrationConnector,
         auth: dict[str, Any],
     ) -> httpx.AsyncClient:
-        if self._factory is not None:
-            return self._factory()
-        verify: bool | ssl.SSLContext = bool(connector.config.get("verify_tls", True))
-        ca_cert = auth.get("ca_cert")
-        if ca_cert:
-            context = ssl.create_default_context()
-            context.load_verify_locations(cadata=str(ca_cert))
-            verify = context
-        return default_http_client(verify=verify)
+        # The shared builder applies "Verify TLS" and the CA certificate.
+        return (self._factory or default_http_client)()
 
     async def _request(self, connector, auth, method, path, **kwargs):
         headers = self._headers(connector, auth)

@@ -467,6 +467,56 @@ async def check_tool_source_overlaps(
     ]
 
 
+async def check_connector_addresses(
+    factory: async_sessionmaker | None,
+) -> list[CheckResult]:
+    """List enabled connectors whose saved address the connector address
+    rules refuse (M1-157): their calls fail until the address is changed
+    or, for plain http, the deployment allows it. Names the connector and
+    the reason only; a reason shows an address as scheme, host and port.
+    """
+    name = "Connector addresses"
+    if factory is None:
+        return [CheckResult(name, "warn", "No DB connection; address check skipped.")]
+    try:
+        import backend.integrations  # noqa: F401 - register the kinds
+        from backend.db.models import IntegrationConnector
+        from backend.integrations.addresses import check_connector_address
+
+        async with factory() as db:
+            rows = (
+                (
+                    await db.execute(
+                        select(IntegrationConnector)
+                        .where(IntegrationConnector.is_enabled.is_(True))
+                        .order_by(IntegrationConnector.name)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        refused: list[tuple[str, str]] = []
+        for row in rows:
+            try:
+                check_connector_address(row)
+            except ValueError as exc:
+                refused.append((row.name, str(exc)))
+    except Exception as exc:  # noqa: BLE001 - advisory check never fails the run
+        return [
+            CheckResult(name, "warn", f"Address check skipped: {describe_error(exc)}")
+        ]
+    if not refused:
+        return [
+            CheckResult(
+                name, "ok", f"{_count(len(rows), 'enabled connector')} checked."
+            )
+        ]
+    return [
+        CheckResult(f"{name}: {connector}", "warn", reason)
+        for connector, reason in refused
+    ]
+
+
 async def check_paging_chain_age(
     factory: async_sessionmaker | None, *, max_age: timedelta = timedelta(hours=24)
 ) -> CheckResult:
@@ -836,6 +886,7 @@ async def run_all_checks(
         results.append(await check_schema_revision(factory))
         results.extend(await check_mcp_servers(factory))
         results.extend(await check_tool_source_overlaps(factory))
+        results.extend(await check_connector_addresses(factory))
         results.append(await check_paging_chain_age(factory))
         results.extend(await check_slack_socket_mode(factory))
     else:
@@ -843,7 +894,8 @@ async def run_all_checks(
             CheckResult(
                 "Database checks",
                 "warn",
-                "skipped (schema, MCP servers, tool sources, paging chains, "
+                "skipped (schema, MCP servers, tool sources, connector "
+                "addresses, paging chains, "
                 "Slack Socket Mode) because the database check failed.",
             )
         )

@@ -20,7 +20,7 @@ from backend.integrations.base import (
     IntegrationCapability,
     describe_arguments,
 )
-from backend.integrations.registry import get_adapter
+from backend.integrations.registry import config_flag, get_adapter
 from backend.skills.parser import (
     OperationClassification,
     OperationTierPolicy,
@@ -447,7 +447,7 @@ class IntegrationToolRuntime:
             if (
                 result.ok
                 and isinstance(sync_payload, dict)
-                and bool(connector.config.get("ticket_sync_enabled"))
+                and config_flag(connector.config, "ticket_sync_enabled", False)
                 and connector.kind in {"jira", "servicenow"}
             ):
                 try:

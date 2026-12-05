@@ -51,7 +51,10 @@ async def _call(
     connector = IntegrationConnector(
         kind=kind,
         name=kind,
-        base_url="https://provider.example.test",
+        # A kind without an address of its own is refused one (M1-157).
+        base_url=(
+            "https://provider.example.test" if KINDS[kind].supports_base_url else None
+        ),
         auth_type=auth_type or KINDS[kind].auth_types[0],
         config=CONFIG,
     )
@@ -70,9 +73,12 @@ def _redirect(request):
 @pytest.mark.parametrize("kind", KINDS)
 async def test_connection_rejects_redirect(kind):
     result, requests = await _call(kind, _redirect)
-    first_host = (
-        "www.googleapis.com" if kind == "google_docs" else "provider.example.test"
-    )
+    first_host = {
+        "asana": "app.asana.com",
+        "google_docs": "www.googleapis.com",
+        "linear": "api.linear.app",
+        "notion": "api.notion.com",
+    }.get(kind, "provider.example.test")
     assert [request.url.host for request in requests] == [first_host]
     assert not result.ok
     assert result.error == _redirect_message(302, "https://other.example.test")

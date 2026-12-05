@@ -16,7 +16,7 @@ from backend.db.repos import (
     TicketSyncStateRepo,
 )
 from backend.bots.incident_card import incident_link
-from backend.integrations.registry import get_adapter
+from backend.integrations.registry import config_flag, get_adapter
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +109,7 @@ async def sync_incident_status(
                 if (
                     connector is None
                     or not connector.is_enabled
-                    or not connector.config.get("ticket_sync_enabled")
+                    or not config_flag(connector.config, "ticket_sync_enabled", False)
                 ):
                     continue
                 adapter = get_adapter(connector.kind)
@@ -287,7 +287,7 @@ async def provision_incident_tickets(
                     connector is None
                     or not connector.is_enabled
                     or connector.kind not in TICKETING_KINDS
-                    or not connector.config.get("ticket_sync_enabled")
+                    or not config_flag(connector.config, "ticket_sync_enabled", False)
                 ):
                     continue
                 adapter = get_adapter(connector.kind)

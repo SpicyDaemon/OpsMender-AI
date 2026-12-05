@@ -2,29 +2,381 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import ipaddress
 import re
+import socket
 import ssl
-from typing import Any, Callable
-from urllib.parse import quote, unquote
+import urllib.request
+from contextvars import ContextVar
+from typing import Any, Callable, Iterator
+from urllib.parse import quote, unquote, urlparse
 
+import httpcore
 import httpx
 
+from backend.integrations.addresses import blocked_address, check_url
 from backend.integrations.base import IntegrationResult
 
 HttpClientFactory = Callable[[], httpx.AsyncClient]
 
+# The connector a call is made for, set by ``IntegrationAdapter.invoke``.
+# Adapters are shared by every connector of their kind, so the builder
+# reads the connector's own settings from here rather than from them.
+_CONNECTOR: ContextVar[tuple[Any, dict[str, Any]] | None] = ContextVar(
+    "integration_connector", default=None
+)
+
+
+@contextlib.contextmanager
+def connector_scope(connector: Any, auth: dict[str, Any]) -> Iterator[None]:
+    token = _CONNECTOR.set((connector, auth))
+    try:
+        yield
+    finally:
+        _CONNECTOR.reset(token)
+
+
+def certificate_context(ca_cert: Any) -> ssl.SSLContext:
+    """The trust store every connector uses plus one connector's
+    certificate authority."""
+    context = httpx.create_ssl_context()
+    try:
+        context.load_verify_locations(cadata=str(ca_cert))
+    except (ssl.SSLError, ValueError) as exc:
+        raise ValueError(
+            "The connector's CA certificate is not a PEM certificate "
+            "(-----BEGIN CERTIFICATE----- ...)."
+        ) from exc
+    return context
+
+
+def connector_verify(connector: Any, auth: dict[str, Any]) -> bool | ssl.SSLContext:
+    """How one connector's TLS certificate is checked (M1-157).
+
+    Its own certificate authority when it has one, for that connector
+    only; verification is off only where the kind offers that setting and
+    it is set (Kubernetes' "Verify TLS").
+    """
+    from backend.integrations.registry import config_fields, config_flag
+
+    offered = any(field.name == "verify_tls" for field in config_fields(connector.kind))
+    if offered and not config_flag(connector.config, "verify_tls", True):
+        return False
+    auth = auth or {}
+    ca_cert = str(auth.get("ca_cert") or "").strip()
+    return certificate_context(ca_cert) if ca_cert else True
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+# A name that does not resolve in this long is refused, so a slow resolver
+# cannot hold a call past its connect timeout.
+RESOLVE_TIMEOUT_SECONDS = 10.0
+
+
+async def _resolve(host: str, port: int) -> list[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(
+        host, port, type=socket.SOCK_STREAM
+    )
+    return list(dict.fromkeys(str(info[4][0]) for info in infos))
+
+
+async def _checked_addresses(
+    host: str, port: int, timeout: float | None, *, required: bool = True
+) -> list[str]:
+    """The addresses a host resolves to, refused when any is link-local or
+    a cloud metadata address.
+
+    When the lookup fails and ``required`` is false (a proxy will resolve
+    the name), nothing is refused here and an empty list is returned.
+    """
+    limit = min(timeout or RESOLVE_TIMEOUT_SECONDS, RESOLVE_TIMEOUT_SECONDS)
+    try:
+        addresses = await asyncio.wait_for(_resolve(host, port), limit)
+    except (OSError, asyncio.TimeoutError) as exc:
+        if not required:
+            return []
+        reason = (
+            f"did not resolve within {limit:g} seconds"
+            if isinstance(exc, asyncio.TimeoutError)
+            else "could not be resolved"
+        )
+        raise httpcore.ConnectError(
+            f"The connector address {host} {reason}. Check the base URL and "
+            "the OpsMender server's DNS."
+        ) from exc
+    refused = [address for address in addresses if blocked_address(address)]
+    if refused:
+        raise ValueError(
+            f"Connector address refused: {host} resolves to {refused[0]}, "
+            "a link-local or cloud metadata address. OpsMender does not "
+            "connect connectors there."
+        )
+    return addresses
+
+
+class _AddressGuard(httpcore.AsyncNetworkBackend):
+    """Resolve a host once, refuse a forbidden address, and connect to the
+    address that was checked, so a name cannot resolve to another address
+    between the check and the connection. TLS still checks the certificate
+    against the host name, which the connection keeps."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend) -> None:
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        addresses = await _checked_addresses(host, port, timeout)
+        error: Exception = httpcore.ConnectError(f"{host} has no address")
+        for address in addresses:
+            try:
+                return await self._inner.connect_tcp(
+                    address,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                error = exc
+        raise error
+
+    async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("Connectors do not connect to local sockets.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+# httpcore's errors as httpx's, so adapters and callers see the same
+# exceptions as from httpx's own transport.
+_ERRORS: tuple[tuple[type[Exception], type[httpx.HTTPError]], ...] = (
+    (httpcore.ConnectTimeout, httpx.ConnectTimeout),
+    (httpcore.ReadTimeout, httpx.ReadTimeout),
+    (httpcore.WriteTimeout, httpx.WriteTimeout),
+    (httpcore.PoolTimeout, httpx.PoolTimeout),
+    (httpcore.ConnectError, httpx.ConnectError),
+    (httpcore.ReadError, httpx.ReadError),
+    (httpcore.WriteError, httpx.WriteError),
+    (httpcore.ProxyError, httpx.ProxyError),
+    (httpcore.UnsupportedProtocol, httpx.UnsupportedProtocol),
+    (httpcore.RemoteProtocolError, httpx.RemoteProtocolError),
+    (httpcore.LocalProtocolError, httpx.LocalProtocolError),
+)
+
+
+@contextlib.contextmanager
+def _httpx_errors() -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        for source, target in _ERRORS:
+            if isinstance(exc, source):
+                raise target(str(exc)) from exc
+        raise
+
+
+class _ResponseStream(httpx.AsyncByteStream):
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    async def __aiter__(self):  # type: ignore[override]
+        with _httpx_errors():
+            async for part in self._stream:
+                yield part
+
+    async def aclose(self) -> None:
+        if hasattr(self._stream, "aclose"):
+            with _httpx_errors():
+                await self._stream.aclose()
+
+
+def _proxy_mounts() -> dict[str, str | None]:
+    """The proxy for each address pattern, built exactly as httpx builds it
+    for a client (``httpx._utils.get_environment_proxies``), so connector
+    calls use the same outbound proxy, or none, as every other outbound
+    call: the environment (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``,
+    ``NO_PROXY``) or, on macOS and Windows, the system proxy settings."""
+    info = urllib.request.getproxies()
+    mounts: dict[str, str | None] = {}
+    for scheme in ("http", "https", "all"):
+        if info.get(scheme):
+            proxy = info[scheme]
+            mounts[f"{scheme}://"] = proxy if "://" in proxy else f"http://{proxy}"
+    for entry in (part.strip() for part in info.get("no", "").split(",")):
+        if entry == "*":
+            return {}
+        if not entry:
+            continue
+        if "://" in entry:
+            mounts[entry] = None
+        elif _ip_text(entry, ipaddress.IPv4Address):
+            mounts[f"all://{entry}"] = None
+        elif _ip_text(entry, ipaddress.IPv6Address):
+            mounts[f"all://[{entry}]"] = None
+        elif entry.lower() == "localhost":
+            mounts[f"all://{entry}"] = None
+        else:
+            mounts[f"all://*{entry}"] = None
+    return mounts
+
+
+def _ip_text(text: str, kind: type) -> bool:
+    try:
+        kind(text.split("/")[0])
+    except ValueError:
+        return False
+    return True
+
+
+def _pattern(key: str) -> tuple[tuple[int, int, int], Callable[[httpx.URL], bool]]:
+    """httpx's ``URLPattern`` for one mount key: its priority and its test."""
+    pattern = httpx.URL(key)
+    scheme = "" if pattern.scheme == "all" else pattern.scheme
+    host = "" if pattern.host == "*" else pattern.host
+    port = pattern.port
+    if not host:
+        host_regex = None
+    elif host.startswith("*."):
+        host_regex = re.compile(f"^.+\\.{re.escape(host[2:])}$")
+    elif host.startswith("*"):
+        host_regex = re.compile(f"^(.+\\.)?{re.escape(host[1:])}$")
+    else:
+        host_regex = re.compile(f"^{re.escape(host)}$")
+
+    def matches(url: httpx.URL) -> bool:
+        if scheme and scheme != url.scheme:
+            return False
+        if host_regex is not None and not host_regex.match(url.host):
+            return False
+        return port is None or port == url.port
+
+    return (0 if port is not None else 1, -len(host), -len(scheme)), matches
+
+
+def _outbound_proxy(url: httpx.URL) -> str | None:
+    """The outbound proxy for this address, or ``None`` for a direct
+    connection, chosen as httpx chooses it: the most specific matching
+    pattern wins, so a ``NO_PROXY`` entry beats a scheme's proxy."""
+    patterns = sorted(
+        ((*_pattern(key), proxy) for key, proxy in _proxy_mounts().items()),
+        key=lambda item: item[0],
+    )
+    for _, matches, proxy in patterns:
+        if matches(url):
+            return proxy
+    return None
+
+
+class ConnectorTransport(httpx.AsyncBaseTransport):
+    """A connector's HTTP transport (M1-157).
+
+    A direct connection goes to the address that was resolved and checked
+    (see ``_AddressGuard``), with the certificate checked against the host
+    name. Behind an outbound proxy (from the environment or, on macOS and
+    Windows, the system proxy settings, as for OpsMender's other outbound
+    calls) the host is resolved and checked here too when it can be, but
+    the proxy performs the final resolution, so the pin to the checked
+    address applies to direct connections only; a name that cannot be
+    resolved here goes to the proxy unchecked. A host that matches
+    ``NO_PROXY`` takes the direct, pinned path.
+    """
+
+    def __init__(self, ssl_context: ssl.SSLContext) -> None:
+        self.ssl_context = ssl_context
+        self._direct = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            network_backend=_AddressGuard(httpcore.AnyIOBackend()),
+        )
+        self._proxied: dict[str, httpx.AsyncHTTPTransport] = {}
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        proxy = _outbound_proxy(request.url)
+        if proxy is not None:
+            timeout = request.extensions.get("timeout", {}).get("connect")
+            await _checked_addresses(
+                request.url.host,
+                request.url.port or _DEFAULT_PORTS[request.url.scheme],
+                timeout,
+                required=False,
+            )
+            transport = self._proxied.get(proxy)
+            if transport is None:
+                transport = httpx.AsyncHTTPTransport(
+                    verify=self.ssl_context, proxy=proxy
+                )
+                self._proxied[proxy] = transport
+            return await transport.handle_async_request(request)
+        with _httpx_errors():
+            response = await self._direct.handle_async_request(
+                httpcore.Request(
+                    method=request.method,
+                    url=httpcore.URL(
+                        scheme=request.url.raw_scheme,
+                        host=request.url.raw_host,
+                        port=request.url.port,
+                        target=request.url.raw_path,
+                    ),
+                    headers=request.headers.raw,
+                    content=request.stream,
+                    extensions=request.extensions,
+                )
+            )
+        return httpx.Response(
+            status_code=response.status,
+            headers=response.headers,
+            stream=_ResponseStream(response.stream),
+            extensions=response.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._direct.aclose()
+        for transport in self._proxied.values():
+            await transport.aclose()
+
 
 def default_http_client(
-    *, timeout: float = 20, verify: bool | ssl.SSLContext = True
+    *, timeout: float = 20, verify: bool | ssl.SSLContext | None = None
 ) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout, verify=verify, follow_redirects=False)
+    """The one builder of a connector's HTTP client.
+
+    Uses the certificate settings of the connector the call is made for,
+    and checks every address it connects to (``ConnectorTransport``).
+    """
+    if verify is None:
+        current = _CONNECTOR.get()
+        verify = True if current is None else connector_verify(*current)
+    context = (
+        verify
+        if isinstance(verify, ssl.SSLContext)
+        else httpx.create_ssl_context(verify=verify)
+    )
+    return httpx.AsyncClient(
+        transport=ConnectorTransport(context),
+        timeout=timeout,
+        follow_redirects=False,
+    )
 
 
 def connector_http_client(client: httpx.AsyncClient) -> httpx.AsyncClient:
-    """Apply the redirect policy even when the caller supplies the client."""
+    """Apply the redirect and address policy even when the caller supplies
+    the client."""
     client.follow_redirects = False
+    client.event_hooks["request"].insert(0, _check_request)
     client.event_hooks["response"].insert(0, _reject_redirect)
     return client
+
+
+async def _check_request(request: httpx.Request) -> None:
+    check_url(str(request.url), "The connector address")
 
 
 async def _reject_redirect(response: httpx.Response) -> None:
@@ -44,6 +396,21 @@ async def _reject_redirect(response: httpx.Response) -> None:
         f"Connector received HTTP {response.status_code} redirect{destination}. "
         "Set the connector base URL to the provider's direct API address."
     )
+
+
+def api_base(address: str, suffix: str, marker: str | None = None) -> str:
+    """An instance address with its API path appended unless it is there.
+
+    A self-hosted instance can live under a sub-path
+    (``https://host/gitlab``), so the API path is added to any path that
+    does not already end with it (or hold ``marker``), not only to a bare
+    host.
+    """
+    root = address.rstrip("/")
+    path = urlparse(root).path + "/"
+    if path.endswith(suffix + "/") or (marker and marker in path):
+        return root
+    return root + suffix
 
 
 def required(value: Any, name: str) -> str:
@@ -188,10 +555,10 @@ def untrusted_certificate(
         return IntegrationResult.failure(
             f"{provider}'s TLS certificate is not trusted by OpsMender: it is "
             "self-signed or issued by a private certificate authority. Give "
-            "the server a certificate from a trusted authority, or run "
-            "OpsMender with SSL_CERT_FILE pointing at a bundle that holds "
-            "your authority (or the server's own certificate when it is "
-            f"self-signed) and the public ones.{kept}"
+            "the server a certificate from a trusted authority, or paste "
+            "your authority's certificate (or the server's own certificate "
+            "when it is self-signed) into this connector's CA certificate "
+            f"field.{kept}"
         )
     return IntegrationResult.failure(
         f"OpsMender could not verify {provider}'s TLS certificate"

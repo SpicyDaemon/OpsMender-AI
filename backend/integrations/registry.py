@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import math
+from typing import Any
 
 from backend.integrations.base import IntegrationAdapter, IntegrationFieldSpec
 
@@ -195,6 +198,26 @@ USERNAME = _credential("username", "Username", kind="text")
 PASSWORD = _credential("password", "Password")
 EMAIL = _credential("email", "Email", kind="text")
 API_TOKEN = _credential("api_token", "API token")
+CA_CERT = _credential(
+    "ca_cert",
+    "CA certificate",
+    kind="textarea",
+    required=False,
+    placeholder="-----BEGIN CERTIFICATE-----",
+    helper=(
+        "Optional: the PEM certificate of the authority that signed this "
+        "server's certificate, or the server's own certificate when it is "
+        "self-signed. Trusted for this connector only."
+    ),
+)
+# Kinds whose address can be a server of the customer's own, so whose
+# certificate can come from a private authority. Sentry and Splunk are
+# intake-only and make no outbound call.
+_PRIVATE_CA_KINDS = frozenset(
+    kind
+    for kind, item in _KINDS.items()
+    if item.supports_base_url and kind not in {"sentry", "splunk"}
+)
 
 _AUTH_FIELDS: dict[str, dict[str, tuple[IntegrationFieldSpec, ...]]] = {
     "github": {
@@ -431,6 +454,11 @@ _AUTH_FIELDS: dict[str, dict[str, tuple[IntegrationFieldSpec, ...]]] = {
     },
 }
 
+_AZURE_ORGANIZATION_HELPER = (
+    "Required for Azure DevOps Services. Leave blank when the base URL is "
+    "a self-hosted collection."
+)
+
 _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
     "github": (
         _config("owner", "Default owner", placeholder="acme"),
@@ -460,7 +488,12 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
         _config("repo", "Default repository", placeholder="service"),
     ),
     "azure_devops": (
-        _config("organization", "Organization", required=True, placeholder="acme"),
+        _config(
+            "organization",
+            "Organization",
+            placeholder="acme",
+            helper=_AZURE_ORGANIZATION_HELPER,
+        ),
         _config("project", "Default project", placeholder="Operations"),
         _config("repository", "Default repository", placeholder="service"),
     ),
@@ -547,7 +580,12 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
         _config("project_slug", "Default project slug", placeholder="gh/acme/service"),
     ),
     "azure_pipelines": (
-        _config("organization", "Organization", required=True, placeholder="acme"),
+        _config(
+            "organization",
+            "Organization",
+            placeholder="acme",
+            helper=_AZURE_ORGANIZATION_HELPER,
+        ),
         _config("project", "Default project", placeholder="Operations"),
     ),
     "terraform_cloud": (
@@ -673,10 +711,12 @@ def field_schema(
         raise KeyError(kind)
     if auth_type not in definition.auth_types:
         raise ValueError(f"Unsupported auth type '{auth_type}' for {kind}")
-    return (
-        _AUTH_FIELDS.get(kind, {}).get(auth_type, ()),
-        _CONFIG_FIELDS.get(kind, ()),
-    )
+    credentials = _AUTH_FIELDS.get(kind, {}).get(auth_type, ())
+    if kind in _PRIVATE_CA_KINDS and all(
+        field.name != CA_CERT.name for field in credentials
+    ):
+        credentials = (*credentials, CA_CERT)
+    return credentials, _CONFIG_FIELDS.get(kind, ())
 
 
 def credential_fields_by_auth(
@@ -703,3 +743,98 @@ def base_url_metadata(kind: str) -> tuple[str | None, str | None]:
     if definition is None:
         raise KeyError(kind)
     return _BASE_URL_METADATA.get(kind, (None, None))
+
+
+_TRUE = frozenset({"true", "1", "yes", "on"})
+_FALSE = frozenset({"false", "0", "no", "off"})
+
+
+def config_flag(config: dict[str, Any] | None, name: str, default: bool) -> bool:
+    """A yes-or-no setting, read the same way it is saved.
+
+    The text "false" is false. A row saved before settings were checked
+    can hold the text instead of the boolean (M1-157).
+    """
+    value = (config or {}).get(name)
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower() if value is not None else ""
+    if text in _TRUE:
+        return True
+    if text in _FALSE:
+        return False
+    return default
+
+
+# Values an adapter reads although the form does not offer them: every
+# Atlassian adapter treats any edition but "cloud" as a server edition.
+_ATLASSIAN_EDITIONS = frozenset({"cloud", "server", "data_center", "on_prem"})
+_OPTION_ALIASES = {
+    ("jira", "edition"): _ATLASSIAN_EDITIONS,
+    ("confluence", "edition"): _ATLASSIAN_EDITIONS,
+    ("bitbucket", "edition"): _ATLASSIAN_EDITIONS,
+}
+
+
+def _coerce(
+    field: IntegrationFieldSpec, value: Any, aliases: frozenset[str] = frozenset()
+) -> Any:
+    if isinstance(field.default, bool):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        text = value.strip().lower() if isinstance(value, str) else ""
+        if text in _TRUE or text in _FALSE:
+            return text in _TRUE
+        raise ValueError(f"{field.label} must be true or false.")
+    if isinstance(field.default, dict):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass
+        if not isinstance(value, dict):
+            raise ValueError(f"{field.label} must be a JSON object.")
+        return value
+    if field.kind == "number":
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = math.nan
+        if isinstance(value, bool) or not math.isfinite(number):
+            raise ValueError(f"{field.label} must be a number.")
+        return int(number) if number.is_integer() else number
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str):
+        raise ValueError(f"{field.label} must be text.")
+    options = {option for option, _ in field.options}
+    if options and value not in options and value not in aliases:
+        allowed = ", ".join(sorted(options))
+        raise ValueError(f"{field.label} must be one of: {allowed}.")
+    return value
+
+
+def coerce_config(
+    kind: str, config: dict[str, Any], stored: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """A connector's settings checked and converted against its kind's
+    fields, or a ValueError naming the first that does not fit.
+
+    A key the kind does not define is kept as it is: the connector form
+    stores extra variables that way. An empty value leaves the setting out.
+    A value equal to the ``stored`` one is kept as it is, so a row saved
+    before settings were checked can still be renamed or disabled.
+    """
+    fields = {field.name: field for field in config_fields(kind)}
+    stored = stored or {}
+    result: dict[str, Any] = {}
+    for name, value in config.items():
+        field = fields.get(name)
+        if field is None or (name in stored and stored[name] == value):
+            result[name] = value
+        elif value is not None and value != "":
+            aliases = _OPTION_ALIASES.get((kind, name), frozenset())
+            result[name] = _coerce(field, value, aliases)
+    return result

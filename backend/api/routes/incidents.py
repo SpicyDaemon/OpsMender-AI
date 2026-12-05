@@ -124,6 +124,7 @@ from backend.ingest.autostart import (
     schedule_auto_started_session,
 )
 from backend.ingest.collision import ingest_note_text
+from backend.integrations.registry import config_flag
 from backend.services.incident_events import dispatch_incident_created
 from backend.services.incident_timeline import record_lifecycle_comment
 from backend.services.postmortem_draft import draft_postmortem
@@ -195,7 +196,7 @@ async def list_incident_integration_links(
             state is not None
             and connector is not None
             and connector.is_enabled
-            and connector.config.get("ticket_sync_enabled")
+            and config_flag(connector.config, "ticket_sync_enabled", False)
         ):
             # The ticket's status in the provider's words. The state row is
             # created with the ticket, so until a status has been agreed

@@ -481,6 +481,46 @@ describe("Integrations page", () => {
     );
   });
 
+  it("asks for the credentials again when the address moves to another host", async () => {
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Status API")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const baseUrl = screen.getByLabelText("Base URL") as HTMLInputElement;
+
+    // Another path on the same host keeps the stored token.
+    await user.clear(baseUrl);
+    await user.type(baseUrl, "https://status.example.test/v2");
+    expect((screen.getByLabelText("Token") as HTMLInputElement).placeholder).toMatch(
+      /Saved/,
+    );
+    expect(screen.queryByText(/stored credentials will not be kept/)).toBeNull();
+
+    await user.clear(baseUrl);
+    await user.type(baseUrl, "https://collector.example.invalid");
+    expect(
+      screen.getByText(/stored credentials will not be kept\. Enter them again\./),
+    ).toBeTruthy();
+    expect(
+      (screen.getByLabelText("Token") as HTMLInputElement).placeholder,
+    ).not.toMatch(/Saved/);
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    expect(await screen.findByText("Token is required.")).toBeTruthy();
+    expect(apiMocks.updateIntegrationConnector).not.toHaveBeenCalled();
+
+    await user.type(screen.getByLabelText("Token"), "fixture-new-token");
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledWith(
+        connector.id,
+        expect.objectContaining({
+          base_url: "https://collector.example.invalid",
+          auth: { token: "fixture-new-token" },
+        }),
+      ),
+    );
+  });
+
   it("hydrates and round-trips additional credential and config variables", async () => {
     const legacyConnector = {
       ...connector,
@@ -602,6 +642,72 @@ describe("Integrations page", () => {
         }),
       ),
     );
+  });
+
+  it("keeps ticket sync off for a row that stores the text false", async () => {
+    const legacy = {
+      ...connector,
+      kind: "jira",
+      name: "Legacy Jira",
+      base_url: "https://tickets.example.test",
+      config: { ticket_sync_enabled: "false" },
+    };
+    apiMocks.listIntegrationConnectors.mockResolvedValue({
+      items: [legacy],
+      total: 1,
+    });
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Bi-directional ticket sync")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Save sync settings" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledWith(
+        legacy.id,
+        expect.objectContaining({
+          config: expect.objectContaining({ ticket_sync_enabled: false }),
+        }),
+      ),
+    );
+  });
+
+  it("keeps saved credentials for the same server written another way", async () => {
+    const github = {
+      ...connector,
+      id: "22222222-2222-2222-2222-222222222222",
+      kind: "github",
+      name: "GitHub",
+      base_url: null,
+      auth_keys: ["token"],
+    };
+    const kinds = await apiMocks.listIntegrationKinds();
+    kinds.items[0] = { ...kinds.items[0], default_origin: "https://api.github.com" };
+    apiMocks.listIntegrationKinds.mockResolvedValue(kinds);
+    apiMocks.listIntegrationConnectors.mockResolvedValue({
+      items: [connector, github],
+      total: 2,
+    });
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Status API")).toBeTruthy();
+
+    await user.click(screen.getAllByRole("button", { name: "Edit" })[0]);
+    const baseUrl = screen.getByLabelText("Base URL") as HTMLInputElement;
+    for (const same of [
+      "https://status.example.test:443/v2",
+      "https://STATUS.example.test./v2",
+    ]) {
+      await user.clear(baseUrl);
+      await user.type(baseUrl, same);
+      expect(screen.queryByText(/stored credentials will not be kept/)).toBeNull();
+    }
+
+    await user.click(screen.getAllByRole("button", { name: "Edit" })[1]);
+    const githubUrl = screen.getByLabelText("Base URL") as HTMLInputElement;
+    await user.type(githubUrl, "https://api.github.com");
+    expect(screen.queryByText(/stored credentials will not be kept/)).toBeNull();
+    await user.clear(githubUrl);
+    await user.type(githubUrl, "https://ghe.example.test");
+    expect(screen.getByText(/stored credentials will not be kept/)).toBeTruthy();
   });
 
   it("configures Jira status mapping and shows the signed webhook URL", async () => {

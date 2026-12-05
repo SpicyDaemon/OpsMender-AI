@@ -4940,8 +4940,10 @@ class TestIntegrationConnectors:
         assert custom["adapter_available"] is True
         assert custom["capabilities"][0]["action"] == "test_connection"
         assert custom["base_url_placeholder"] == "https://service.example.com"
+        # Every kind with an address of its own takes a private CA (M1-157).
         assert [field["name"] for field in custom["credential_fields"]["pat"]] == [
-            "token"
+            "token",
+            "ca_cert",
         ]
         assert {field["name"] for field in custom["config_fields"]} == {
             "headers",
@@ -4957,13 +4959,15 @@ class TestIntegrationConnectors:
         assert gitlab["adapter_available"] is True
         assert "Enterprise Server" in github["base_url_helper"]
         assert [field["name"] for field in github["credential_fields"]["pat"]] == [
-            "token"
+            "token",
+            "ca_cert",
         ]
         assert {field["name"] for field in github["credential_fields"]["app"]} == {
             "app_id",
             "installation_id",
             "private_key",
             "installation_token",
+            "ca_cert",
         }
         assert {field["name"] for field in github["config_fields"]} == {
             "owner",

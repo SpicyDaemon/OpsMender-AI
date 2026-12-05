@@ -6,8 +6,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import pytest
 
 from backend.config_loader import set_env_path
-from backend.db.models import ApprovalRequest, AuditEntry, Incident, Service
+from backend.db.models import (
+    ApprovalRequest,
+    AuditEntry,
+    Incident,
+    ModelConfig,
+    Service,
+)
 from backend.db.models import Session as SessionModel
+from backend.db.repos import SessionRepo
 from scripts import seed_demo
 
 
@@ -78,6 +85,18 @@ async def test_seed_demo_services_have_mcp_allowlists(tmp_path, monkeypatch):
                 .scalars()
                 .all()
             )
+            default_models = (
+                (
+                    await db.execute(
+                        select(ModelConfig).where(ModelConfig.is_default.is_(True))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            occupancy = await SessionRepo.active_occupancy_by_model_config(
+                db, scenario_rows[0][1].org_id
+            )
     finally:
         await engine.dispose()
 
@@ -147,6 +166,17 @@ async def test_seed_demo_services_have_mcp_allowlists(tmp_path, monkeypatch):
     assert len(approvals) == 1
     assert approvals[0].session_id == tier1_session.id
     assert approvals[0].status == "pending"
+
+    # The session held for approval runs on the seeded default model, so the
+    # Orchestration page names that model and counts it in the model's slots.
+    assert len(default_models) == 1
+    default_model = default_models[0]
+    assert tier1_session.model_config_id == default_model.id
+    assert (tier1_session.model_provider, tier1_session.model_id) == (
+        default_model.provider,
+        default_model.model_id,
+    )
+    assert occupancy == {default_model.id: 1}
 
     tier2_incident, tier2_session = scenarios[2]
     assert tier2_incident.status == "in_progress"

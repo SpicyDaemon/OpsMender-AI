@@ -90,6 +90,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Session Orchestration page no longer prints `None` where a session
+  has no value. The Running table's Model column read `None` for a session
+  with no saved model config, the Priority column of both tables read
+  `None` for a session whose incident has no priority or that has no
+  incident, and the Queue table's Reason column read `None` for a queued
+  session with no recorded reason. They now read "Not assigned", "Not set"
+  and "Not recorded". The demo seed's Tier 1 session, which waits for
+  approval, carried the default model's provider and model but not its
+  saved config, so the page showed `None` as its model and every model's
+  capacity as `0/∞`. The seed now points that session at the seeded
+  "Claude Sonnet (default)" config, so the page names that model and counts
+  the session in its capacity, as `1/∞`: the seed sets no concurrency
+  limit. Its completed sessions still point at no config. A session started
+  without a saved model config, such as a Tier 1 session the CLI starts,
+  still shows "Not assigned" and holds no slot, even when it runs on a
+  saved config that matches its provider and model or on the default
+  config.
 - Paging > Services no longer asks for an admin's lists when an operator
   opens it. Each visit asked twice for the saved integrations and the
   integration kinds, which only an admin may read: both answered 403

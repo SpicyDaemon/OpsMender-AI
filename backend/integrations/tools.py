@@ -304,6 +304,10 @@ class IntegrationToolRuntime:
                     )
                 )
             for capability in adapter.capabilities:
+                if capability.action == "test_connection":
+                    # A connector's health is the operator's Test, not the
+                    # model's: a session's test overwrote it (M1-151).
+                    continue
                 name = _tool_name(connector.kind, capability.action, connector.id)
                 authored_operation = (
                     OperationClassification(
@@ -466,13 +470,6 @@ class IntegrationToolRuntime:
                         ok=False,
                         error=f"Invalid ticket sync payload: {exc}",
                     )
-            if descriptor.capability.action == "test_connection":
-                await IntegrationConnectorRepo.mark_status(
-                    db,
-                    connector,
-                    status="healthy" if result.ok else "error",
-                    error=result.error,
-                )
             await db.commit()
         payload = {
             "ok": result.ok,

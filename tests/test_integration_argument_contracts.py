@@ -472,7 +472,9 @@ async def test_the_planner_is_shown_each_tools_arguments(integration_factory):
         'issue_type (string, default "Task"), description (string), '
         "incident_id (string)."
     )
-    assert described[by_action["test_connection"].name].endswith("Arguments: none.")
+    # A connector's health is the operator's Test: a session is not given
+    # the connection test (M1-151).
+    assert "test_connection" not in by_action
 
 
 async def test_a_description_carries_one_argument_list(integration_factory):

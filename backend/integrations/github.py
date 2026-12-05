@@ -21,7 +21,9 @@ from backend.integrations.http import (
     default_http_client,
     path_segment,
     path_value,
+    status_text,
 )
+from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
 
 
@@ -167,7 +169,7 @@ class GitHubAdapter(IntegrationAdapter):
             detail = body.get("message") if isinstance(body, dict) else None
         except ValueError:
             detail = None
-        return f"GitHub HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        return status_text("GitHub", response) + (f": {detail}" if detail else "")
 
     async def _request(
         self,
@@ -199,14 +201,47 @@ class GitHubAdapter(IntegrationAdapter):
         return response, None
 
     async def test_connection(self, connector, auth):
-        path = "/installation/repositories" if connector.auth_type == "app" else "/user"
-        response, failure = await self._request(connector, auth, "GET", path)
+        if connector.config.get("repo"):
+            # Read the default repository: it proves the credential and that
+            # it reaches what the connector works on (M1-151).
+            owner, repo = self._repo(connector, None, None)
+            name = f"{owner}/{repo}"
+            data, failure = await probe(
+                "GitHub",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/repos/{path_segment(owner, 'owner')}/{path_segment(repo, 'repo')}",
+                ),
+                expect="full_name",
+                scope=f"repository '{name}'",
+            )
+            if failure:
+                return failure
+            permissions = data.get("permissions")
+            access = (
+                " It may read the repository but not write to it."
+                if isinstance(permissions, dict) and not permissions.get("push")
+                else ""
+            )
+            return IntegrationResult.success(
+                detail=f"GitHub accepted the credential for repository {name}.{access}"
+            )
+        app = connector.auth_type == "app"
+        data, failure = await probe(
+            "GitHub",
+            self._request(
+                connector, auth, "GET", "/installation/repositories" if app else "/user"
+            ),
+            expect="total_count" if app else "login",
+        )
         if failure:
             return failure
-        data = response.json()
-        identity = data.get("login") or data.get("total_count") or "installation"
+        identity = "installation" if app else data["login"]
         return IntegrationResult.success(
-            detail=f"GitHub credentials accepted ({identity})."
+            detail=f"GitHub accepted the credential ({identity}). No default "
+            "repository is set, so none was checked."
         )
 
     async def get_repository(

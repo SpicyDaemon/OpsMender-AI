@@ -46,7 +46,10 @@ async def test_zendesk_test_connection_pat():
         cred = base64.b64encode(b"agent@acme.com/token:zd-token").decode()
         assert request.headers["authorization"] == f"Basic {cred}"
         assert request.url.path == "/api/v2/users/me.json"
-        return httpx.Response(200, json={"user": {"id": 1, "name": "Agent"}})
+        # Zendesk names the role; an end user does not pass (M1-151).
+        return httpx.Response(
+            200, json={"user": {"id": 1, "name": "Agent", "role": "agent"}}
+        )
 
     transport = httpx.MockTransport(handler)
 
@@ -68,7 +71,9 @@ async def test_zendesk_test_connection_pat():
 async def test_zendesk_test_connection_oauth():
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["authorization"] == "Bearer oauth-tok"
-        return httpx.Response(200, json={"user": {"name": "OAuth User"}})
+        return httpx.Response(
+            200, json={"user": {"id": 2, "name": "OAuth User", "role": "admin"}}
+        )
 
     transport = httpx.MockTransport(handler)
 
@@ -265,10 +270,11 @@ async def test_freshservice_test_connection():
     async def handler(request: httpx.Request) -> httpx.Response:
         cred = base64.b64encode(b"fs-key:X").decode()
         assert request.headers["authorization"] == f"Basic {cred}"
-        assert "/api/v2/agents/me" in request.url.path
-        return httpx.Response(
-            200, json={"agent": {"first_name": "Jane", "last_name": "Ops"}}
-        )
+        # The ticket list the connector reads, not an agent route the
+        # 2026-11-05 evaluation could not confirm (M1-151).
+        assert request.url.path == "/api/v2/tickets"
+        assert request.url.params["per_page"] == "1"
+        return httpx.Response(200, json={"tickets": []})
 
     transport = httpx.MockTransport(handler)
 
@@ -283,7 +289,7 @@ async def test_freshservice_test_connection():
         connector, auth
     )
     assert result.ok
-    assert "Jane" in result.data["detail"]
+    assert result.data["detail"] == "Freshservice accepted the key."
 
 
 async def test_freshservice_get_ticket():

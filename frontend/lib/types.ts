@@ -991,6 +991,20 @@ export interface BotConnectorListResponse {
   total: number;
 }
 
+/** A chat channel as any member sees it to route a stage to it: these four
+ *  fields only (GET /bot-connectors/routing-channels). */
+export interface RoutingChannel {
+  id: string;
+  name: string;
+  platform: BotConnectorPlatform;
+  is_enabled: boolean;
+}
+
+export interface RoutingChannelListResponse {
+  items: RoutingChannel[];
+  total: number;
+}
+
 export interface BotConnectorUpsert {
   name: string;
   platform: BotConnectorPlatform;

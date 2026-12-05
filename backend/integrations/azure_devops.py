@@ -20,7 +20,70 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe, rejected
 from backend.integrations.registry import register_adapter
+
+
+async def prove_identity(
+    provider: str, request, *, limited: bool = False
+) -> tuple[IntegrationResult | None, bool]:
+    """Read the connection data: why it does not show a signed-in user (or
+    ``None``), and whether it proved one.
+
+    A public project answers an anonymous caller, so reading it proves no
+    token; the connection data names the caller (M1-151). Observed on a
+    public organization, a malformed token is served as an anonymous caller
+    ("Anonymous", a "System:PublicAccess" descriptor), which fails here, and
+    a well formed wrong PAT draws 401. Which PAT scope the connection data
+    needs is not confirmed, so with ``limited`` a refusal there (401 or 403)
+    proves nothing either way: the caller must then show it is no anonymous
+    one with ``prove_private_project``.
+    """
+    data, failure = await probe(
+        provider,
+        request,
+        expect=lambda body: (
+            isinstance(body, dict) and isinstance(body.get("authenticatedUser"), dict)
+        ),
+        limited="any" if limited else None,
+    )
+    if failure or data is None:
+        return failure, False
+    user = data["authenticatedUser"]
+    marks = " ".join(
+        str(user.get(key) or "")
+        for key in ("descriptor", "subjectDescriptor", "providerDisplayName")
+    ).lower()
+    if not user.get("id") or any(
+        mark in marks for mark in ("anonymous", "unauthenticated", "publicaccess")
+    ):
+        return rejected(provider, "it answered for an anonymous user"), False
+    return None, True
+
+
+async def prove_private_project(
+    provider: str, request, project: str
+) -> IntegrationResult | None:
+    """Why reading the project does not prove the token, or ``None``.
+
+    For a token refused the connection data: only a private project
+    (Projects - Get, ``visibility``: ``private`` or ``public``) answers no
+    anonymous caller, as Bitbucket's private repository does.
+    """
+    data, failure = await probe(
+        provider, request, expect="id", scope=f"project '{project}'"
+    )
+    if failure:
+        return failure
+    if str(data.get("visibility") or "").lower() != "private":
+        return IntegrationResult.failure(
+            f"{provider} could not prove the token: it may not read the "
+            f"connection data, and the project '{project}' is public, so "
+            "reading it proves nothing. Give the token a scope that can read "
+            "the connection data or the profile, or set a private project as "
+            "the default."
+        )
+    return None
 
 
 class AzureDevOpsAdapter(IntegrationAdapter):
@@ -104,15 +167,69 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            "/_apis/projects",
-            params={"api-version": "7.1", "$top": 1},
+        # Ask for a 401 rather than the sign-in page (203) a token that is
+        # not accepted would otherwise draw (M1-151).
+        suppress = {"X-TFS-FedAuthRedirect": "Suppress"}
+        project = str(connector.config.get("project") or "").strip()
+        failure, proven = await prove_identity(
+            "Azure DevOps",
+            self._request(
+                connector, auth, "GET", "/_apis/connectionData", headers=suppress
+            ),
+            limited=bool(project),
+        )
+        if failure:
+            return failure
+        repository = str(connector.config.get("repository") or "").strip()
+        if not project:
+            return IntegrationResult.success(
+                detail="Azure DevOps accepted the token. No default project is "
+                "set, so none was checked."
+            )
+        if not proven:
+            failure = await prove_private_project(
+                "Azure DevOps",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/_apis/projects/{path_segment(project, 'project')}",
+                    params={"api-version": "7.1"},
+                    headers=suppress,
+                ),
+                project,
+            )
+            if failure:
+                return failure
+            if not repository:
+                return IntegrationResult.success(
+                    detail=f"Azure DevOps accepted the token for the private "
+                    f"project '{project}'."
+                )
+        # Read the deepest default: the token must reach it.
+        path = f"/_apis/projects/{path_segment(project, 'project')}"
+        scope = f"project '{project}'"
+        if repository:
+            path = (
+                f"/{path_segment(project, 'project')}/_apis/git/repositories/"
+                f"{path_segment(repository, 'repository')}"
+            )
+            scope = f"repository '{repository}' of project '{project}'"
+        _, failure = await probe(
+            "Azure DevOps",
+            self._request(
+                connector,
+                auth,
+                "GET",
+                path,
+                params={"api-version": "7.1"},
+                headers=suppress,
+            ),
+            expect="id",
+            scope=scope,
         )
         return failure or IntegrationResult.success(
-            detail=f"Azure DevOps connection accepted ({response.status_code})."
+            detail=f"Azure DevOps accepted the token for the {scope}."
         )
 
     async def get_repository(

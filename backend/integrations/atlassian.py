@@ -26,6 +26,7 @@ from backend.integrations.http import (
     required,
     response_error,
 )
+from backend.integrations.probe import probe, rejected
 from backend.integrations.registry import register_adapter
 
 
@@ -175,13 +176,68 @@ class BitbucketAdapter(IntegrationAdapter):
         )
 
     async def test_connection(self, connector, auth):
-        if self._edition(connector) == "cloud":
-            path = "/user"
-        else:
-            path = "/application-properties"
-        response, failure = await self._request(connector, auth, "GET", path)
+        cloud = self._edition(connector) == "cloud"
+        repo_set = bool(connector.config.get("repo"))
+        # The account proves the credential: a public repository may answer
+        # a wrong one as it answers anyone. Data Center's application
+        # properties answer without a credential; its user list does not
+        # (M1-151).
+        identity = (
+            self._request(connector, auth, "GET", "/user")
+            if cloud
+            else self._request(connector, auth, "GET", "/users", params={"limit": 1})
+        )
+        _, failure = await probe(
+            "Bitbucket",
+            identity,
+            expect="uuid" if cloud else "values",
+            limited="refusal" if repo_set else None,
+        )
+        if repo_set:
+            scope, repo = self._scope(connector)
+            path = (
+                f"/repositories/{path_segment(scope, 'workspace')}/{path_segment(repo, 'repo')}"
+                if cloud
+                else f"/projects/{path_segment(scope, 'project')}/repos/{path_segment(repo, 'repo')}"
+            )
+            data, missing = await probe(
+                "Bitbucket",
+                self._request(connector, auth, "GET", path),
+                expect="full_name" if cloud else "slug",
+                scope=f"repository '{scope}/{repo}'",
+            )
+            name = f"{scope}/{repo}"
+            if failure is None:
+                return missing or IntegrationResult.success(
+                    detail=f"Bitbucket accepted the credential for repository {name}."
+                )
+            # A repository or workspace token may be refused the account
+            # outright, yet a private repository answers only a caller it
+            # knows.
+            private = isinstance(data, dict) and (
+                data.get("is_private") is True if cloud else data.get("public") is False
+            )
+            if private:
+                return IntegrationResult.success(
+                    detail=f"Bitbucket accepted the credential for the private "
+                    f"repository {name}."
+                )
+            if not (failure.error or "").startswith("Bitbucket rejected"):
+                return failure
+            return IntegrationResult.failure(
+                f"{failure.error} A repository or workspace token is refused the "
+                "account too; on a public repository OpsMender cannot tell it "
+                "from a wrong credential."
+            )
+        if failure and "refused this read" in (failure.error or ""):
+            return IntegrationResult.failure(
+                f"{failure.error} If this credential is limited to a repository "
+                "or workspace, set the connector's default repository and test "
+                "again."
+            )
         return failure or IntegrationResult.success(
-            detail=f"Bitbucket connection accepted ({response.status_code})."
+            detail="Bitbucket accepted the credential. No default repository is "
+            "set, so none was checked."
         )
 
     async def get_repository(
@@ -423,9 +479,41 @@ class JiraAdapter(IntegrationAdapter):
         return str(connector.config.get("edition") or "cloud") == "cloud"
 
     async def test_connection(self, connector, auth):
-        response, failure = await self._request(connector, auth, "GET", "/myself")
-        return failure or IntegrationResult.success(
-            detail=f"Jira credentials accepted ({response.json().get('displayName', 'user')})."
+        project = str(connector.config.get("project_key") or "").strip()
+        # The account proves the credential: Jira serves a wrong one as an
+        # anonymous caller, who may browse a public project but not read
+        # /myself (M1-151).
+        data, failure = await probe(
+            "Jira",
+            self._request(connector, auth, "GET", "/myself"),
+            expect=lambda body: (
+                isinstance(body, dict)
+                and any(body.get(key) for key in ("accountId", "name", "key"))
+            ),
+            # A scoped token or OAuth grant without the user scope is told
+            # "scope does not match"; the project read must then succeed.
+            limited="scope" if project else None,
+        )
+        if failure:
+            return failure
+        if project:
+            # Issues are created in the default project: read it.
+            _, failure = await probe(
+                "Jira",
+                self._request(
+                    connector,
+                    auth,
+                    "GET",
+                    f"/project/{path_segment(project, 'project_key')}",
+                ),
+                expect="key",
+                scope=f"project '{project}'",
+            )
+            return failure or IntegrationResult.success(
+                detail=f"Jira accepted the credentials for project {project}."
+            )
+        return IntegrationResult.success(
+            detail=f"Jira credentials accepted ({data.get('displayName') or 'user'})."
         )
 
     async def get_issue(self, connector, auth, issue_key: str):
@@ -606,16 +694,39 @@ class ConfluenceAdapter(IntegrationAdapter):
         space_path = (
             f"{collection}/{path_segment(space, 'space_id')}" if space else None
         )
-        response, failure = await self._request(
-            connector,
-            auth,
-            "GET",
-            collection,
-            params={"limit": 1},
+        # The current user proves the credential: a space list answers an
+        # anonymous caller with the public spaces, and Atlassian serves a
+        # wrong credential as an anonymous one (M1-151). Cloud keeps this
+        # route in the v1 API.
+        base = self._base(connector)
+        if cloud:
+            base = base.removesuffix("/api/v2") + "/rest/api"
+
+        async def current_user():
+            async with connector_http_client(self._factory()) as client:
+                return await client.get(
+                    f"{base}/user/current", headers=_atlassian_headers(connector, auth)
+                )
+
+        user, failure = await probe(
+            "Confluence",
+            current_user(),
+            expect=lambda body: (
+                isinstance(body, dict)
+                and any(
+                    body.get(key)
+                    for key in ("type", "accountId", "username", "userKey")
+                )
+            ),
+            # A token granted only page and space scopes is told "scope does
+            # not match" here; the space read must then succeed.
+            limited="scope" if space_path is not None else None,
         )
         if failure:
             return failure
-        accepted = f"Confluence connection accepted ({response.status_code})."
+        if user is not None and user.get("type") == "anonymous":
+            return rejected("Confluence", "it answered for an anonymous user")
+        accepted = "Confluence accepted the credentials."
         if space_path is None:
             return IntegrationResult.success(
                 detail=f"{accepted} No default space is set, so none was checked."

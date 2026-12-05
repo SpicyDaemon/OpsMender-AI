@@ -56,7 +56,12 @@ def _recording(adapter_class):
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"accountId": "1", "results": []})
+        # Each probe needs the provider's own answer (M1-151): Jira's and
+        # Confluence's account, Bitbucket's account and repository.
+        return httpx.Response(
+            200,
+            json={"accountId": "1", "uuid": "{1}", "full_name": "acme/svc"},
+        )
 
     adapter = adapter_class(
         http_client_factory=lambda: httpx.AsyncClient(
@@ -125,8 +130,10 @@ async def test_a_bitbucket_cloud_access_token_is_still_a_bearer_token():
     for action in ("test_connection", "get_repository"):
         result = await adapter.safe_invoke(action, cloud, {"api_token": "t"})
         assert result.ok is True, result.error
-    assert [r.headers["Authorization"] for r in requests] == ["Bearer t", "Bearer t"]
-    assert str(requests[1].url) == "https://api.bitbucket.org/2.0/repositories/acme/svc"
+    # The test reads the account, then the repository (M1-151); then the
+    # action reads the repository.
+    assert [r.headers["Authorization"] for r in requests] == ["Bearer t"] * 3
+    assert str(requests[2].url) == "https://api.bitbucket.org/2.0/repositories/acme/svc"
 
 
 def test_the_jira_form_says_when_the_email_is_needed():

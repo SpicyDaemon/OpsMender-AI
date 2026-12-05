@@ -43,6 +43,11 @@ open http://localhost:8000
 helm upgrade opsmender ./deploy/helm/opsmender -n opsmender -f my-values.yaml
 ```
 
+A browser tab left open across the upgrade reloads its page once when it
+asks for a script of the old version. If you add caching to the ingress,
+cache only `/_next/static/`, never the pages or the `.txt` route data (see
+`DOCKER.md`).
+
 ## External database
 
 Disable the bundled Postgres and point at your own:

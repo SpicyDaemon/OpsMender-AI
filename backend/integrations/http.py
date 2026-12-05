@@ -572,6 +572,27 @@ def untrusted_certificate(
 _ERROR_DETAIL_LIMIT = 300
 
 
+def rate_limited(response: httpx.Response) -> bool:
+    """A refusal that is the provider's rate limit, not a missing permission.
+
+    GitHub, among others, answers a spent limit with 403 and the headers
+    that say when to retry.
+    """
+    return response.status_code == 429 or (
+        response.status_code == 403
+        and (
+            "Retry-After" in response.headers
+            or response.headers.get("X-RateLimit-Remaining") == "0"
+        )
+    )
+
+
+def status_text(provider: str, response: httpx.Response) -> str:
+    """The "<provider> HTTP <status>" of an error, marked on a rate limit."""
+    limited = " (rate limited)" if rate_limited(response) else ""
+    return f"{provider} HTTP {response.status_code}{limited}"
+
+
 def response_error(provider: str, response: httpx.Response) -> IntegrationResult:
     detail = None
     try:
@@ -602,5 +623,5 @@ def response_error(provider: str, response: httpx.Response) -> IntegrationResult
         if len(detail) > _ERROR_DETAIL_LIMIT:
             detail = detail[:_ERROR_DETAIL_LIMIT].rstrip() + "..."
     return IntegrationResult.failure(
-        f"{provider} HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        status_text(provider, response) + (f": {detail}" if detail else "")
     )

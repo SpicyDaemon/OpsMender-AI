@@ -108,6 +108,9 @@ async def test_circleci_reads_pipeline_and_job_and_triggers_pipeline():
         path = request.url.raw_path.decode().split("?", 1)[0]
         if path == "/api/v2/me":
             return httpx.Response(200, json={"id": "user-1"})
+        if path.endswith("/project/gh%2Facme%2Fservice"):
+            # The connection test reads the default project (M1-151).
+            return httpx.Response(200, json={"slug": "gh/acme/service"})
         if path.endswith("/project/gh%2Facme%2Fservice/pipeline"):
             if request.method == "GET":
                 return httpx.Response(200, json={"items": [{"id": "p-1"}]})
@@ -159,6 +162,9 @@ async def test_azure_pipelines_reads_runs_and_queues_pipeline():
         expected = base64.b64encode(b":ado-token").decode()
         assert request.headers["authorization"] == f"Basic {expected}"
         path = request.url.path
+        if path.endswith("/_apis/connectionData"):
+            # The connection test proves the token here first (M1-151).
+            return httpx.Response(200, json={"authenticatedUser": {"id": "u1"}})
         if path.endswith("/_apis/pipelines") and request.method == "GET":
             return httpx.Response(200, json={"value": [{"id": 8, "name": "Deploy"}]})
         if path.endswith("/_apis/pipelines/8") and request.method == "GET":

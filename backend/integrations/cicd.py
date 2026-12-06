@@ -23,6 +23,8 @@ from backend.integrations.http import (
     response_error,
 )
 from backend.integrations.azure_devops import (
+    SUPPRESS_SIGN_IN,
+    judged,
     prove_identity,
     prove_private_project,
 )
@@ -365,7 +367,7 @@ class AzurePipelinesAdapter(IntegrationAdapter):
         return required(project or connector.config.get("project"), "project")
 
     async def _request(self, connector, auth, method, path, **kwargs):
-        headers = self._headers(connector, auth)
+        headers = {**self._headers(connector, auth), **SUPPRESS_SIGN_IN}
         headers.update(kwargs.pop("headers", {}))
         async with connector_http_client(self._factory()) as client:
             response = await client.request(
@@ -374,11 +376,7 @@ class AzurePipelinesAdapter(IntegrationAdapter):
                 headers=headers,
                 **kwargs,
             )
-        return (
-            (None, response_error("Azure Pipelines", response))
-            if response.status_code >= 400
-            else (response, None)
-        )
+        return judged("Azure Pipelines", response)
 
     def _path(self, connector, project, suffix):
         project = path_segment(self._project(connector, project), "project")
@@ -386,15 +384,11 @@ class AzurePipelinesAdapter(IntegrationAdapter):
 
     async def test_connection(self, connector, auth):
         project = self._project(connector)
-        # Ask for a 401 rather than the sign-in page (203) a token that is
-        # not accepted would otherwise draw, and prove the token on the
-        # connection data: a public project answers anyone (M1-151).
-        suppress = {"X-TFS-FedAuthRedirect": "Suppress"}
+        # Prove the token on the connection data: a public project answers
+        # anyone (M1-151).
         failure, proven = await prove_identity(
             "Azure Pipelines",
-            self._request(
-                connector, auth, "GET", "/_apis/connectionData", headers=suppress
-            ),
+            self._request(connector, auth, "GET", "/_apis/connectionData"),
             limited=True,
         )
         if not failure and not proven:
@@ -408,7 +402,6 @@ class AzurePipelinesAdapter(IntegrationAdapter):
                     "GET",
                     f"/_apis/projects/{path_segment(project, 'project')}",
                     params={"api-version": "7.1"},
-                    headers=suppress,
                 ),
                 project,
             )
@@ -422,7 +415,6 @@ class AzurePipelinesAdapter(IntegrationAdapter):
                 "GET",
                 self._path(connector, None, ""),
                 params={"api-version": "7.1", "$top": 1},
-                headers=suppress,
             ),
             expect="value",
             scope=f"project '{project}'",

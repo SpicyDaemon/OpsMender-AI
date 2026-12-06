@@ -63,6 +63,36 @@ _REPLACING_CONTROLLERS = frozenset(
 )
 
 
+# Request headers that never prove who calls (M1-191): content negotiation,
+# the impersonation headers, which act only for a caller already
+# authenticated, and an authenticating proxy's group and extra headers,
+# which describe the user its username header names. Any other header with
+# a value may be a credential: Authorization, the username header an
+# authenticating proxy reads (X-Remote-User by default, any name an admin
+# configures), or whatever a proxy in front of the API server checks.
+_NO_CREDENTIAL_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "content-type",
+        "user-agent",
+        "x-remote-group",
+    }
+)
+_NO_CREDENTIAL_PREFIXES = ("impersonate-", "x-remote-extra-")
+
+
+def _carries_a_credential(headers: dict[str, str]) -> bool:
+    """Whether a request header with a value may prove who calls."""
+    return any(
+        value.strip()
+        and name.lower() not in _NO_CREDENTIAL_HEADERS
+        and not name.lower().startswith(_NO_CREDENTIAL_PREFIXES)
+        for name, value in headers.items()
+    )
+
+
 def _replaces(owner: dict[str, Any], names: set[str]) -> bool:
     """Whether a listed name covers an owner reference. ``Kind`` matches
     the kind in any API group, as the setting always did; ``group/Kind``
@@ -183,10 +213,14 @@ class KubernetesAdapter(IntegrationAdapter):
         # The API server's version is readable without a credential, so it
         # proves nothing: require one and list a pod of the namespace the
         # connector works in (M1-151).
-        if not self._headers(connector, auth):
+        if not _carries_a_credential(self._headers(connector, auth)):
             return IntegrationResult.failure(
                 "Kubernetes needs a credential: a bearer token, or request "
-                "headers that carry one."
+                "headers that carry one (an Authorization header, or the "
+                "header an authenticating proxy in front of the API server "
+                "reads). Accept, Content-Type, User-Agent, impersonation "
+                "headers and an authenticating proxy's group and extra "
+                "headers carry none."
             )
         namespace = self._namespace(connector, None)
         _, failure = await probe(

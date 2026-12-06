@@ -90,6 +90,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connector's health now follows its real calls, not only its **Test**. A
+  connector whose calls the provider refused with 401 kept reading healthy
+  until an admin pressed Test, and one moved to another address or given
+  other credentials kept the health of the old ones: a Jenkins connector
+  moved to another port, its credentials entered again, still read healthy.
+  Now, when the provider rejects the credential in three calls in a row, the
+  connector reads error, with the number of calls and the last answer, and
+  says to check the credential and press Test. A rejection is an answer of
+  HTTP 401, or Azure DevOps' or Azure Pipelines' sign-in page with HTTP 203,
+  on which every Azure action fails. "In a row" means with no successful
+  call in between, over any length of time; a
+  403 (a missing permission), a 404, a rate limit, a timeout, a network
+  error and Atlassian's 401 "scope does not match" say nothing certain about
+  the credential, so they neither count nor start the count again. A token
+  the provider echoes in its answer is masked in the last error, as in a
+  tool result. A successful call after that error sets it back to configured
+  (saved, not tested), since the provider took the credential again but only
+  a Test proves the rest; an error a Test wrote stays until the next Test,
+  and a Test starts the count again. A save that changes the connector's
+  scheme, host or port, its kind, its sign-in method or its credentials
+  (clearing them too), and enabling a disabled connector again, make it read
+  configured, as a new connector does, with no count, last error or check
+  time, until its next Test; the admin audit shows the status and the count
+  before and after. A rename, another path on the same host or other
+  settings keep its health. The count is a new column (`auth_failures`, zero
+  for every existing connector). The health write runs after the call's
+  result is returned, in its own task, after the same server's earlier write
+  for that connector: a healthy connector's successful calls write nothing,
+  a slow, failed or cancelled write leaves the call's result as it was, and
+  a stopping server waits up to five seconds for these writes before it
+  closes its database connections. A Test, a save and enabling again store
+  exactly the health they decided, even when real calls changed it while
+  they ran. What this does not catch: a provider that answers a wrong
+  credential with something other than 401 never raises the count (Linear, a
+  failed Google token request, a redirect to a sign-in page); a provider
+  that serves a wrong credential as an anonymous caller (Jira on a public
+  project, Argo CD with anonymous access) can start the count again with a
+  success; a rejection and a success made at the same moment, or by two
+  server processes, can leave the count at one; ticket sync and the reads
+  made before an approval is asked do not change health.
+- A Viewer who opens an AI session's page, which Activity and the
+  Dashboard link to, now sees Access denied, as on the other pages kept
+  for admins and operators. Before, the page asked for the session, got
+  403 and said "Session not found". The admin's Notification Channels
+  view now says when its channel list could not be loaded, with a Retry
+  button; before, a failed load showed an empty list. The dashboard's
+  role tests now answer each page's requests from a table of who may call
+  each route, kept equal to the server's role checks by a backend test,
+  so a page that asks for data its user's role cannot read fails a test.
+  No other page a Viewer or an Operator can open asks for data their role
+  cannot read.
 - A connector's **Test** now proves the credential and what the connector
   is set up for. Before, on test doubles of each provider, several tests
   passed with a wrong credential or a page from a proxy: Ansible read a
@@ -130,6 +181,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   below 400 from the path you name, and Argo CD keeps its own test. AI
   sessions are no longer given the connection test as a tool, so only an
   operator's Test changes a connector's health.
+- Azure DevOps, Azure Pipelines and Argo CD now prove the credential
+  outside Test as well. Azure DevOps answers a token it does not accept
+  with its sign-in page and HTTP 203 unless asked for a 401 (this rests on
+  community reports, not on Microsoft's reference), and only Test asked: a
+  session's `get_file` with an expired token could return the sign-in page
+  as the file, and the other actions could fail on reading it. Every
+  Azure DevOps and Azure Pipelines request now asks for a 401, and a 203
+  fails any action as a rejected credential, with the message Test gives,
+  "rejected the credential (... HTTP 203: it answered with its sign-in
+  page)"; an HTML file in a repository, answered 200, is still returned as
+  the file. Argo CD's Test passed a wrong token when the server has
+  anonymous access on, since Argo CD then serves it as the anonymous user.
+  Test now first reads the session's user info, which says whether the
+  token was signed in, then the application as before: a token Argo CD
+  refuses there still fails with Argo CD's reason (an expired token, an
+  invalid session), and a token served without being signed in fails as
+  not proven. A server with authentication turned off signs nobody in, so
+  its Test now fails. A
+  Kubernetes connector with custom authentication passed Test with headers
+  that carry no credential (Accept, Content-Type, User-Agent, impersonation
+  headers, an authenticating proxy's group and extra headers) where the
+  cluster lets anonymous callers list pods; it now needs another header
+  with a value, such as `Authorization` or the header a proxy in front of
+  the API server checks.
 - An open dashboard keeps working after OpsMender is upgraded. A browser
   that had used the previous version could show "Something went wrong"
   with a `ChunkLoadError` when it next opened a page, and a second load
@@ -868,6 +943,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"false"` used to verify the certificate anyway; it now does what the
   setting says and stops verifying. Check such connectors after the
   upgrade.
+- Custom HTTP request headers are now encrypted credentials, and the
+  connector address and settings checks cover what was left. Breaking
+  changes first: a new connector, or an update that changes a connector's
+  settings, address, kind or sign-in method, is refused while a required
+  setting is empty (Terraform Cloud's organization, Statuspage's page,
+  Sentry's organization, New Relic's account), with one message naming
+  them; renaming, enabling or disabling an older connector still works. A
+  Custom HTTP Test needs a 2xx answer (a redirect was already refused). A
+  Custom HTTP connector saved with headers in its settings cannot move to
+  another address until they are entered again or cleared. An API client
+  that leaves `headers` out of such a connector's settings now keeps them.
+  The rest: Custom HTTP has a Request headers credential, encrypted with
+  the other credentials and shown only as set; headers sent as a setting
+  are stored there, and the API no longer returns header values. An older
+  connector keeps sending the headers in its settings until new ones are
+  saved, which moves them; the encrypted ones win when both exist.
+  Request headers (Custom HTTP's and Kubernetes') must be valid HTTP
+  fields: spaces and line breaks around a value are dropped, a value with
+  a line break, another control character or a character outside ASCII
+  inside it is refused without quoting it, and `Host`, `Content-Length`,
+  `Transfer-Encoding` and `Connection` cannot be set; Custom HTTP's API
+  key header name is held to the same name rules. A call the HTTP
+  library refuses to build (an older header or a token with a stray line
+  break, an address it cannot read), for every kind, now fails with a
+  fixed message instead of the library's error, which quoted the header
+  value into the Test result and the connector's last error. Test
+  and its failures name the server as scheme, host and port, not the
+  path or query, which can hold a token. Test can be told what to expect:
+  a status from 200 to 299 (checked on save), a text the answer contains
+  or a key its JSON object has, so a sign-in page answering 200 fails;
+  without a text or key it says only the status was checked. A Google service account's
+  token URI is stored without the spaces around it, so sign-in no longer
+  fails on them. A SOCKS outbound proxy (`ALL_PROXY=socks5://...`) is
+  refused before each connector call with a message that names it and
+  what to do, instead of an ImportError, and the doctor's "Connector
+  addresses" check warns about it. A connector whose credentials this
+  server's secret key cannot decrypt is marked on the Integrations page
+  ("Stored credentials cannot be read: enter them again"), its Test says
+  so, and the doctor's new "Stored credentials" check names such
+  connectors and chat channels without printing anything stored; there is
+  no key rotation command. Azure DevOps and Azure Pipelines have an API
+  version setting (blank is 7.1; Azure DevOps Server 2022 serves 7.0,
+  2020 6.0, 2019 5.0) and Ansible Automation an API prefix setting (blank
+  is `/api/v2/`; `/api/controller/v2/` behind the Ansible Automation
+  Platform 2.5 gateway), each refused unless it has that form. The
+  connector form no longer fills a credential field with its default, so
+  saving a Kubernetes or Custom HTTP connector without touching its
+  request headers keeps the stored ones instead of sending `{}`.
 - `opsmender config --json` no longer prints secrets. It printed every
   setting as set: the JWT secret, the bootstrap admin password, the SMTP
   password, the chat OAuth client secrets, the SAML private key, the audit
@@ -879,6 +1002,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   password and query replaced by `[masked]`. The other settings print as
   before. The text form of `opsmender config` masks an MCP server's URL
   the same way.
+- filelock moves to 4.3.2 and its floor to 4.3.0: thirty advisories on 4.2.4
+  (CVE-2026-144333 to CVE-2026-144405, among them a lock two processes can
+  hold at once and a lock file swapped for another user's file) were
+  published in December 2026 and the dependency audit caught them on a pull
+  request. filelock reaches the lock only through the audit tool itself; it
+  is not part of the shipped image. Nothing else changes.
 
 ## [1.3.0] - 2026-11-01
 

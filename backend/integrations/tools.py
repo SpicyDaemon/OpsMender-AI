@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import functools
 import json
+import logging
 import uuid
 from typing import Any
 
@@ -18,14 +21,84 @@ from backend.db.repos import (
 from backend.integrations.base import (
     IntegrationArgument,
     IntegrationCapability,
+    IntegrationResult,
     describe_arguments,
 )
+from backend.integrations.http import provider_answers
+from backend.integrations.probe import _scope_mismatch
 from backend.integrations.registry import config_flag, get_adapter
 from backend.skills.parser import (
     OperationClassification,
     OperationTierPolicy,
     SkillDefinition,
 )
+
+logger = logging.getLogger(__name__)
+
+# Azure DevOps and Azure Pipelines answer a token they do not take with
+# their sign-in page and HTTP 203 (M1-151), which an action may even return
+# as content; the adapter's own error then says nothing useful.
+_SIGN_IN_PAGE_KINDS = frozenset({"azure_devops", "azure_pipelines"})
+_SIGN_IN_PAGE = "the provider answered with its sign-in page (HTTP 203)"
+
+# Health writes still running, kept so they are not collected mid-write
+# and so shutdown and tests can wait for them (``settle_health_writes``).
+_HEALTH_WRITES: set[asyncio.Task] = set()
+# Each connector's latest write: the next one waits for it, so this
+# process's writes for a connector land in the order they were issued.
+_LAST_WRITE: dict[uuid.UUID, asyncio.Task] = {}
+# Connectors this process wrote a rejection for that no later acceptance
+# of this process followed: a success then writes even when the count it
+# read before the call was zero, since that rejection may not have landed.
+_REJECTED_HERE: set[uuid.UUID] = set()
+
+
+def _credential_verdict(
+    kind: str, result: IntegrationResult, answers: list[int]
+) -> tuple[bool | None, str]:
+    """What one real call says about the connector's credential (M1-190),
+    and the cause to show for a rejection: ``True`` when the provider
+    rejected it, ``False`` when the call succeeded on the provider's answer,
+    ``None`` when it says nothing certain.
+
+    Rejected means the provider's last answer was Azure's 203 sign-in page,
+    whatever the call returned, or a 401 the call failed on. A 403 is a
+    missing permission, and a 404, a rate limit, a timeout or a network
+    error says nothing about the credential; Atlassian's 401 "scope does not
+    match" names a credential it knows. A call that never reached the
+    provider says nothing either."""
+    cause = result.error or ""
+    if not answers:
+        return None, cause
+    last = answers[-1]
+    if last == 203 and kind in _SIGN_IN_PAGE_KINDS:
+        return True, _SIGN_IN_PAGE
+    if result.ok:
+        return False, cause
+    if last == 401:
+        return (None if _scope_mismatch(cause) else True), cause
+    return None, cause
+
+
+def _forget_write(connector_id: uuid.UUID, task: asyncio.Task) -> None:
+    if _LAST_WRITE.get(connector_id) is task:
+        del _LAST_WRITE[connector_id]
+
+
+async def settle_health_writes(timeout: float | None = None) -> None:
+    """Wait for the health writes started so far; at shutdown, for at most
+    ``timeout`` seconds, after which what is left is cancelled."""
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout is None else loop.time() + timeout
+    while _HEALTH_WRITES:
+        left = None if deadline is None else max(0.0, deadline - loop.time())
+        _, pending = await asyncio.wait(list(_HEALTH_WRITES), timeout=left)
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        # Let the finished writes leave the set.
+        await asyncio.sleep(0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -484,12 +557,15 @@ class IntegrationToolRuntime:
                     ],
                 )
             auth = IntegrationConnectorRepo.decrypt_auth(connector)
-            result = await adapter.safe_invoke(
-                descriptor.capability.action,
-                connector,
-                auth,
-                parameters or {},
-            )
+            earlier_failures = connector.auth_failures or 0
+            with provider_answers() as answers:
+                result = await adapter.safe_invoke(
+                    descriptor.capability.action,
+                    connector,
+                    auth,
+                    parameters or {},
+                )
+            verdict, cause = _credential_verdict(connector.kind, result, answers)
             link_payload = result.data.get("integration_link")
             if result.ok and isinstance(link_payload, dict):
                 try:
@@ -553,6 +629,25 @@ class IntegrationToolRuntime:
                         error=f"Invalid ticket sync payload: {exc}",
                     )
             await db.commit()
+        connector_id = descriptor.connector_id
+        if verdict is True:
+            _REJECTED_HERE.add(connector_id)
+        elif verdict is False and (earlier_failures or connector_id in _REJECTED_HERE):
+            _REJECTED_HERE.discard(connector_id)
+        else:
+            verdict = None
+        if verdict is not None:
+            # Its own task: the call has committed, and its result returns
+            # now, whether the write is slow, fails or is cancelled.
+            task = asyncio.create_task(
+                self._note_credential(
+                    connector_id, verdict, cause, _LAST_WRITE.get(connector_id)
+                )
+            )
+            _LAST_WRITE[connector_id] = task
+            _HEALTH_WRITES.add(task)
+            task.add_done_callback(_HEALTH_WRITES.discard)
+            task.add_done_callback(functools.partial(_forget_write, connector_id))
         payload = {
             "ok": result.ok,
             "data": result.data,
@@ -562,3 +657,34 @@ class IntegrationToolRuntime:
             isError=not result.ok,
             content=[TextContent(type="text", text=json.dumps(payload, default=str))],
         )
+
+    async def _note_credential(
+        self,
+        connector_id: uuid.UUID,
+        rejected: bool,
+        reason: str | None,
+        previous: asyncio.Task | None = None,
+    ) -> None:
+        """Write what a real call said about the credential (M1-190), after
+        the call's own transaction, in a session and a task of their own, so
+        the call's result and its records stand whatever happens here, and
+        after this process's previous write for the connector."""
+        if previous is not None:
+            await asyncio.wait([previous])
+        try:
+            async with self._factory() as db:
+                if rejected:
+                    await IntegrationConnectorRepo.note_rejected_credential(
+                        db, self._org_id, connector_id, reason or ""
+                    )
+                else:
+                    await IntegrationConnectorRepo.note_accepted_credential(
+                        db, self._org_id, connector_id
+                    )
+                await db.commit()
+        except Exception as exc:  # noqa: BLE001 - health never fails a call
+            logger.warning(
+                "Connector %s: its health after a call was not saved (%s)",
+                connector_id,
+                type(exc).__name__,
+            )

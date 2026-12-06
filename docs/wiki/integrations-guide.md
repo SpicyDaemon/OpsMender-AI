@@ -34,21 +34,48 @@ infrastructure connectors at **Admin → Integrations**.
   proxy performs the final resolution, so the pin to the checked address
   applies to direct connections only. A name OpsMender cannot resolve, or
   cannot resolve within the limit, is passed to the proxy unchecked. A
-  host listed in `NO_PROXY` connects directly. A kind that uses its
+  host listed in `NO_PROXY` connects directly. A SOCKS proxy
+  (`ALL_PROXY=socks5://...`) is not supported for connector calls: each
+  call is refused with a message that says so; use an http proxy, or list
+  the connector's host in `NO_PROXY`. A kind that uses its
   provider's own address (Linear, Notion, Google Docs, New Relic, Asana)
   takes no base URL. `opsmender doctor` lists the enabled
-  connectors whose saved address these rules refuse.
+  connectors whose saved address these rules refuse, and warns when the
+  outbound proxy is a SOCKS proxy.
 - Changing a connector's scheme, host or port, its kind, its
   authentication method or a Google service account's token URI drops its
   stored credentials: enter them again in the same save, or the save is
   refused. Another path on the same host, a default port (`:443`), a
   trailing dot and the kind's own default address written out (for
   example `https://api.github.com` for a blank GitHub address) keep them.
-  Custom HTTP headers saved as configuration are not encrypted credentials
-  and do follow an address change: keep secrets out of them. An update
-  checks only what it changes, so a connector saved before these rules
-  can still be renamed or disabled. The admin audit records the old and
-  new scheme, host and port.
+  Custom HTTP's **Request headers** are a credential, encrypted and never
+  shown again. A Custom HTTP connector saved before that keeps its headers
+  in its configuration and still sends them; the page shows them as a
+  stored credential, saving new headers moves them to the encrypted
+  credentials, and a change of address is refused until they are entered
+  again. With the **Custom headers** sign-in method the headers are the
+  credential, so they must be entered again; with any other sign-in method
+  they may instead be cleared by entering `{}`. Request headers (Custom
+  HTTP's and Kubernetes') must be a JSON object of valid HTTP field
+  names and text values: spaces and line breaks around a value are
+  dropped, a value with a line break, another control character or a
+  character outside ASCII inside it is refused, and `Host`,
+  `Content-Length`, `Transfer-Encoding` and `Connection` cannot be set.
+  Custom HTTP's API key **Header name** follows the same name rules.
+  An update checks only what it changes, so a connector saved before
+  these rules can still be renamed or disabled. The admin audit records
+  the old and new scheme, host and port.
+- A call whose request the HTTP library refuses to build (a header or a
+  token with a line break inside it, an address it cannot read) fails with
+  a fixed message that never quotes the header, token or address.
+- A connector whose stored credentials this server's secret key
+  (`OPSMENDER_SECRET_KEY`, or `OPSMENDER_JWT_SECRET` when it is not set)
+  cannot decrypt is marked on the page: "Stored credentials cannot be
+  read: enter them again". This happens when the key changed or another
+  server saved the row. `opsmender doctor`'s "Stored credentials" check
+  names such connectors and chat channels. There is no key rotation
+  command yet: keep the key, or enter the credentials again after
+  changing it.
 - Every kind with a base URL has an optional **CA certificate** field for a
   server whose certificate comes from a private certificate authority:
   paste the authority's PEM certificate, or the server's own certificate
@@ -58,12 +85,21 @@ infrastructure connectors at **Admin → Integrations**.
   setting takes `true` or `false` (the text `"false"` and `0` are false),
   a choice must be one of its options (or a value the adapter reads, such
   as the `data_center` and `on_prem` editions), and a JSON setting must be
-  an object.
+  an object. A required setting (Terraform Cloud's organization,
+  Statuspage's page, Sentry's organization, New Relic's account) is
+  refused when it is empty on a new connector, and on an update that
+  changes the configuration, the address, the kind or the sign-in method;
+  a connector saved without one can still be renamed, enabled or
+  disabled.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
   status, timestamp, and the last error. The probe is a read that needs the
   credential, and it passes only on the provider's own JSON answer: a
   rejected credential, a page from a proxy or a sign-in screen answering
-  200, and Azure DevOps' sign-in answer (HTTP 203) all fail. Some providers
+  200, and Azure DevOps' sign-in answer (HTTP 203) all fail. Azure DevOps
+  and Azure Pipelines ask for a 401 instead of the sign-in page on every
+  request, and a 203 fails any of their actions as a rejected credential,
+  so a session never receives the sign-in page as a file or a result.
+  Some providers
   serve a wrong credential as an anonymous caller, who may read a public
   repository or project, so **Test** first reads a route about the caller
   (the account, the current user, Azure DevOps' connection data) and fails
@@ -87,14 +123,45 @@ infrastructure connectors at **Admin → Integrations**.
   from a wrong credential. A rejected credential, a missing permission, a
   rate limit, a wrong address, an untrusted certificate and an unreachable
   default each get their own message. Kubernetes needs a token or request
-  headers, and lists one pod of the namespace (`default` when none is set);
+  headers that can carry a credential (Accept, Content-Type, User-Agent,
+  impersonation headers and an authenticating proxy's group and extra
+  headers cannot), and lists one pod of the namespace (`default` when none
+  is set);
   Ansible reads the job templates rather
   than the ping route, which answers without a credential; Zendesk fails
   for an end user or the anonymous user; Freshservice reads the ticket
-  list. Custom HTTP probes whatever path you name, so it still passes on
-  any answer below 400.
-- **Test** is the operator's: AI sessions are not given the connection
-  test as a tool, so a session cannot change a connector's health.
+  list. Custom HTTP probes whatever path you name and needs a 2xx answer
+  (a redirect is refused). Set its **Expected status** (200 to 299),
+  **Expected text** or **Expected JSON key** to make **Test** check the
+  answer too, so that a sign-in page answering 200 fails; without an
+  expected text or key, **Test** says it checked only the status. Its
+  messages name the server as scheme, host and port, never the path or
+  query.
+- **Test** is the operator's: AI sessions are not given the connection test
+  as a tool. Real calls change health in one way only: when the provider
+  rejects the credential in three calls in a row, the connector reads error
+  and says so. A rejection is HTTP 401, or Azure DevOps' or Azure Pipelines'
+  sign-in page with HTTP 203, on which every Azure action fails. "In a row"
+  means with no successful call in between, over any length of time. A 403,
+  a 404, a rate limit, a timeout, a network error and Atlassian's 401
+  "scope does not match" say nothing certain about the credential: they
+  neither count nor start the count again. A successful
+  call after that error sets it back to configured (saved, not tested); an
+  error a **Test** wrote stays until the next Test.
+- What real calls cannot tell: a provider that answers a wrong credential
+  with something other than 401 never raises the count (Linear, a failed
+  Google token request, a redirect to a sign-in page), and a provider that
+  serves a wrong credential as an anonymous caller (Jira on a public
+  project, Argo CD with anonymous access) can start the count again with a
+  successful call. Ticket sync and the reads made before an approval is
+  asked do not change health. **Test** remains the check that proves a
+  connector.
+- Saving another scheme, host or port, kind, sign-in method or other
+  credentials (cleared ones included), or enabling a disabled connector
+  again, makes the connector read configured, as a new connector does, with
+  no last error and no check time, until its next **Test**. A rename, a
+  change of path on the same host or a change of settings keeps its health;
+  disabling it sets disabled as before.
 - Disabled connectors are not exposed to incident sessions.
 - Enabled capabilities become internal tools governed by the same Skill Gate,
   safety tier, approval queue, and audit trail as MCP tools. Mutating actions
@@ -352,7 +419,11 @@ fails and asks for the `ref`, with the cause.
 - Services: leave the base URL blank and configure the Organization, Default
   project, and Default repository fields.
 - Server: enter the collection base URL; the Organization field is then not
-  needed.
+  needed. Set **API version** to the REST API version the server serves:
+  per Microsoft's REST API versioning page, Azure DevOps Server 2022
+  serves up to 7.0, Server 2020 up to 6.0 and Server 2019 up to 5.0.
+  Blank means 7.1, the current version of Azure DevOps Services. A value
+  such as `7.0` or `7.1-preview.1` is accepted; anything else is refused.
 - PAT authentication asks for Token; OAuth asks for Access token.
 
 Capabilities cover Repos repository/file and pull-request workflows plus
@@ -424,7 +495,10 @@ version `2026-03-11`.
 ### Kubernetes
 
 Enter the Kubernetes API server URL and store a service-account token as
-`{"token":"..."}`. A private cluster CA goes in the **CA certificate** field
+`{"token":"..."}`. With custom authentication, the request headers must
+include one that can carry a credential: `Authorization`, or the header the
+proxy in front of the API server checks (an authenticating proxy's username
+header, such as `X-Remote-User`). A private cluster CA goes in the **CA certificate** field
 (`ca_cert`, stored with the encrypted credentials). Common config:
 `{"namespace":"production","verify_tls":true}`.
 
@@ -464,7 +538,8 @@ triggers require approval.
 ### Azure Pipelines
 
 Configure `{"organization":"acme","project":"Operations"}` and leave the base
-URL blank for Azure DevOps Services, or provide a self-hosted collection URL.
+URL blank for Azure DevOps Services, or provide a self-hosted collection URL
+with the server's **API version**, as for Azure DevOps above.
 PAT credentials use `{"token":"..."}`; OAuth uses
 `{"access_token":"..."}`. Pipeline/run reads are safe and running a pipeline
 requires approval.
@@ -485,9 +560,16 @@ token. Config may set `{"application":"production-service"}`. Application
 health, sync state, and managed-resource diff reads are safe. Sync and rollback
 always require Operator Approval.
 
-**Test** reads the default application with the token, or lists the
-applications the token can see when no default is set, and accepts only Argo
-CD's own answer. A rejected token, an application the token may not read and
+**Test** first reads the session's user info, which Argo CD answers whatever
+the token and which says whether the token was signed in. It then reads the
+default application with the token, or lists the applications the token can
+see when no default is set, and accepts only Argo CD's own answer. A token
+Argo CD refuses there fails with Argo CD's reason (an expired token, an
+invalid session). A token that was not signed in but was served anyway fails
+as not proven: with anonymous access on, Argo CD serves a wrong token as the
+anonymous user, who may read applications, and a server with authentication
+turned off (`server.disable.auth`) signs nobody in, so **Test** cannot prove
+a token there. A rejected token, an application the token may not read and
 an address that is not Argo CD's API (the web interface, a proxy) each get
 their own message. A scoped account needs `get` on its applications (and
 `sync` to synchronize them) in Argo CD's RBAC policy.
@@ -504,7 +586,13 @@ session that meets the same certificate still reports the raw error.
 
 ### Ansible Automation
 
-Enter the AWX or Ansible Automation Controller URL. Use
+Enter the AWX or Ansible Automation Controller URL. Behind the Ansible
+Automation Platform 2.5 gateway, enter the gateway's address and set
+**API prefix** to `/api/controller/v2/`, where Red Hat's 2.5
+documentation places the controller API; blank means `/api/v2/` (AWX,
+Automation Controller 2.4 and earlier). The prefix is a path of letters,
+digits, hyphens and underscores; an address, a query or a `..` is
+refused. Use
 `{"token":"..."}` or Basic credentials
 `{"username":"...","password":"..."}`. Job-template and job reads are safe;
 template launch always requires Operator Approval. The controller ignores a

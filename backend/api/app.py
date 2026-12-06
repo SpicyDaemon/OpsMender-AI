@@ -326,6 +326,13 @@ async def _lifespan(app: FastAPI):
 
         await asyncio.gather(*background_tasks, return_exceptions=True)
 
+    # Connector health writes of the swept sessions' calls get up to five
+    # seconds to land on this engine; what is left then is cancelled
+    # (M1-190).
+    from backend.integrations.tools import settle_health_writes
+
+    await settle_health_writes(timeout=5)
+
     for stop in reversed(scheduler_stoppers):
         await stop()
     await engine.dispose()

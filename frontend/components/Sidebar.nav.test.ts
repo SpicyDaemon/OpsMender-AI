@@ -130,6 +130,7 @@ describe("requiredRolesForPath (route guard)", () => {
   });
 
   it("scopes operator-and-admin routes", () => {
+    expect(requiredRolesForPath("/dashboard/sessions/detail")).toEqual(["admin", "operator"]);
     expect(requiredRolesForPath("/dashboard/approvals")).toEqual(["admin", "operator"]);
     expect(requiredRolesForPath("/dashboard/reliability")).toEqual(["admin", "operator"]);
     expect(requiredRolesForPath("/dashboard/analytics")).toEqual(["admin", "operator"]);
@@ -161,11 +162,11 @@ describe("requiredRolesForPath (route guard)", () => {
       "/dashboard/people",
       "/dashboard/integrations",
       "/dashboard/config",
+      // No nav entry, but the API refuses a session to a Viewer (M1-194).
+      "/dashboard/sessions/detail",
     ];
     // Also open: the Viewer's own profile and Inbox preferences, and the
-    // postmortem page, which the server keeps read-only for them. The AI
-    // session page passes this check too, then says Session not found
-    // because the API refuses the session to a Viewer.
+    // postmortem page, which the server keeps read-only for them.
     const open = [
       "/dashboard",
       "/dashboard/incidents",

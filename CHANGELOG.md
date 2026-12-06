@@ -99,8 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connector reads error, with the number of calls and the last answer, and
   says to check the credential and press Test. A rejection is an answer of
   HTTP 401, or Azure DevOps' or Azure Pipelines' sign-in page with HTTP 203,
-  which counts even when an action returned the page as its content. "In a
-  row" means with no successful call in between, over any length of time; a
+  on which every Azure action fails. "In a row" means with no successful
+  call in between, over any length of time; a
   403 (a missing permission), a 404, a rate limit, a timeout, a network
   error and Atlassian's 401 "scope does not match" say nothing certain about
   the credential, so they neither count nor start the count again. A token

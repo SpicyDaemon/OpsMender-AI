@@ -104,11 +104,11 @@ infrastructure connectors at **Admin → Integrations**.
   as a tool. Real calls change health in one way only: when the provider
   rejects the credential in three calls in a row, the connector reads error
   and says so. A rejection is HTTP 401, or Azure DevOps' or Azure Pipelines'
-  sign-in page with HTTP 203 (counted even when an action returned the page
-  as its content). "In a row" means with no successful call in between, over
-  any length of time. A 403, a 404, a rate limit, a timeout, a network error
-  and Atlassian's 401 "scope does not match" say nothing certain about the
-  credential: they neither count nor start the count again. A successful
+  sign-in page with HTTP 203, on which every Azure action fails. "In a row"
+  means with no successful call in between, over any length of time. A 403,
+  a 404, a rate limit, a timeout, a network error and Atlassian's 401
+  "scope does not match" say nothing certain about the credential: they
+  neither count nor start the count again. A successful
   call after that error sets it back to configured (saved, not tested); an
   error a **Test** wrote stays until the next Test.
 - What real calls cannot tell: a provider that answers a wrong credential

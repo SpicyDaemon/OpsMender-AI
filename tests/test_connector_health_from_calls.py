@@ -423,19 +423,24 @@ async def test_azure_devops_sign_in_page_counts_as_a_rejected_credential(
         for d in runtime.descriptors
         if d.connector_id == azure_id
     }
-    for _ in range(3):
-        assert (await _call(runtime, tools["get_repository"]))["ok"] is False
-    row = await _row(factory, org_id, azure_id)
-    assert (row.status, row.auth_failures) == ("error", 3)
-    # The adapter's own error is a JSON parse failure; the cause says what
-    # the provider did.
+    for count in (1, 2, 3):
+        failed = await _call(runtime, tools["get_repository"])
+        assert failed["ok"] is False
+        # The adapter judges the 203 a rejected credential (M1-191) and the
+        # runtime reads it from the answer (M1-190): one count per call.
+        assert "HTTP 203" in failed["error"]
+        row = await _row(factory, org_id, azure_id)
+        assert row.auth_failures == count
+    assert row.status == "error"
+    # The cause is the runtime's own, whatever the adapter's text.
     assert "(last: the provider answered with its sign-in page (HTTP 203))" in (
         row.last_error
     )
-    # A read that returns the sign-in page as content is no success: it is
-    # one more rejection, and the error stays.
+    # A read answered with the sign-in page now fails (M1-191) and is one
+    # more rejection; the error stays.
     read = await _call(runtime, tools["get_file"], {"path": "README.md"})
-    assert read["ok"] is True
+    assert read["ok"] is False
+    assert "HTTP 203" in read["error"]
     row = await _row(factory, org_id, azure_id)
     assert (row.status, row.auth_failures) == ("error", 4)
 

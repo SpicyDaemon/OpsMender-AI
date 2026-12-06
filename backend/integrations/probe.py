@@ -50,6 +50,16 @@ def rejected(provider: str, reason: str) -> IntegrationResult:
     )
 
 
+def sign_in_page(provider: str) -> IntegrationResult:
+    """The rejected credential of a sign-in page answered with HTTP 203.
+
+    Azure DevOps answers a token it does not accept with its sign-in page
+    and 203, which reads as success by status alone. The message carries
+    "<provider> HTTP 203" as a refusal carries its status (M1-191).
+    """
+    return rejected(provider, f"{provider} HTTP 203: it answered with its sign-in page")
+
+
 #: How a provider says a credential it knows was granted too narrow a scope:
 #: Atlassian's "Unauthorized; scope does not match" (401) for a scoped API
 #: token or an OAuth grant. Matched as these words only, so that a wrong
@@ -85,6 +95,9 @@ def refusal(
 ) -> IntegrationResult:
     """One message for each kind of refusal, naming the default if any."""
     status = _status(failure)
+    if status == 203:
+        # Already worded as a rejected credential (``sign_in_page``).
+        return failure
     reason = (failure.error or "").rstrip(". ") or f"{provider} refused"
     if status == 429 or _RATE_LIMITED in reason:
         # Neither the credential nor the default was judged.
@@ -239,12 +252,7 @@ def judge(
         return _expected(provider, response, expect, scope)
     status = response.status_code
     if status == 203:
-        # Azure DevOps answers a token it does not accept with its sign-in
-        # page and 203, which reads as success by status alone.
-        return None, IntegrationResult.failure(
-            f"{provider} answered with a sign-in page (HTTP 203): it did not "
-            "accept the credential. Check it and save it again."
-        )
+        return None, sign_in_page(provider)
     if not isinstance(body, (dict, list)):
         return None, _not_the_api(provider, status)
     return _expected(provider, body, expect, scope)

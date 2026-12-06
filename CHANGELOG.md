@@ -130,6 +130,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   success; a rejection and a success made at the same moment, or by two
   server processes, can leave the count at one; ticket sync and the reads
   made before an approval is asked do not change health.
+- A Viewer who opens an AI session's page, which Activity and the
+  Dashboard link to, now sees Access denied, as on the other pages kept
+  for admins and operators. Before, the page asked for the session, got
+  403 and said "Session not found". The admin's Notification Channels
+  view now says when its channel list could not be loaded, with a Retry
+  button; before, a failed load showed an empty list. The dashboard's
+  role tests now answer each page's requests from a table of who may call
+  each route, kept equal to the server's role checks by a backend test,
+  so a page that asks for data its user's role cannot read fails a test.
+  No other page a Viewer or an Operator can open asks for data their role
+  cannot read.
 - A connector's **Test** now proves the credential and what the connector
   is set up for. Before, on test doubles of each provider, several tests
   passed with a wrong credential or a page from a proxy: Ansible read a
@@ -170,6 +181,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   below 400 from the path you name, and Argo CD keeps its own test. AI
   sessions are no longer given the connection test as a tool, so only an
   operator's Test changes a connector's health.
+- Azure DevOps, Azure Pipelines and Argo CD now prove the credential
+  outside Test as well. Azure DevOps answers a token it does not accept
+  with its sign-in page and HTTP 203 unless asked for a 401 (this rests on
+  community reports, not on Microsoft's reference), and only Test asked: a
+  session's `get_file` with an expired token could return the sign-in page
+  as the file, and the other actions could fail on reading it. Every
+  Azure DevOps and Azure Pipelines request now asks for a 401, and a 203
+  fails any action as a rejected credential, with the message Test gives,
+  "rejected the credential (... HTTP 203: it answered with its sign-in
+  page)"; an HTML file in a repository, answered 200, is still returned as
+  the file. Argo CD's Test passed a wrong token when the server has
+  anonymous access on, since Argo CD then serves it as the anonymous user.
+  Test now first reads the session's user info, which says whether the
+  token was signed in, then the application as before: a token Argo CD
+  refuses there still fails with Argo CD's reason (an expired token, an
+  invalid session), and a token served without being signed in fails as
+  not proven. A server with authentication turned off signs nobody in, so
+  its Test now fails. A
+  Kubernetes connector with custom authentication passed Test with headers
+  that carry no credential (Accept, Content-Type, User-Agent, impersonation
+  headers, an authenticating proxy's group and extra headers) where the
+  cluster lets anonymous callers list pods; it now needs another header
+  with a value, such as `Authorization` or the header a proxy in front of
+  the API server checks.
 - An open dashboard keeps working after OpsMender is upgraded. A browser
   that had used the previous version could show "Something went wrong"
   with a `ChunkLoadError` when it next opened a page, and a second load
@@ -856,6 +891,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   password and query replaced by `[masked]`. The other settings print as
   before. The text form of `opsmender config` masks an MCP server's URL
   the same way.
+- filelock moves to 4.3.2 and its floor to 4.3.0: thirty advisories on 4.2.4
+  (CVE-2026-144333 to CVE-2026-144405, among them a lock two processes can
+  hold at once and a lock file swapped for another user's file) were
+  published in December 2026 and the dependency audit caught them on a pull
+  request. filelock reaches the lock only through the audit tool itself; it
+  is not part of the shipped image. Nothing else changes.
 
 ## [1.3.0] - 2026-11-01
 

@@ -26,11 +26,15 @@ In the web app a Viewer sees the Dashboard, the incident list and each
 incident's summary (title, status, severity, description, current owner,
 source and times), the On Call Schedule, Activity, their Inbox (the bell in
 the top bar) and their own **My profile** and Inbox **Preferences** pages. A
-postmortem opens read-only for a Viewer who has its link. An AI session's
-page, which Activity links to, opens but says "Session not found", because the
-API refuses the session to a Viewer. Every other page shows Access denied: the
-Paging pages, Approvals, Memories, Orchestration, Reliability, Analytics,
-Reports, Models, MCP Servers, MCP Skills, People, Integrations and Settings.
+postmortem opens read-only for a Viewer who has its link. Every other page
+shows Access denied: the Paging pages, Approvals, Memories, Orchestration,
+Reliability, Analytics, Reports, Models, MCP Servers, MCP Skills, People,
+Integrations, Settings, and an AI session's page, which Activity and the
+Dashboard link to, because the API refuses the session to a Viewer. The
+pages a Viewer can open ask only for what a Viewer may read: the Dashboard's
+On-call coverage shows the start of the on-call person's id rather than a
+name, as the user list answers 403 to a Viewer, while the On Call Schedule
+names each person on call.
 
 Through the API a Viewer also reads an incident's paging panel, chain,
 postmortem, merged incidents and integration links (the commits, pull requests

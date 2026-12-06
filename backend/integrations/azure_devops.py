@@ -23,7 +23,22 @@ from backend.integrations.http import (
     response_error,
 )
 from backend.integrations.probe import probe, rejected, sign_in_page
-from backend.integrations.registry import register_adapter
+from backend.integrations.registry import (
+    AZURE_API_VERSION,
+    checked_setting,
+    register_adapter,
+)
+
+
+def with_api_version(
+    connector: IntegrationConnector, params: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """A request's query with the connector's API version, for a request
+    that names one (CI-14, M1-193)."""
+    if not params or "api-version" not in params:
+        return params
+    version = checked_setting(connector, "api_version", AZURE_API_VERSION)
+    return {**params, "api-version": version}
 
 
 #: Sent on every Azure DevOps and Azure Pipelines request: ask for a 401
@@ -196,6 +211,7 @@ class AzureDevOpsAdapter(IntegrationAdapter):
     async def _request(self, connector, auth, method, path, **kwargs):
         headers = {**self._headers(connector, auth), **SUPPRESS_SIGN_IN}
         headers.update(kwargs.pop("headers", {}))
+        kwargs["params"] = with_api_version(connector, kwargs.get("params"))
         async with connector_http_client(self._factory()) as client:
             response = await client.request(
                 method,

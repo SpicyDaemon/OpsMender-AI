@@ -636,6 +636,160 @@ class TestConnectorAddressCheck:
         )
 
 
+class TestConnectorProxyCheck:
+    """M1-193: a SOCKS proxy, which connector calls refuse, is a warning."""
+
+    async def test_a_socks_proxy_is_named_without_its_password(
+        self, factory, monkeypatch
+    ):
+        import urllib.request
+
+        monkeypatch.setattr(
+            urllib.request,
+            "getproxies",
+            lambda: {"all": "socks5h://proxy-user:proxy-pass@proxy.lab.test:1080"},
+        )
+        results = await doctor.check_connector_addresses(factory)
+        named = {r.name: r for r in results}
+        assert named["Connector addresses"].status == "ok"
+        proxy = named["Connector addresses: outbound proxy"]
+        assert proxy.status == "warn"
+        assert proxy.detail.startswith(
+            "The outbound proxy socks5h://proxy.lab.test:1080 is a SOCKS proxy"
+        )
+        assert "proxy-pass" not in proxy.detail
+
+    async def test_an_http_proxy_is_not_named(self, factory, monkeypatch):
+        import urllib.request
+
+        monkeypatch.setattr(
+            urllib.request,
+            "getproxies",
+            lambda: {"https": "http://proxy.lab.test:3128"},
+        )
+        (result,) = await doctor.check_connector_addresses(factory)
+        assert result.name == "Connector addresses"
+
+
+class TestStoredCredentialsCheck:
+    """M1-193 (FW-23): rows whose stored credentials this server's key
+    cannot decrypt are named; nothing stored is printed."""
+
+    async def test_unreadable_rows_are_named(self, factory, monkeypatch):
+        import uuid
+
+        from backend.bots.connectors.credentials import seal_credentials
+        from backend.db.models import BotConnector, Organization
+        from backend.db.repos import IntegrationConnectorRepo
+
+        monkeypatch.setenv("OPSMENDER_SECRET_KEY", "doctor-key-before")
+        org_id = uuid.uuid4()
+        async with factory() as db:
+            db.add(Organization(id=org_id, name="Doctor", slug="doctor"))
+            await db.flush()
+            await IntegrationConnectorRepo.create(
+                db,
+                org_id,
+                kind="jenkins",
+                name="Old Jenkins",
+                base_url="https://jenkins.lab.test",
+                auth_type="pat",
+                auth={"username": "ops", "api_token": "doctor-stored-token"},
+                config={},
+                is_enabled=True,
+            )
+            db.add(
+                BotConnector(
+                    org_id=org_id,
+                    name="Old Slack",
+                    platform="slack",
+                    credentials=seal_credentials(
+                        "slack", {"bot_token": "doctor-bot-token"}
+                    ),
+                    allowed_capabilities=[],
+                )
+            )
+            await db.commit()
+
+        (readable,) = await doctor.check_stored_credentials(factory)
+        assert readable.status == "ok"
+        assert readable.detail == (
+            "1 connector and 1 chat channel checked; all can be read."
+        )
+
+        monkeypatch.setenv("OPSMENDER_SECRET_KEY", "doctor-key-after")
+        async with factory() as db:
+            await IntegrationConnectorRepo.create(
+                db,
+                org_id,
+                kind="jenkins",
+                name="New Jenkins",
+                base_url="https://jenkins2.lab.test",
+                auth_type="pat",
+                auth={"username": "ops", "api_token": "doctor-new-token"},
+                config={},
+                is_enabled=True,
+            )
+            await db.commit()
+        (result,) = await doctor.check_stored_credentials(factory)
+        assert result.status == "warn"
+        assert result.detail.startswith(
+            "2 rows cannot be read with this server's secret key: connector "
+            "Old Jenkins, chat channel Old Slack."
+        )
+        assert "New Jenkins" not in result.detail
+        assert "doctor-" not in result.detail
+
+    async def test_a_channel_not_stored_as_an_object_is_named(
+        self, factory, monkeypatch
+    ):
+        import uuid
+
+        from backend.bots.connectors.credentials import seal_credentials
+        from backend.db.models import BotConnector, Organization
+
+        monkeypatch.setenv("OPSMENDER_SECRET_KEY", "doctor-key-before")
+        org_id = uuid.uuid4()
+        async with factory() as db:
+            db.add(Organization(id=org_id, name="Doctor", slug="doctor"))
+            await db.flush()
+            db.add(
+                BotConnector(
+                    org_id=org_id,
+                    name="Odd channel",
+                    platform="slack",
+                    credentials=["not", "an", "object"],
+                    allowed_capabilities=[],
+                )
+            )
+            db.add(
+                BotConnector(
+                    org_id=org_id,
+                    name="Good channel",
+                    platform="slack",
+                    credentials=seal_credentials("slack", {"bot_token": "x"}),
+                    allowed_capabilities=[],
+                )
+            )
+            await db.commit()
+        (result,) = await doctor.check_stored_credentials(factory)
+        assert result.status == "warn"
+        assert result.detail.startswith(
+            "1 row cannot be read with this server's secret key: chat channel "
+            "Odd channel."
+        )
+
+    async def test_a_database_error_is_a_warning(self):
+        def broken():
+            raise RuntimeError("relation does not exist\nLINE 1: SELECT ...")
+
+        (result,) = await doctor.check_stored_credentials(broken)
+        assert result.status == "warn"
+        assert result.detail == (
+            "Credentials check skipped: RuntimeError: relation does not exist"
+        )
+
+
 class TestPagingChainAge:
     async def test_empty_passes(self, factory):
         r = await doctor.check_paging_chain_age(factory)

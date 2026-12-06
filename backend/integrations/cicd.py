@@ -27,6 +27,7 @@ from backend.integrations.azure_devops import (
     judged,
     prove_identity,
     prove_private_project,
+    with_api_version,
 )
 from backend.integrations.probe import probe
 from backend.integrations.registry import register_adapter
@@ -369,6 +370,7 @@ class AzurePipelinesAdapter(IntegrationAdapter):
     async def _request(self, connector, auth, method, path, **kwargs):
         headers = {**self._headers(connector, auth), **SUPPRESS_SIGN_IN}
         headers.update(kwargs.pop("headers", {}))
+        kwargs["params"] = with_api_version(connector, kwargs.get("params"))
         async with connector_http_client(self._factory()) as client:
             response = await client.request(
                 method,

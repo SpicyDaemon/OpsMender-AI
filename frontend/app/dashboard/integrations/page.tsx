@@ -53,9 +53,12 @@ function fieldValue(
   values: Record<string, string>,
   field: IntegrationField,
 ): string {
-  return Object.prototype.hasOwnProperty.call(values, field.name)
-    ? values[field.name]
-    : formatFieldValue(field.default);
+  if (Object.prototype.hasOwnProperty.call(values, field.name)) {
+    return values[field.name];
+  }
+  // A credential starts blank: a default such as "{}" for request headers
+  // would otherwise be sent on every save and replace the stored value.
+  return field.group === "credentials" ? "" : formatFieldValue(field.default);
 }
 
 /**
@@ -671,9 +674,11 @@ export default function IntegrationsPage() {
     setRemovedCredentialKeys([]);
     setEnabled(connector.is_enabled);
     setNotice(
-      connector.has_auth
-        ? "Credentials are stored. Leave saved credential fields blank to keep them."
-        : "",
+      connector.auth_unreadable
+        ? "Stored credentials cannot be read: enter them again."
+        : connector.has_auth
+          ? "Credentials are stored. Leave saved credential fields blank to keep them."
+          : "",
     );
     revealForm();
   }
@@ -849,9 +854,11 @@ export default function IntegrationsPage() {
                   {connector.base_url || "Provider default endpoint"}
                 </p>
                 <p className="mt-1 text-xs text-fg-muted">
-                  {connector.has_auth
-                    ? `Credentials configured (${connector.auth_keys.join(", ") || "encrypted"})`
-                    : "No credentials stored"}
+                  {connector.auth_unreadable
+                    ? "Stored credentials cannot be read: enter them again"
+                    : connector.has_auth
+                      ? `Credentials configured (${connector.auth_keys.join(", ") || "encrypted"})`
+                      : "No credentials stored"}
                   {connector.last_checked_at
                     ? ` · checked ${formatDateTime(connector.last_checked_at)}`
                     : ""}

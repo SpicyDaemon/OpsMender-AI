@@ -1446,6 +1446,9 @@ class IntegrationConnectorResponse(BaseModel):
     auth_type: str
     auth_keys: list[str]
     has_auth: bool
+    # The stored credentials cannot be decrypted with this server's key:
+    # they must be entered again (M1-193).
+    auth_unreadable: bool = False
     config: dict[str, Any]
     is_enabled: bool
     status: str

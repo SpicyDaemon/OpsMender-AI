@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -16,7 +17,7 @@ from urllib.parse import quote, unquote, urlparse
 import httpcore
 import httpx
 
-from backend.integrations.addresses import blocked_address, check_url
+from backend.integrations.addresses import address_origin, blocked_address, check_url
 from backend.integrations.base import IntegrationResult
 
 HttpClientFactory = Callable[[], httpx.AsyncClient]
@@ -298,6 +299,32 @@ def _outbound_proxy(url: httpx.URL) -> str | None:
     return None
 
 
+def socks_proxies() -> list[str]:
+    """The SOCKS proxies the environment or the system proxy settings name
+    for connector calls, as scheme, host and port."""
+    return sorted(
+        {
+            address_origin(proxy) or proxy.split("://", 1)[0]
+            for proxy in _proxy_mounts().values()
+            if proxy and proxy.lower().startswith("socks")
+        }
+    )
+
+
+def refuse_socks_proxy(proxy: str) -> None:
+    """Refuse a SOCKS proxy with the cause (M1-193): the HTTP library needs
+    a package OpsMender does not install for it, and failed every call with
+    an ImportError instead."""
+    if not proxy.lower().startswith("socks"):
+        return
+    raise ValueError(
+        f"The outbound proxy {address_origin(proxy) or 'set'} is a SOCKS "
+        "proxy, which connector calls do not support. Use an http proxy "
+        "(HTTPS_PROXY or ALL_PROXY), or exclude the connector's host with "
+        "NO_PROXY."
+    )
+
+
 class ConnectorTransport(httpx.AsyncBaseTransport):
     """A connector's HTTP transport (M1-157).
 
@@ -323,6 +350,7 @@ class ConnectorTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         proxy = _outbound_proxy(request.url)
         if proxy is not None:
+            refuse_socks_proxy(proxy)
             timeout = request.extensions.get("timeout", {}).get("connect")
             await _checked_addresses(
                 request.url.host,
@@ -434,6 +462,69 @@ def api_base(address: str, suffix: str, marker: str | None = None) -> str:
     if path.endswith(suffix + "/") or (marker and marker in path):
         return root
     return root + suffix
+
+
+# An HTTP field name (RFC 9110 token characters).
+_FIELD_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Headers that decide where or how a request is read, which OpsMender sets
+# itself: none is a credential.
+_RESERVED_HEADERS = frozenset(
+    {"host", "content-length", "transfer-encoding", "connection"}
+)
+
+
+def checked_header_name(value: Any, label: str) -> str:
+    """One HTTP field name, stripped, or a ValueError that does not quote a
+    name that is not a valid field name (M1-193)."""
+    name = str(value).strip()
+    if not _FIELD_NAME.fullmatch(name):
+        raise ValueError(
+            f"{label}: a header name is not a valid HTTP field name "
+            "(letters, digits and !#$%&'*+-.^_`|~ only, no spaces)."
+        )
+    if name.lower() in _RESERVED_HEADERS:
+        raise ValueError(
+            f"{label}: {name} cannot be set; OpsMender sets it for each request."
+        )
+    return name
+
+
+def checked_headers(value: Any, label: str = "Request headers") -> dict[str, str]:
+    """A headers credential as a JSON object of valid HTTP fields (M1-193),
+    or a ValueError that never quotes a value, nor a name that is not a
+    valid field name.
+
+    Spaces and line breaks around a value are dropped: a pasted token with
+    a trailing newline is the common case. One left inside a value, any
+    other control character or a character outside ASCII is refused: the
+    HTTP library refuses it too, and its error quotes the value.
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else {}
+        except ValueError:
+            value = None
+    if not isinstance(value, dict) or not all(
+        isinstance(name, str)
+        and isinstance(item, (str, int, float))
+        and not isinstance(item, bool)
+        for name, item in value.items()
+    ):
+        raise ValueError(
+            f"{label} must be a JSON object of header names and text values, "
+            'such as {"X-Service-Token":"..."}.'
+        )
+    headers: dict[str, str] = {}
+    for raw_name, item in value.items():
+        name = checked_header_name(raw_name, label)
+        text = str(item).strip()
+        if any((ord(char) < 32 and char != "\t") or ord(char) > 126 for char in text):
+            raise ValueError(
+                f"{label}: the value of {name} holds a line break, another "
+                "control character or a character outside ASCII."
+            )
+        headers[name] = text
+    return headers
 
 
 def required(value: Any, name: str) -> str:

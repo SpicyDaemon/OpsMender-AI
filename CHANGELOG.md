@@ -816,12 +816,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   password and query replaced by `[masked]`. The other settings print as
   before. The text form of `opsmender config` masks an MCP server's URL
   the same way.
-- filelock moves to 4.3.2 and its floor to 4.3.0: thirty advisories on
-  4.2.4 (CVE-2026-144333 to CVE-2026-144405, among them a lock two
-  processes can hold at once and a lock file swapped for another user's
-  file) were published in December 2026 and the dependency audit caught
-  them on a pull request. filelock reaches the lock only through the audit tool
-  itself; it is not part of the shipped image. Nothing else changes.
+- filelock moves to 4.3.2 and its floor to 4.3.0: thirty advisories on 4.2.4
+  (CVE-2026-144333 to CVE-2026-144405, among them a lock two processes can
+  hold at once and a lock file swapped for another user's file) were
+  published in December 2026 and the dependency audit caught them on a pull
+  request. filelock reaches the lock only through the audit tool itself; it
+  is not part of the shipped image. Nothing else changes.
 
 ## [1.3.0] - 2026-11-01
 

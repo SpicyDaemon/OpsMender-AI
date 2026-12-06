@@ -66,6 +66,14 @@ export function navItemVisibleForRole(
   return true;
 }
 
+/** Pages with no nav entry that a role still may not open. An AI session's
+ *  page reads the session and its messages, which the server keeps for
+ *  admins and operators, so a Viewer gets Access denied there instead of a
+ *  page whose requests answer 403 and that says "Session not found". */
+const ROUTES_OUTSIDE_NAV: Pick<NavItem, "href" | "roles">[] = [
+  { href: "/dashboard/sessions", roles: ["admin", "operator"] },
+];
+
 /**
  * Roles allowed to access a dashboard path, derived from the nav model so the
  * route guard and the sidebar stay in sync. Returns ``null`` when the path is
@@ -73,8 +81,11 @@ export function navItemVisibleForRole(
  * Uses the most specific (longest) matching nav href.
  */
 export function requiredRolesForPath(pathname: string): string[] | null {
-  const items = buildNavGroups().flatMap((g) => g.items);
-  let best: NavItem | null = null;
+  const items: Pick<NavItem, "href" | "roles" | "reqRole">[] = [
+    ...buildNavGroups().flatMap((g) => g.items),
+    ...ROUTES_OUTSIDE_NAV,
+  ];
+  let best: (typeof items)[number] | null = null;
   for (const item of items) {
     if (pathname === item.href || pathname.startsWith(item.href + "/")) {
       if (!best || item.href.length > best.href.length) best = item;

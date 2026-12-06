@@ -90,6 +90,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Viewer who opens an AI session's page, which Activity and the
+  Dashboard link to, now sees Access denied, as on the other pages kept
+  for admins and operators. Before, the page asked for the session, got
+  403 and said "Session not found". The admin's Notification Channels
+  view now says when its channel list could not be loaded, with a Retry
+  button; before, a failed load showed an empty list. The dashboard's
+  role tests now answer each page's requests from a table of who may call
+  each route, kept equal to the server's role checks by a backend test,
+  so a page that asks for data its user's role cannot read fails a test.
+  No other page a Viewer or an Operator can open asks for data their role
+  cannot read.
+
 - A connector's **Test** now proves the credential and what the connector
   is set up for. Before, on test doubles of each provider, several tests
   passed with a wrong credential or a page from a proxy: Ansible read a

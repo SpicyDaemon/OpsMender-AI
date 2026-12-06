@@ -90,6 +90,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connector's health now follows its real calls, not only its **Test**. A
+  connector whose calls the provider refused with 401 kept reading healthy
+  until an admin pressed Test, and one moved to another address or given
+  other credentials kept the health of the old ones: a Jenkins connector
+  moved to another port, its credentials entered again, still read healthy.
+  Now, when the provider rejects the credential in three calls in a row, the
+  connector reads error, with the number of calls and the last answer, and
+  says to check the credential and press Test. A rejection is an answer of
+  HTTP 401, or Azure DevOps' or Azure Pipelines' sign-in page with HTTP 203,
+  on which every Azure action fails. "In a row" means with no successful
+  call in between, over any length of time; a
+  403 (a missing permission), a 404, a rate limit, a timeout, a network
+  error and Atlassian's 401 "scope does not match" say nothing certain about
+  the credential, so they neither count nor start the count again. A token
+  the provider echoes in its answer is masked in the last error, as in a
+  tool result. A successful call after that error sets it back to configured
+  (saved, not tested), since the provider took the credential again but only
+  a Test proves the rest; an error a Test wrote stays until the next Test,
+  and a Test starts the count again. A save that changes the connector's
+  scheme, host or port, its kind, its sign-in method or its credentials
+  (clearing them too), and enabling a disabled connector again, make it read
+  configured, as a new connector does, with no count, last error or check
+  time, until its next Test; the admin audit shows the status and the count
+  before and after. A rename, another path on the same host or other
+  settings keep its health. The count is a new column (`auth_failures`, zero
+  for every existing connector). The health write runs after the call's
+  result is returned, in its own task, after the same server's earlier write
+  for that connector: a healthy connector's successful calls write nothing,
+  a slow, failed or cancelled write leaves the call's result as it was, and
+  a stopping server waits up to five seconds for these writes before it
+  closes its database connections. A Test, a save and enabling again store
+  exactly the health they decided, even when real calls changed it while
+  they ran. What this does not catch: a provider that answers a wrong
+  credential with something other than 401 never raises the count (Linear, a
+  failed Google token request, a redirect to a sign-in page); a provider
+  that serves a wrong credential as an anonymous caller (Jira on a public
+  project, Argo CD with anonymous access) can start the count again with a
+  success; a rejection and a success made at the same moment, or by two
+  server processes, can leave the count at one; ticket sync and the reads
+  made before an approval is asked do not change health.
 - A Viewer who opens an AI session's page, which Activity and the
   Dashboard link to, now sees Access denied, as on the other pages kept
   for admins and operators. Before, the page asked for the session, got
@@ -101,7 +141,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a page that asks for data its user's role cannot read fails a test.
   No other page a Viewer or an Operator can open asks for data their role
   cannot read.
-
 - A connector's **Test** now proves the credential and what the connector
   is set up for. Before, on test doubles of each provider, several tests
   passed with a wrong credential or a page from a proxy: Ansible read a

@@ -95,7 +95,11 @@ infrastructure connectors at **Admin → Integrations**.
   status, timestamp, and the last error. The probe is a read that needs the
   credential, and it passes only on the provider's own JSON answer: a
   rejected credential, a page from a proxy or a sign-in screen answering
-  200, and Azure DevOps' sign-in answer (HTTP 203) all fail. Some providers
+  200, and Azure DevOps' sign-in answer (HTTP 203) all fail. Azure DevOps
+  and Azure Pipelines ask for a 401 instead of the sign-in page on every
+  request, and a 203 fails any of their actions as a rejected credential,
+  so a session never receives the sign-in page as a file or a result.
+  Some providers
   serve a wrong credential as an anonymous caller, who may read a public
   repository or project, so **Test** first reads a route about the caller
   (the account, the current user, Azure DevOps' connection data) and fails
@@ -119,7 +123,10 @@ infrastructure connectors at **Admin → Integrations**.
   from a wrong credential. A rejected credential, a missing permission, a
   rate limit, a wrong address, an untrusted certificate and an unreachable
   default each get their own message. Kubernetes needs a token or request
-  headers, and lists one pod of the namespace (`default` when none is set);
+  headers that can carry a credential (Accept, Content-Type, User-Agent,
+  impersonation headers and an authenticating proxy's group and extra
+  headers cannot), and lists one pod of the namespace (`default` when none
+  is set);
   Ansible reads the job templates rather
   than the ping route, which answers without a credential; Zendesk fails
   for an end user or the anonymous user; Freshservice reads the ticket
@@ -130,8 +137,31 @@ infrastructure connectors at **Admin → Integrations**.
   expected text or key, **Test** says it checked only the status. Its
   messages name the server as scheme, host and port, never the path or
   query.
-- **Test** is the operator's: AI sessions are not given the connection
-  test as a tool, so a session cannot change a connector's health.
+- **Test** is the operator's: AI sessions are not given the connection test
+  as a tool. Real calls change health in one way only: when the provider
+  rejects the credential in three calls in a row, the connector reads error
+  and says so. A rejection is HTTP 401, or Azure DevOps' or Azure Pipelines'
+  sign-in page with HTTP 203, on which every Azure action fails. "In a row"
+  means with no successful call in between, over any length of time. A 403,
+  a 404, a rate limit, a timeout, a network error and Atlassian's 401
+  "scope does not match" say nothing certain about the credential: they
+  neither count nor start the count again. A successful
+  call after that error sets it back to configured (saved, not tested); an
+  error a **Test** wrote stays until the next Test.
+- What real calls cannot tell: a provider that answers a wrong credential
+  with something other than 401 never raises the count (Linear, a failed
+  Google token request, a redirect to a sign-in page), and a provider that
+  serves a wrong credential as an anonymous caller (Jira on a public
+  project, Argo CD with anonymous access) can start the count again with a
+  successful call. Ticket sync and the reads made before an approval is
+  asked do not change health. **Test** remains the check that proves a
+  connector.
+- Saving another scheme, host or port, kind, sign-in method or other
+  credentials (cleared ones included), or enabling a disabled connector
+  again, makes the connector read configured, as a new connector does, with
+  no last error and no check time, until its next **Test**. A rename, a
+  change of path on the same host or a change of settings keeps its health;
+  disabling it sets disabled as before.
 - Disabled connectors are not exposed to incident sessions.
 - Enabled capabilities become internal tools governed by the same Skill Gate,
   safety tier, approval queue, and audit trail as MCP tools. Mutating actions
@@ -416,7 +446,10 @@ version `2026-03-11`.
 ### Kubernetes
 
 Enter the Kubernetes API server URL and store a service-account token as
-`{"token":"..."}`. A private cluster CA goes in the **CA certificate** field
+`{"token":"..."}`. With custom authentication, the request headers must
+include one that can carry a credential: `Authorization`, or the header the
+proxy in front of the API server checks (an authenticating proxy's username
+header, such as `X-Remote-User`). A private cluster CA goes in the **CA certificate** field
 (`ca_cert`, stored with the encrypted credentials). Common config:
 `{"namespace":"production","verify_tls":true}`.
 
@@ -478,9 +511,16 @@ token. Config may set `{"application":"production-service"}`. Application
 health, sync state, and managed-resource diff reads are safe. Sync and rollback
 always require Operator Approval.
 
-**Test** reads the default application with the token, or lists the
-applications the token can see when no default is set, and accepts only Argo
-CD's own answer. A rejected token, an application the token may not read and
+**Test** first reads the session's user info, which Argo CD answers whatever
+the token and which says whether the token was signed in. It then reads the
+default application with the token, or lists the applications the token can
+see when no default is set, and accepts only Argo CD's own answer. A token
+Argo CD refuses there fails with Argo CD's reason (an expired token, an
+invalid session). A token that was not signed in but was served anyway fails
+as not proven: with anonymous access on, Argo CD serves a wrong token as the
+anonymous user, who may read applications, and a server with authentication
+turned off (`server.disable.auth`) signs nobody in, so **Test** cannot prove
+a token there. A rejected token, an application the token may not read and
 an address that is not Argo CD's API (the web interface, a proxy) each get
 their own message. A scoped account needs `get` on its applications (and
 `sync` to synchronize them) in Argo CD's RBAC policy.

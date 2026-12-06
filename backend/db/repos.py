@@ -17,8 +17,23 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
-from sqlalchemy import and_, case, delete, func, or_, select, text, update
+from sqlalchemy import (
+    DateTime,
+    String,
+    and_,
+    case,
+    cast,
+    delete,
+    func,
+    literal,
+    null,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.db.models import (
     ApiToken,
@@ -5228,6 +5243,12 @@ class ReportScheduleRepo:
 
 AUTH_UNSET = object()
 
+# Real calls in a row whose credential the provider rejects before a
+# connector reads error (M1-190). One refusal can be a token rotated while a
+# call was in flight, or a sign-in front door's passing refusal; three
+# separate calls with no success between them is the credential.
+AUTH_FAILURE_LIMIT = 3
+
 
 class IntegrationConnectorRepo:
     @staticmethod
@@ -5354,6 +5375,7 @@ class IntegrationConnectorRepo:
             )
         row.config = config
         row.is_enabled = is_enabled
+        enabled_again = is_enabled and row.status == "disabled"
         row.status = (
             "disabled"
             if not is_enabled
@@ -5363,7 +5385,40 @@ class IntegrationConnectorRepo:
         )
         row.updated_at = datetime.now(timezone.utc)
         await db.flush()
+        if enabled_again:
+            # Not tested since, and what calls counted before it was
+            # disabled starts again (M1-190).
+            await IntegrationConnectorRepo._write_health(
+                db,
+                row,
+                status="configured",
+                last_error=None,
+                last_checked_at=None,
+                auth_failures=0,
+            )
         return row
+
+    @staticmethod
+    async def _write_health(
+        db: AsyncSession, row: IntegrationConnector, **values: Any
+    ) -> None:
+        """Store exactly these health values (M1-190), as one UPDATE of
+        the stored row rather than as changes to the loaded one: the ORM
+        leaves out a column set to the value it was loaded with, and real
+        calls may have changed the stored count, status or error since.
+        The loaded row is kept in step for the response."""
+        await db.flush()
+        await db.execute(
+            update(IntegrationConnector)
+            .where(
+                IntegrationConnector.id == row.id,
+                IntegrationConnector.org_id == row.org_id,
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        for name, value in values.items():
+            set_committed_value(row, name, value)
 
     @staticmethod
     async def mark_status(
@@ -5373,11 +5428,109 @@ class IntegrationConnectorRepo:
         status: str,
         error: str | None,
     ) -> None:
-        row.status = status
-        row.last_error = error
-        row.last_checked_at = datetime.now(timezone.utc)
-        row.updated_at = datetime.now(timezone.utc)
-        await db.flush()
+        now = datetime.now(timezone.utc)
+        # A Test judges the connector as it is now; real calls count again
+        # from here (M1-190).
+        await IntegrationConnectorRepo._write_health(
+            db,
+            row,
+            status=status,
+            last_error=error,
+            last_checked_at=now,
+            updated_at=now,
+            auth_failures=0,
+        )
+
+    @staticmethod
+    async def reset_health(db: AsyncSession, row: IntegrationConnector) -> None:
+        """Health no longer known: the connector now signs in somewhere else,
+        another way or with other credentials than were tested (M1-190).
+        It reads configured, saved but not tested, as a new connector does,
+        until its next Test; a disabled one stays so."""
+        await IntegrationConnectorRepo._write_health(
+            db,
+            row,
+            status="disabled" if row.status == "disabled" else "configured",
+            last_error=None,
+            last_checked_at=None,
+            auth_failures=0,
+        )
+
+    @staticmethod
+    async def note_rejected_credential(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        connector_id: uuid.UUID,
+        reason: str,
+    ) -> None:
+        """Count a real call whose credential the provider rejected; at
+        ``AUTH_FAILURE_LIMIT`` in a row the connector reads error (M1-190).
+
+        One UPDATE that adds to the stored count, so calls failing at the
+        same time each count."""
+        from backend.agent.hygiene import redact_value
+
+        model = IntegrationConnector
+        count = model.auth_failures + 1
+        reached = count >= AUTH_FAILURE_LIMIT
+        # The provider wrote the answer: a token it echoes back is masked,
+        # as in a tool result, before the text is cut short (M1-150).
+        cause = " ".join(redact_value(str(reason or ""))[0].split())[:200]
+        cause = cause or "HTTP 401"
+        message = (
+            literal("The provider rejected the credential in ")
+            + cast(count, String)
+            + literal(
+                f" calls in a row (last: {cause}). Check the credential, "
+                "and press Test once it is fixed."
+            )
+        )
+        now = literal(datetime.now(timezone.utc), DateTime(timezone=True))
+        await db.execute(
+            update(model)
+            .where(
+                model.id == connector_id,
+                model.org_id == org_id,
+                model.is_enabled.is_(True),
+            )
+            .values(
+                auth_failures=count,
+                status=case((reached, literal("error")), else_=model.status),
+                last_error=case((reached, message), else_=model.last_error),
+                last_checked_at=case((reached, now), else_=model.last_checked_at),
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    @staticmethod
+    async def note_accepted_credential(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        connector_id: uuid.UUID,
+    ) -> None:
+        """A real call succeeded: the count starts again (M1-190). An error
+        that rejected calls wrote is cleared to configured, since the provider
+        took the credential again but only a Test proves the rest; an error
+        a Test wrote stays. A count at the limit means the last error is the
+        one rejected calls wrote: a Test, a save that resets health and
+        enabling again all set the count to zero when they write theirs."""
+        model = IntegrationConnector
+        written = model.auth_failures >= AUTH_FAILURE_LIMIT
+        ours = and_(written, model.status == "error")
+        await db.execute(
+            update(model)
+            .where(
+                model.id == connector_id,
+                model.org_id == org_id,
+                model.auth_failures > 0,
+            )
+            .values(
+                auth_failures=0,
+                status=case((ours, literal("configured")), else_=model.status),
+                last_error=case((written, null()), else_=model.last_error),
+            )
+            .execution_options(synchronize_session=False)
+        )
 
     @staticmethod
     async def delete(

@@ -301,6 +301,17 @@ def _reentered_auth(
     return entered or None
 
 
+def _new_credentials(row: IntegrationConnector, auth: dict | None | object) -> bool:
+    """Whether a save stores other credentials than the connector holds."""
+    if auth is AUTH_UNSET:
+        return False
+    try:
+        stored = IntegrationConnectorRepo.decrypt_auth(row)
+    except (ValueError, TypeError):
+        return True
+    return (auth or {}) != stored
+
+
 @router.get("/kinds", response_model=IntegrationKindListResponse)
 async def list_integration_kinds(
     user: User = Depends(require_role("admin")),
@@ -443,6 +454,14 @@ async def update_integration_connector(
                 auth[key] = value
     else:
         auth = AUTH_UNSET
+    # Health is the tested setup's: another origin, kind, sign-in method or
+    # credentials read configured (saved, not tested) until the next Test
+    # (M1-190).
+    retest = (
+        change is not None
+        or (not row.auth_encrypted and _move(row, body, base_url) is not None)
+        or _new_credentials(row, auth)
+    )
     try:
         await IntegrationConnectorRepo.update(
             db,
@@ -455,6 +474,8 @@ async def update_integration_connector(
             config=config,
             is_enabled=body.is_enabled,
         )
+        if retest:
+            await IntegrationConnectorRepo.reset_health(db, row)
         status_map = config.get("status_map")
         if isinstance(status_map, dict):
             await TicketSyncStateRepo.update_status_map_for_connector(

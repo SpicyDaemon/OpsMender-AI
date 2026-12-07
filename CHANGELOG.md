@@ -112,16 +112,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and chat channels. The Advanced Auth Guide gives the steps, and what a
   server still running on the old key does meanwhile.
 - The design audit (`scripts/design_audit.mjs`) now also signs in as an
-  Operator and a Viewer and opens the administrator's dashboard pages as
-  each, at one desktop viewport. Every request the app answers with 401 or
-  403 while a role's page loads is listed by role, page, method, path
-  (without its query string) and status, and fails the audit; a page the
-  role guard keeps from the role is listed as access denied. The demo
-  seed's operator and viewer sign in by default;
-  `OPSMENDER_OPERATOR_EMAIL`, `OPSMENDER_OPERATOR_PASSWORD`,
-  `OPSMENDER_VIEWER_EMAIL` and `OPSMENDER_VIEWER_PASSWORD` name others. A
-  role that cannot sign in is listed as NOT RUN and does not fail the
-  audit. The administrator's pass is unchanged.
+  Operator and a Viewer and opens, as each, the administrator's dashboard
+  pages plus Analytics and the Routing Summary and Notification Channels
+  tabs of Paging Notifications, at one desktop viewport. A request of any
+  method, or a WebSocket handshake, that the app answers with 401 or 403
+  while a role's page loads is listed by role, page, method, path (without
+  its query string) and status, and fails the audit. The app is the base
+  URL, the API address the sign-in was sent to, and the same port on
+  localhost, 127.0.0.1 or [::1]; other sites are not judged, nor are 404
+  and 5xx answers, a WebSocket closed after it opened, or an answer that
+  comes after the page has settled (about 9 s). A page the role guard
+  keeps from the role is listed as access denied. The audit fails when a
+  role signs in as another role, must change its password, must set up
+  MFA or is asked for an MFA code, and when a role's page ends anywhere
+  but its own address (for example on the sign-in page after the session
+  ended), unless the administrator's pass ended there too. The demo seed's
+  operator and viewer sign in by default; `OPSMENDER_OPERATOR_EMAIL`,
+  `OPSMENDER_OPERATOR_PASSWORD`, `OPSMENDER_VIEWER_EMAIL` and
+  `OPSMENDER_VIEWER_PASSWORD` name others. A role whose sign-in is refused
+  is listed as NOT RUN and does not fail the audit. The administrator's
+  pass is unchanged.
 
 ### Changed
 

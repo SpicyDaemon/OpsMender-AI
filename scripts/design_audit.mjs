@@ -6,24 +6,38 @@
 // overflow, and writes screenshots + a machine-readable results file.
 //
 // After the administrator's pages, an Operator pass and a Viewer pass sign
-// in as those roles and open the same dashboard pages at one desktop
-// viewport (no screenshots, no axe). Each answer of 401 or 403 the app gives
-// while a role's page loads is a refused request: the summary lists it by
-// role, page, method, path (no query string) and status, and it fails the
-// gate. A page the role guard keeps from the role is listed as access
-// denied, and must not make a refused request either. 404 and 5xx answers
-// are not judged by the role passes.
+// in as those roles and open the same dashboard pages, plus a few only they
+// open (ROLE_ONLY_PAGES), at one desktop viewport (no screenshots, no axe).
+// Once signed in, a pass reads the signed-in user (GET /auth/me through the
+// page's own session) and requires the expected role, no pending password
+// change and no pending MFA enrolment. A refused request is an answer of 401
+// or 403 while a role's page loads, from the app: the base URL's origin, the
+// origin the sign-in was sent to (the built frontend's API origin), and the
+// same port on localhost, 127.0.0.1 or [::1]. HTTP requests of every method
+// count, and so does a WebSocket whose handshake is answered 401 or 403. The
+// summary lists each by role, page, method, path (no query string) and
+// status, and it fails the gate. A page the role guard keeps from the role
+// is listed as access denied, and must not make a refused request either.
+// Not covered: 404 and 5xx answers; third-party origins; a WebSocket closed
+// after it was accepted (Playwright gives no close code); and an answer that
+// arrives after the page has settled (at most about 9 s after it was
+// opened), which the next page's navigation cuts off.
 //
 // This is the harness behind docs/DESIGN_AUDIT_2026-07-03.md. Re-run it after
 // remediation work; the exit code is the pass/fail gate:
 //   exit 0  →  at least one page captured; 0 axe-critical violations, 0
 //              axe-serious violations, no unexpected console errors, no
-//              accessibility-checker failures, no capture failures and no
-//              refused requests in the role passes
+//              accessibility-checker failures, no capture failures, no
+//              refused requests in the role passes and no role failures
 //   exit 1  →  anything above found (details in .design-audit/results.json)
 // A page that needs a record the environment doesn't have is listed as NOT
 // RUN; it doesn't fail the gate, but it isn't counted as checked either. A
-// role that cannot sign in is NOT RUN in the same sense.
+// role whose sign-in is refused (no such user, wrong password) is NOT RUN in
+// the same sense. A role failure fails the gate: a role that signed in but
+// is not the expected role, must change its password or set up MFA, or is
+// asked for an MFA code; and a role page that ends anywhere but its own path
+// (or where the administrator's desktop pass ended for that page), for
+// example on /login after the session ended half way.
 //
 // Setup (one-time):   cd frontend && npm install    (playwright + axe-core are frontend devDeps)
 // Run (full):         node scripts/design_audit.mjs
@@ -89,6 +103,14 @@ const ROLE_USERS = [
     email: process.env.OPSMENDER_VIEWER_EMAIL || "sam@example.com",
     password: process.env.OPSMENDER_VIEWER_PASSWORD || "sam123",
   },
+];
+// Pages only the role passes open, after the administrator's list: a page
+// the route table in frontend/components/Sidebar.tsx gates that the list
+// misses, and the Paging Notifications sub-tabs, opened by their button.
+const ROLE_ONLY_PAGES = [
+  ["38-analytics", "/dashboard/analytics"],
+  ["39-paging-routing-summary", "/dashboard/paging/notifications", "Routing Summary"],
+  ["40-paging-notification-channels", "/dashboard/paging/notifications", "Notification Channels"],
 ];
 const SMOKE = process.argv.includes("--smoke");
 
@@ -192,43 +214,114 @@ async function login(page, email = EMAIL, password = PASSWORD) {
 }
 
 // ---------------------------------------------------------------- role passes
-// A request the app refused to the signed-in role: an answer of 401 or 403
-// from the app's own origin while one of the role's pages loads. Only the
-// page, method, path (no query string) and status are kept. Any other answer
-// (404, 5xx) is not a refused request; the role passes do not judge it.
-function refusedRequest(pageName, response) {
-  const status = response.status();
-  if (!pageName || (status !== 401 && status !== 403)) return null;
-  const url = new URL(response.url());
-  if (url.origin !== new URL(BASE).origin) return null;
-  return { page: pageName, method: response.request().method(), path: url.pathname, status };
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+// The app an address belongs to: its scheme (ws as http), its host (every
+// loopback name as one) and its port.
+function appKey(address) {
+  const url = new URL(address);
+  const scheme = url.protocol.replace(/^ws/, "http");
+  const host = LOOPBACK.has(url.hostname) ? "loopback" : url.hostname;
+  return `${scheme}//${host}:${url.port || (scheme === "https:" ? "443" : "80")}`;
 }
 
-// One role signs in and opens every page of the administrator's list, at
-// one desktop viewport, without screenshots or axe. The page's own role
-// guard decides what the role sees; a page it keeps from the role is listed
-// as access denied, and must not make a refused request on the way either.
-// Requests made while signing in are not recorded; a role that cannot sign
-// in is listed as NOT RUN.
-async function rolePass(browser, { role, email, password }, pageList) {
+// A request the app refused to the signed-in role: an answer of 401 or 403,
+// to a request of any method or a WebSocket handshake, from one of the app's
+// addresses (`appKeys`) while one of the role's pages loads. Only the page,
+// method, path (no query string) and status are kept. Any other answer
+// (400, 404, 5xx) is not a refused request; the role passes do not judge it.
+function refusedRequest(pageName, { method, url, status }, appKeys) {
+  if (!pageName || (status !== 401 && status !== 403)) return null;
+  if (!appKeys.has(appKey(url))) return null;
+  return { page: pageName, method, path: new URL(url).pathname, status };
+}
+
+// Where the dashboard sends someone who is not signed in, or who is and
+// cannot use it yet.
+const SIGN_IN_STATES = {
+  "/login": "signed out",
+  "/password-change-required": "must change its password",
+  "/mfa-setup": "must set up MFA",
+  "/mfa-challenge": "asked for an MFA code",
+};
+
+// The path each page of the administrator's desktop dark pass ended on, so
+// a redirect the administrator takes too is not a role page left early.
+function adminLandings(list) {
+  return new Map(
+    list
+      .filter((p) => p.shot && p.url && p.shot.includes("desktop-dark"))
+      .map((p) => [p.name, new URL(p.url).pathname]),
+  );
+}
+
+// One role signs in and opens every page of `pageList`, at one desktop
+// viewport, without screenshots or axe. The page's own role guard decides
+// what the role sees; a page it keeps from the role is listed as access
+// denied, and must not make a refused request on the way either. Requests
+// made while signing in are not recorded. A role whose sign-in is refused is
+// NOT RUN; a role that signs in as anything but itself, ready to use the
+// dashboard, is a role failure, and so is a page that ends elsewhere than
+// its own path or where the administrator's pass ended for it.
+async function rolePass(browser, { role, email, password }, pageList, landings = new Map()) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
   const page = await context.newPage();
   let current = null;
+  let apiBase = BASE;
+  const appKeys = new Set([appKey(BASE)]);
   const refused = [];
-  page.on("response", (response) => {
-    const request = refusedRequest(current, response);
+  const record = (answer) => {
+    const request = refusedRequest(current, answer, appKeys);
     if (request) refused.push(request);
+  };
+  page.on("response", (response) => {
+    const answer = { method: response.request().method(), url: response.url(), status: response.status() };
+    // The sign-in goes to the app's API, wherever the frontend was built to
+    // send it; that address belongs to the app too.
+    const sent = new URL(answer.url);
+    if (!current && answer.method === "POST" && sent.pathname.endsWith("/auth/login")) {
+      apiBase = sent.origin + sent.pathname.slice(0, -"/auth/login".length);
+      appKeys.add(appKey(apiBase));
+    }
+    record(answer);
   });
+  page.on("websocket", (socket) => {
+    socket.on("socketerror", (error) => {
+      const status = Number((String(error).match(/Unexpected response code: (\d{3})/) || [])[1]);
+      record({ method: "WEBSOCKET", url: socket.url(), status });
+    });
+  });
+  const roleFailure = async (state) => {
+    await context.close();
+    results.push({ role, name: "sign-in", shot: null, url: null, roleFailure: state });
+    console.log(`  ✗ ${role}: NOT SIGNED IN AS EXPECTED (${state})`);
+  };
   console.log(`${role} pass (desktop dark):`);
   try {
     await login(page, email, password);
   } catch {
+    const state = SIGN_IN_STATES[new URL(page.url()).pathname];
+    if (state && state !== SIGN_IN_STATES["/login"]) return roleFailure(state);
     await context.close();
     results.push({ role, name: "sign-in", shot: null, url: null, notRun: "role sign-in not available" });
     console.log(`  - ${role}: NOT RUN (role sign-in not available)`);
     return;
   }
-  for (const [name, url] of pageList) {
+  const me = await page.evaluate(async (url) => {
+    try {
+      const headers = { Authorization: `Bearer ${localStorage.getItem("opsmender_token")}` };
+      const res = await fetch(url, { headers });
+      return { status: res.status, user: res.ok ? await res.json() : null };
+    } catch {
+      return { status: 0, user: null };
+    }
+  }, `${apiBase}/auth/me`);
+  const user = me.user;
+  if (!user) return roleFailure(`could not read the signed-in user, status ${me.status}`);
+  if (user.role !== role) return roleFailure(`signed in as ${user.role}`);
+  if (user.must_change_password) return roleFailure(SIGN_IN_STATES["/password-change-required"]);
+  if (user.mfa_enrollment_required) return roleFailure(SIGN_IN_STATES["/mfa-setup"]);
+  for (const [name, url, tab] of pageList) {
     if (!url) {
       results.push({ role, name, shot: null, url: null, notRun: "missing record id" });
       console.log(`  - ${name}: NOT RUN (missing record id)`);
@@ -239,7 +332,19 @@ async function rolePass(browser, { role, email, password }, pageList) {
     try {
       await page.goto(`${BASE}${url}`);
       await settle(page);
+      const at = new URL(page.url()).pathname;
+      if (at !== pagePath && at !== landings.get(name)) {
+        const notReached = `ended on ${at}${SIGN_IN_STATES[at] ? `: ${SIGN_IN_STATES[at]}` : ""}`;
+        results.push({ role, name, shot: null, url: pagePath, notReached, refused: refused.splice(0) });
+        console.log(`  ✗ ${name}: NOT REACHED (${notReached})`);
+        continue;
+      }
       const accessDenied = (await page.getByRole("heading", { name: "Access denied" }).count()) > 0;
+      if (tab && !accessDenied) {
+        // The tab bar comes first; a panel may link to the same tab below it.
+        await page.getByRole("button", { name: tab, exact: true }).first().click({ timeout: 5000 });
+        await settle(page);
+      }
       results.push({ role, name, shot: null, url: pagePath, accessDenied, refused: refused.splice(0) });
       console.log(`  ✓ ${name}${accessDenied ? " (access denied)" : ""}`);
     } catch (e) {
@@ -487,7 +592,9 @@ for (const [name, url] of [
 }
 await tctx.close();
 
-for (const user of ROLE_USERS) await rolePass(browser, user, pages);
+const rolePages = [...pages, ...ROLE_ONLY_PAGES];
+const landings = adminLandings(results);
+for (const user of ROLE_USERS) await rolePass(browser, user, rolePages, landings);
 await browser.close();
 
 // ------------------------------------------------------------------- results
@@ -501,7 +608,9 @@ let checkerFailures = 0;
 let captureFailures = 0;
 let captured = 0;
 let notRunPages = 0;
-let rolePages = 0;
+let notRunRolePages = 0;
+let rolePagesChecked = 0;
+let roleFailures = 0;
 const rolesNotRun = [];
 const refused = [];
 const lines = [];
@@ -511,8 +620,21 @@ for (const p of results) {
   for (const r of p.refused || []) refused.push(`${p.role.padEnd(9)} ${r.page.padEnd(32)} ${r.method} ${r.path} ${r.status}`);
   if (p.notRun) {
     if (p.notRun === "role sign-in not available") rolesNotRun.push(p.role);
-    else notRunPages += 1;
+    else {
+      notRunPages += 1;
+      if (p.role) notRunRolePages += 1;
+    }
     lines.push(`${label} NOT RUN (${p.notRun})`);
+    continue;
+  }
+  if (p.roleFailure) {
+    roleFailures += 1;
+    lines.push(`${label} NOT SIGNED IN AS EXPECTED (${p.roleFailure})`);
+    continue;
+  }
+  if (p.notReached) {
+    roleFailures += 1;
+    lines.push(`${label} NOT REACHED (${p.notReached})`);
     continue;
   }
   if (p.error) {
@@ -521,7 +643,7 @@ for (const p of results) {
     continue;
   }
   if (p.role) {
-    rolePages += 1;
+    rolePagesChecked += 1;
     lines.push(`${label} ${p.accessDenied ? "access denied" : "opened"} refused=${(p.refused || []).length}`);
     continue;
   }
@@ -547,7 +669,8 @@ const passed =
   unexpectedErrors === 0 &&
   checkerFailures === 0 &&
   captureFailures === 0 &&
-  refused.length === 0;
+  refused.length === 0 &&
+  roleFailures === 0;
 const summary = [
   ...lines,
   "",
@@ -558,9 +681,10 @@ const summary = [
   `TOTAL unexpected console errors: ${unexpectedErrors}`,
   `TOTAL checker failures:     ${checkerFailures}`,
   `TOTAL capture failures:     ${captureFailures}`,
-  `NOT RUN (missing record id): ${notRunPages}`,
-  `TOTAL role pages checked:   ${rolePages}`,
+  `NOT RUN (missing record id): ${notRunPages} (administrator ${notRunPages - notRunRolePages}, role passes ${notRunRolePages})`,
+  `TOTAL role pages checked:   ${rolePagesChecked}`,
   `TOTAL refused requests:     ${refused.length}`,
+  `TOTAL role failures:        ${roleFailures}`,
   `NOT RUN (role sign-in not available): ${rolesNotRun.join(", ") || "none"}`,
   "",
   `GATE: ${passed ? "PASS" : "FAIL"}`,

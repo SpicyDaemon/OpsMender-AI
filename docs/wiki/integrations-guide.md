@@ -154,7 +154,9 @@ infrastructure connectors at **Admin → Integrations**.
   error a **Test** wrote stays until the next Test. Real calls are the
   tool calls of AI sessions, the tickets ticket sync opens and the statuses
   it pushes, and the reads of an action's target made before an approval
-  is asked; they all count toward the same three.
+  is asked; they all count toward the same three. A successful read before
+  an approval changes nothing, since a provider may serve it without the
+  credential; the approved call that follows counts its own answer.
 - What real calls cannot tell: a provider that answers a wrong credential
   with something other than 401 never raises the count (Linear, a failed
   Google token request, a redirect to a sign-in page), and a provider that

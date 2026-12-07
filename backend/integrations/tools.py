@@ -94,9 +94,9 @@ def note_credential(
     earlier_failures: int,
 ) -> None:
     """Start the health write for one real call's ``credential_verdict``
-    (M1-190): a tool call, a ticket sync push or creation, or the target
-    read before an approval is asked (M1-199). ``earlier_failures`` is the
-    count the caller read before the call. Called once the call's own
+    (M1-190): a tool call, a ticket sync push or creation, or a rejected
+    target read before an approval is asked (M1-199). ``earlier_failures``
+    is the count the caller read before the call. Called once the call's own
     records are written; the write runs in its own task and session, after
     this process's previous write for the connector, so it never delays,
     fails or changes what the call did."""
@@ -553,14 +553,23 @@ class IntegrationToolRuntime:
                 f"({type(exc).__name__}), so the action's target was not read; "
                 f"{not_asked}"
             ) from exc
-        earlier_failures = connector.auth_failures or 0
         with provider_answers() as answers:
             result = await adapter.pin(name, connector, auth, parameters)
-        # The read is a real call: its answer counts toward health (M1-199).
+        # A rejected read counts toward health (M1-199); a served one does
+        # not start the count again. A provider may serve a read without the
+        # credential (Jira on a public project), and the gated call that
+        # follows notes its own answer: a served read before every refused
+        # call would keep the count from ever reaching the limit.
         verdict, cause = credential_verdict(connector.kind, result, answers)
-        note_credential(
-            self._factory, self._org_id, connector.id, verdict, cause, earlier_failures
-        )
+        if verdict is True:
+            note_credential(
+                self._factory,
+                self._org_id,
+                connector.id,
+                verdict,
+                cause,
+                connector.auth_failures or 0,
+            )
         if not result.ok:
             raise ApprovalNotAsked(
                 f"{label}: its target could not be read ({result.error}); {not_asked}"

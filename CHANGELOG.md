@@ -228,13 +228,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   calls changed health. Now each of these answers is judged by the same
   rule and counts toward the same three rejections in a row, so three of
   them, in any mix with tool calls and with no success between, make the
-  connector read error, and a success on any of them starts the count
-  again (and sets an error that rejected calls wrote back to configured).
-  A 404, a target the read refuses and the other answers that say nothing
-  about the credential count for nothing, as for a tool call. The health
-  write lands on the connector of the workspace that made the call, once
-  the sync's own transaction is over, and a failed write changes nothing
-  in the sync or the approval request.
+  connector read error. A successful ticket creation or status push starts
+  the count again, as a successful tool call does (and sets an error that
+  rejected calls wrote back to configured). A successful read before an
+  approval changes nothing: a provider may serve it without the
+  credential (Jira on a public project), and the approved call that
+  follows counts its own answer, so a served read before each refused call
+  cannot keep the count from reaching three. A 404, a target the read
+  refuses and the other answers that say nothing about the credential
+  count for nothing, as for a tool call. The health write lands on the
+  connector of the workspace that made the call, once the sync's own
+  database session is closed, also when the sync is cancelled at
+  shutdown, and a failed write changes nothing in the sync or the
+  approval request.
 - A Viewer who opens an AI session's page, which Activity and the
   Dashboard link to, now sees Access denied, as on the other pages kept
   for admins and operators. Before, the page asked for the session, got

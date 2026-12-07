@@ -2090,7 +2090,7 @@ def _run_serve(args: argparse.Namespace) -> int:
     from alembic import command
     from alembic.config import Config as AlembicConfig
 
-    from backend.config_loader import AppConfig
+    from backend.config_loader import SERVE_ENV_FILE, AppConfig
     from backend.db.bootstrap import initialize_sqlite_schema
     from backend.db.engine import get_engine, resolve_database_url
     from backend.resource import is_frozen, resource_path
@@ -2153,13 +2153,25 @@ def _run_serve(args: argparse.Namespace) -> int:
     # Reload only makes sense when running from source.
     reload = bool(args.reload) and not is_frozen()
 
-    uvicorn.run(
-        "backend.api.app:create_app",
-        factory=True,
-        host=args.host,
-        port=args.port,
-        reload=reload,
-    )
+    # uvicorn's reloader runs the app in a process it starts, where the
+    # --config override set in this one is gone: the file goes there in the
+    # environment, and only while the server runs.
+    previous = os.environ.get(SERVE_ENV_FILE)
+    if args.config:
+        os.environ[SERVE_ENV_FILE] = str(args.config)
+    try:
+        uvicorn.run(
+            "backend.api.app:create_app",
+            factory=True,
+            host=args.host,
+            port=args.port,
+            reload=reload,
+        )
+    finally:
+        if previous is None:
+            os.environ.pop(SERVE_ENV_FILE, None)
+        else:
+            os.environ[SERVE_ENV_FILE] = previous
     return 0
 
 

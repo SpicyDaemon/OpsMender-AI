@@ -180,6 +180,11 @@ def check_production_safety(config: "AppConfig") -> None:
 
 
 _ENV_PATH_OVERRIDE: pathlib.Path | None = None
+# Internal, not a setting: ``opsmender serve --config FILE`` puts FILE here
+# while the server runs, so the processes it starts (uvicorn's reloader
+# child) read the same file as the server. A path given to ``load()`` and
+# the override set by ``--config`` win over it.
+SERVE_ENV_FILE = "_OPSMENDER_SERVE_ENV_FILE"
 
 
 def set_env_path(path: pathlib.Path | str | None) -> None:
@@ -222,6 +227,8 @@ def _resolve_env_path(path: pathlib.Path | str | None) -> tuple[pathlib.Path, bo
         return pathlib.Path(path), True
     if _ENV_PATH_OVERRIDE is not None:
         return _ENV_PATH_OVERRIDE, True
+    if os.environ.get(SERVE_ENV_FILE):
+        return pathlib.Path(os.environ[SERVE_ENV_FILE]), True
     return pathlib.Path(DEFAULT_ENV_FILE), False
 
 

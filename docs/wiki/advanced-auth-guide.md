@@ -185,16 +185,34 @@ file's key is in force. Nothing stored becomes unreadable:
 - `opsmender doctor`'s **Stored credentials** check counts the values that open
   only with that earlier key, as a warning separate from rows that cannot be
   read, and names the command that moves them.
+- Back up the database first. On SQLite, stop the app while the command runs,
+  as in [Rotating the secret key](#rotating-the-secret-key); on PostgreSQL it
+  locks the rows it rewrites.
 - Run it with the same configuration as the server, first with `--dry-run`:
   `opsmender rotate-secrets --old-key-env OPSMENDER_JWT_SECRET`. The command
   finds `OPSMENDER_JWT_SECRET` in the env file when the environment does not
-  set it. The values under the earlier key count as rewritten. Where no JWT
-  secret was set, put the built-in development secret, the default of
-  `OPSMENDER_JWT_SECRET` in `backend/config_loader.py`, in a variable and give
-  its name instead.
+  set it. The values under the earlier key count as rewritten.
+- Where no JWT secret was set, the earlier key is derived from the built-in
+  development secret, `dev-secret-change-in-production` (the default of
+  `OPSMENDER_JWT_SECRET`, not the `change-me-in-production` placeholder of
+  `.env.example`). It is public, not a secret. Put it in a variable and give
+  that variable's name instead:
+  `export OLD_OPSMENDER_SECRET_KEY=dev-secret-change-in-production`, then
+  `opsmender rotate-secrets --old-key-env OLD_OPSMENDER_SECRET_KEY`.
+- Run the rotation before you change `OPSMENDER_JWT_SECRET`. The earlier key is
+  derived from the JWT secret as it is configured now, so a new JWT secret
+  makes every value stored before the upgrade unreadable until a rotation is
+  run with the old JWT secret's text as the old key.
+- If you changed `OPSMENDER_SECRET_KEY` in the file before running it, run the
+  rotation with the earlier `OPSMENDER_SECRET_KEY` as the old key: it rewrites
+  the values stored under that key and, in the same run, those still under the
+  JWT secret's key.
 - Afterwards the doctor says every stored secret can be read, and the JWT
   secret's key opens nothing. Until then a value under that key is exactly as
   exposed as before the upgrade: anyone with the JWT secret can open it.
+- The second try with the JWT secret's key stays for as long as
+  `OPSMENDER_SECRET_KEY` comes from the env file. After the rotation nothing
+  stored is under that key, but a value under it would still be read.
 
 ---
 

@@ -18,11 +18,11 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from functools import partial
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.auth.secrets import current_key, secret_keys
+from backend.auth.secrets import secret_keys
 from backend.bots.connectors.credentials import ENCRYPTED_PREFIX, is_sealed
 from backend.db.models import (
     BotConnector,
@@ -146,7 +146,7 @@ def _primary_key(model: type):
     return getattr(model, column.key)
 
 
-def _open(fernet: Fernet, token: str) -> bytes | None:
+def _open(fernet: Fernet | MultiFernet, token: str) -> bytes | None:
     try:
         return fernet.decrypt(token.encode("ascii"))
     except (InvalidToken, ValueError, TypeError):
@@ -154,7 +154,7 @@ def _open(fernet: Fernet, token: str) -> bytes | None:
 
 
 def _judge(
-    token: str, current: Fernet, old: Fernet | None
+    token: str, current: Fernet, old: Fernet | MultiFernet | None
 ) -> tuple[str, str | None, bytes | None]:
     """The outcome for one Fernet token, its replacement when the old key
     alone opens it, and what the key that opened it opened."""
@@ -171,7 +171,7 @@ async def _scan(
     db: AsyncSession,
     entry: EncryptedColumn,
     current: Fernet,
-    old: Fernet | None,
+    old: Fernet | MultiFernet | None,
     *,
     lock: bool = False,
     checking: bool = False,
@@ -238,13 +238,18 @@ async def rotate(
     """Re-encrypt every stored value the old key opens with the current key,
     in one transaction over every table. A value the current key opens is
     left as it is; empty values and plain chat channel values are skipped. A
-    value neither key opens raises :class:`UnreadableSecret` before
-    anything is written, and the transaction is rolled back. A dry run reads
-    and counts the same way and writes nothing."""
-    key, _ = current_key()
-    if old_key == key:
+    value the earlier key opens (the server reads it through that key) is
+    rewritten too. A value no key opens raises :class:`UnreadableSecret`
+    before anything is written, and the transaction is rolled back. A dry
+    run reads and counts the same way and writes nothing."""
+    keys = secret_keys()
+    if old_key == keys.key:
         raise ValueError("The old key is the current key.")
-    current, old = Fernet(key), Fernet(old_key)
+    # The key in force alone decides "already current". A value the server
+    # reads through the earlier key (secret_keys) is rewritten as one under
+    # the old key, so a rotation from another old key does not stop on it.
+    olds = [old_key, *([keys.earlier] if keys.earlier not in (None, old_key) else [])]
+    current, old = Fernet(keys.key), MultiFernet([Fernet(k) for k in olds])
     counts = {entry.table: Counts() for entry in ENCRYPTED_COLUMNS}
     async with factory() as db, db.begin():
         writes: dict[tuple[type, object], dict[str, object]] = {}

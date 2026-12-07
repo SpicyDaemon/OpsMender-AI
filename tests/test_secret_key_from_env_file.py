@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import pathlib
+import subprocess
+import sys
 import uuid
 from types import SimpleNamespace
 
@@ -44,6 +47,8 @@ OTHER_SEED = "fake-unrelated-seed"
 CONNECTOR_TOKEN = "fake-connector-token"
 ACCESS_TOKEN = "fake-mcp-access-token"
 SKILL = str(pathlib.Path(__file__).resolve().parents[1] / "examples" / "SKILL.md")
+# AuthConfig's default JWT secret, public; not .env.example's placeholder.
+BUILT_IN = "dev-secret-change-in-production"
 SEEDS = (FILE_KEY, NEW_FILE_KEY, FILE_JWT, ENV_KEY, OTHER_SEED)
 
 
@@ -325,16 +330,33 @@ class TestEveryCommandUsesTheFilesKey:
 
 class TestAnUpgradedInstall:
     """Values written before the upgrade are under the key derived from the
-    JWT secret: the server ignored the file's OPSMENDER_SECRET_KEY then."""
+    JWT secret: the server ignored the file's OPSMENDER_SECRET_KEY then. The
+    JWT secret is in the file, in the process environment, or nowhere (the
+    built-in development secret)."""
 
-    @pytest.fixture
-    def upgraded(self, install):
+    @pytest.fixture(params=["file", "environment", "nowhere"])
+    def upgraded(self, request, install, monkeypatch):
+        where = request.param
+        if where == "environment":
+            monkeypatch.setenv(JWT, FILE_JWT)
+        in_file = FILE_JWT if where == "file" else None
         # Written the way the server wrote them before: the file's
         # OPSMENDER_SECRET_KEY had no effect, so as without it.
-        install.write(secret_key=None)
+        install.write(secret_key=None, jwt=in_file)
         install.serve(lambda f: _store(f, install.org_id))
-        install.write()  # the file, unchanged, as the upgraded server reads it
-        assert all(_opens(FILE_JWT, token) for token in install.db(_stored))
+        install.write(jwt=in_file)  # the file as the upgraded server reads it
+        if where == "nowhere":
+            install.earlier_seed = BUILT_IN
+            install.seed_named = "the built-in development JWT secret"
+            monkeypatch.setenv(OLD_VAR, BUILT_IN)
+            install.old, install.old_from = OLD_VAR, OLD_VAR
+        else:
+            install.earlier_seed = FILE_JWT
+            install.seed_named = JWT
+            install.old = JWT
+            install.old_from = JWT if in_file is None else f"{JWT} in {install.named}"
+        assert all(_opens(install.earlier_seed, t) for t in install.db(_stored))
+        assert not any(_opens(FILE_KEY, t) for t in install.db(_stored))
         return install
 
     def test_the_server_and_the_commands_still_read_them(
@@ -350,59 +372,62 @@ class TestAnUpgradedInstall:
         out, _ = capsys.readouterr()
         (line,) = [line for line in out.splitlines() if "Stored credentials" in line]
         assert "cannot be read" not in line
+        if upgraded.old == JWT:
+            remedy = (
+                f"run `opsmender rotate-secrets --old-key-env {JWT}` with the "
+                "same configuration."
+            )
+        else:
+            remedy = (
+                "put that secret in a variable and run `opsmender "
+                "rotate-secrets --old-key-env` with its name (the advanced auth "
+                "guide, Upgrading with OPSMENDER_SECRET_KEY only in the env "
+                "file)."
+            )
         assert line == (
             "  [!!] Stored credentials: 2 stored secrets open only with the key "
             f"in force before {SECRET} was read from the env file: the one "
-            f"derived from {JWT}. The server still reads them. To re-encrypt "
-            f"them with {SECRET}, run `opsmender rotate-secrets --old-key-env "
-            f"{JWT}` with the same configuration."
+            f"derived from {upgraded.seed_named}. The server still reads them. "
+            f"To re-encrypt them with {SECRET}, {remedy}"
         )
         _no_seed_in(out)
 
-    def test_with_no_jwt_secret_the_built_in_one_is_named(self, install, capsys):
-        """A development install that never set a JWT secret: the earlier
-        key is the built-in default's."""
-        install.write(secret_key=None, jwt=None)
-        install.serve(lambda f: _store(f, install.org_id))
-        install.write(jwt=None)
-        assert install.serve(_read) == [CONNECTOR_TOKEN, ACCESS_TOKEN]
-        install.main("doctor")
-        out, _ = capsys.readouterr()
-        assert (
-            "2 stored secrets open only with the key in force before "
-            f"{SECRET} was read from the env file: the one derived from the "
-            "built-in development JWT secret."
-        ) in out
-        assert "put that secret in a variable" in out
-
     def test_one_rotation_finishes_the_move(self, upgraded, capsys):
-        """The JWT secret is only in the env file: ``--old-key-env`` finds
+        """With the JWT secret only in the env file, ``--old-key-env`` finds
         it there, as the configuration does."""
-        code = upgraded.main("rotate-secrets", "--old-key-env", JWT)
+        code = upgraded.main("rotate-secrets", "--old-key-env", upgraded.old)
         out, err = capsys.readouterr()
         assert code == 0, err
         assert (
             f"Stored secrets: the current key from {SECRET} in {upgraded.named}, "
-            f"the old key from {JWT} in {upgraded.named}."
+            f"the old key from {upgraded.old_from}."
         ) in out
         assert "Rewrote 2 values in one transaction" in out
         _no_seed_in(out + err)
 
         stored = upgraded.db(_stored)
         assert all(_opens(FILE_KEY, token) for token in stored)
-        assert not any(_opens(FILE_JWT, token) for token in stored)
+        assert not any(_opens(upgraded.earlier_seed, token) for token in stored)
         assert upgraded.serve(_read) == [CONNECTOR_TOKEN, ACCESS_TOKEN]
 
         upgraded.main("doctor")
         out, _ = capsys.readouterr()
         assert "Stored credentials: 2 stored secrets checked; all can be read." in out
 
-    def test_the_rotation_counts_them_as_rewritten(self, upgraded, capsys):
-        """Judged by the key in force alone: not 'already current'."""
-        assert upgraded.main("rotate-secrets", "--old-key-env", JWT, "--dry-run") == 0
+    def test_the_rotation_rewrites_what_the_doctor_counts(self, upgraded, capsys):
+        """Judged by the key in force alone: rewritten, not 'already
+        current', as many as the doctor counts."""
+        upgraded.main("doctor")
+        out, _ = capsys.readouterr()
+        assert "2 stored secrets open only with the key in force before" in out
+        assert (
+            upgraded.main("rotate-secrets", "--old-key-env", upgraded.old, "--dry-run")
+            == 0
+        )
         out, _ = capsys.readouterr()
         assert "  integration_connectors: 1 rewritten, 0 already current" in out
         assert "  mcp_server_oauth_tokens: 1 rewritten, 0 already current" in out
+        assert "Dry run: 2 values would be rewritten" in out
 
     def test_a_value_neither_key_opens_still_cannot_be_read(self, upgraded, capsys):
         from backend.db.models import IntegrationConnector
@@ -437,46 +462,108 @@ class TestAnUpgradedInstall:
         upgraded.as_server()
         token = encrypt_secret("fake-new-value")
         assert _opens(FILE_KEY, token)
-        assert not _opens(FILE_JWT, token)
+        assert not _opens(upgraded.earlier_seed, token)
 
         stored_before = upgraded.db(_stored)
-
-        async def re_enter(factory):
-            from backend.db.repos import IntegrationConnectorRepo
-
-            async with factory() as db:
-                await IntegrationConnectorRepo.create(
-                    db,
-                    upgraded.org_id,
-                    kind="jenkins",
-                    name="Jenkins again",
-                    base_url="https://jenkins2.example.test",
-                    auth_type="pat",
-                    auth={"api_token": "fake-re-entered"},
-                    config={},
-                    is_enabled=True,
-                )
-                await db.commit()
-
-        upgraded.serve(re_enter)
-
-        async def newest(factory):
-            from backend.db.models import IntegrationConnector
-
-            async with factory() as db:
-                row = (
-                    await db.execute(
-                        select(IntegrationConnector).where(
-                            IntegrationConnector.name == "Jenkins again"
-                        )
-                    )
-                ).scalar_one()
-                return row.auth_encrypted
-
-        token = upgraded.db(newest)
+        upgraded.serve(_re_enter)
+        token = upgraded.db(_re_entered)
         assert _opens(FILE_KEY, token)
-        assert not _opens(FILE_JWT, token)
+        assert not _opens(upgraded.earlier_seed, token)
         assert upgraded.db(_stored) == stored_before
+
+
+async def _re_enter(factory) -> None:
+    """A second connector, entered after the upgrade, by the real writer."""
+    from backend.db.models import Organization
+    from backend.db.repos import IntegrationConnectorRepo
+
+    async with factory() as db:
+        org = (await db.execute(select(Organization))).scalar_one()
+        await IntegrationConnectorRepo.create(
+            db,
+            org.id,
+            kind="jenkins",
+            name="Jenkins again",
+            base_url="https://jenkins2.example.test",
+            auth_type="pat",
+            auth={"api_token": "fake-re-entered"},
+            config={},
+            is_enabled=True,
+        )
+        await db.commit()
+
+
+async def _re_entered(factory) -> str:
+    from backend.db.models import IntegrationConnector
+
+    async with factory() as db:
+        row = (
+            await db.execute(
+                select(IntegrationConnector).where(
+                    IntegrationConnector.name == "Jenkins again"
+                )
+            )
+        ).scalar_one()
+        return row.auth_encrypted
+
+
+class TestTheFilesKeyChangedBeforeTheMove:
+    """Values under the JWT secret's key from before the upgrade, one value
+    entered after it under the file's first key, then a new key written in
+    the file: the server reads the first through the earlier key and cannot
+    read the second. A rotation from the file's first key opens the old
+    values with the earlier key too, so it finishes the move; one from the
+    JWT secret stops on the second value with nothing written, and the
+    rotation from the file's first key then finishes."""
+
+    @pytest.fixture
+    def changed(self, install, monkeypatch, capsys):
+        install.write(secret_key=None)
+        install.serve(lambda f: _store(f, install.org_id))
+        install.write()
+        install.serve(_re_enter)
+        install.write(secret_key=NEW_FILE_KEY)
+        monkeypatch.setenv(OLD_VAR, FILE_KEY)
+
+        install.main("doctor")
+        out, _ = capsys.readouterr()
+        assert (
+            "1 row cannot be read with this server's secret key: connector "
+            "Jenkins again."
+        ) in out
+        assert "2 stored secrets open only with the key in force before" in out
+        return install
+
+    def _finished(self, changed, capsys) -> None:
+        stored = [*changed.db(_stored), changed.db(_re_entered)]
+        assert all(_opens(NEW_FILE_KEY, token) for token in stored)
+        assert changed.serve(_read) == [CONNECTOR_TOKEN, ACCESS_TOKEN]
+        changed.main("doctor")
+        out, _ = capsys.readouterr()
+        assert "Stored credentials: 3 stored secrets checked; all can be read." in out
+
+    def test_the_files_first_key_first(self, changed, capsys):
+        assert changed.main("rotate-secrets", "--old-key-env", OLD_VAR) == 0
+        out, _ = capsys.readouterr()
+        # The doctor's 1 unreadable and 2 under the earlier key.
+        assert "Rewrote 3 values in one transaction (0 already current" in out
+        assert changed.main("rotate-secrets", "--old-key-env", JWT) == 0
+        out, _ = capsys.readouterr()
+        assert "Rewrote 0 values in one transaction (3 already current" in out
+        self._finished(changed, capsys)
+
+    def test_the_jwt_secret_first(self, changed, capsys):
+        before = [*changed.db(_stored), changed.db(_re_entered)]
+        assert changed.main("rotate-secrets", "--old-key-env", JWT) == 1
+        _, err = capsys.readouterr()
+        assert "Nothing was changed" in err
+        assert "integration_connectors.auth_encrypted" in err
+        assert [*changed.db(_stored), changed.db(_re_entered)] == before
+
+        assert changed.main("rotate-secrets", "--old-key-env", OLD_VAR) == 0
+        out, _ = capsys.readouterr()
+        assert "Rewrote 3 values in one transaction (0 already current" in out
+        self._finished(changed, capsys)
 
 
 class TestTheProcessEnvironmentWins:
@@ -596,3 +683,71 @@ class TestTheOverride:
         assert config_loader._ENV_PATH_OVERRIDE == earlier
         if command == "serve":
             assert seen == [str(path)]
+
+
+# What a process that ``serve`` starts (uvicorn's reloader child) sees: the
+# server's environment and fresh modules, so no override set in the parent.
+CHILD = (
+    "from backend.auth.secrets import current_key\n"
+    "from backend.config_loader import AppConfig\n"
+    "print(AppConfig.load().env_file + '|' + current_key()[1])\n"
+)
+SERVE_ENV_FILE = "_OPSMENDER_SERVE_ENV_FILE"
+
+
+class TestTheServersChildProcesses:
+    """``serve --reload`` runs the app in a process uvicorn spawns. The test
+    starts a real Python process from inside ``serve`` (uvicorn.run
+    replaced) with the server's environment and working directory, as
+    uvicorn's spawn does; it does not start uvicorn or its reloader."""
+
+    def test_they_read_the_config_file(self, install, monkeypatch):
+        repo = str(pathlib.Path(__file__).resolve().parents[1])
+        seen = []
+
+        def fake_uvicorn_run(*args, **kwargs):
+            child = subprocess.run(
+                [sys.executable, "-c", CHILD],
+                env={**os.environ, "PYTHONPATH": repo},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            seen.append(child.stdout.strip())
+
+        monkeypatch.setattr("uvicorn.run", fake_uvicorn_run)
+        monkeypatch.delenv(SERVE_ENV_FILE, raising=False)
+        assert install.main("serve", "--skip-migrations", "--reload") == 0
+        assert seen == [f"{install.named}|{SECRET} in {install.named}"]
+        assert SERVE_ENV_FILE not in os.environ
+
+    def test_a_named_file_wins_over_the_servers(self, tmp_path, monkeypatch):
+        """A path given to ``load()``, or set by ``--config`` through
+        ``set_env_path``, is read, not the file the server's variable
+        names."""
+        from backend import config_loader
+        from backend.config_loader import AppConfig
+
+        monkeypatch.setattr("backend.config_loader._ENV_PATH_OVERRIDE", None)
+        files = {}
+        for name in ("server", "named", "given"):
+            files[name] = tmp_path / f"{name}.env"
+            files[name].write_text("OPSMENDER_TIER=2\n")
+        monkeypatch.setenv(SERVE_ENV_FILE, str(files["server"]))
+        assert AppConfig.load().env_file == str(files["server"])
+        config_loader.set_env_path(files["named"])
+        assert AppConfig.load().env_file == str(files["named"])
+        assert AppConfig.load(files["given"]).env_file == str(files["given"])
+
+    def test_serve_restores_the_variable(self, install, monkeypatch):
+        """Set only while the server runs: an earlier value comes back, and
+        without ``--config`` it is not set at all."""
+        monkeypatch.setenv(SERVE_ENV_FILE, "earlier.env")
+        during = []
+        monkeypatch.setattr(
+            "uvicorn.run", lambda *a, **k: during.append(os.environ[SERVE_ENV_FILE])
+        )
+        if install.prefix:
+            install.main("serve", "--skip-migrations")
+            assert during == [str(install.path)]
+        assert os.environ[SERVE_ENV_FILE] == "earlier.env"

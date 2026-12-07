@@ -155,25 +155,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the environment, it was already in force. `--config FILE` now applies to
   every command, so `opsmender check` and `opsmender run` take the key
   from FILE, as `serve`, `doctor` and `rotate-secrets` do, instead of from
-  `.env` or the built-in development secret. A variable set in the
-  process environment still wins over the env file. `rotate-secrets` no
-  longer refuses to run when the env file sets `OPSMENDER_SECRET_KEY`,
-  its first line names the file (`OPSMENDER_SECRET_KEY in <env file>`),
-  and `--old-key-env NAME` finds NAME in the env file too when the
-  environment does not set it; the key is still never an argument and
-  never printed.
+  `.env` or the built-in development secret; `serve --config FILE
+  --reload` passes FILE to the process uvicorn's reloader starts, which
+  read `.env` before. A variable set in the process environment still
+  wins over the env file. `rotate-secrets` no longer refuses to run when
+  the env file sets `OPSMENDER_SECRET_KEY`, its first line names the file
+  (`OPSMENDER_SECRET_KEY in <env file>`), and `--old-key-env NAME` finds
+  NAME in the env file too when the environment does not set it, so the
+  first line and `--json`'s `old_key_from` then read `NAME in <env file>`;
+  the key is still never an argument and never printed.
   Upgrading: an install that had `OPSMENDER_SECRET_KEY` only in its env
-  file stored its secrets under the key derived from the JWT secret. The
+  file stored its secrets under the key derived from the JWT secret, or
+  from the built-in development secret where no JWT secret was set. The
   server and every command still read those, by trying that key when the
   file's key does not open a value; new values are written with the
   file's key. `opsmender doctor`'s "Stored credentials" check counts the
-  values still under the JWT secret's key and gives the one command that
-  moves them: `opsmender rotate-secrets --old-key-env
-  OPSMENDER_JWT_SECRET`, run with the same configuration. After it the
-  JWT secret's key opens nothing and the doctor says every stored secret
-  can be read. A value under the JWT secret's key is exactly as exposed as
-  before the upgrade until that rotation. Nothing changes where the key
-  is set in the process environment.
+  values still under that earlier key and names the rotation that moves
+  them: `opsmender rotate-secrets --old-key-env OPSMENDER_JWT_SECRET`, run
+  with the same configuration, or with the built-in development secret
+  in the variable where no JWT secret was set. A rotation from any old
+  key also rewrites the values the earlier key opens. Run it before
+  changing the JWT secret, which the earlier key is derived from. After
+  it the earlier key opens nothing and the doctor says every stored
+  secret can be read. A value under the earlier key is exactly as exposed
+  as before the upgrade until that rotation. Nothing changes where the
+  key is set in the process environment.
 - A connector's health now follows its real calls, not only its **Test**. A
   connector whose calls the provider refused with 401 kept reading healthy
   until an admin pressed Test, and one moved to another address or given

@@ -611,8 +611,8 @@ def _under_earlier_key(found, keys) -> str:
         seed = "the built-in development JWT secret"
         remedy = (
             "put that secret in a variable and run `opsmender rotate-secrets "
-            "--old-key-env` with its name (the advanced auth guide, Rotating "
-            "the secret key)"
+            "--old-key-env` with its name (the advanced auth guide, Upgrading "
+            "with OPSMENDER_SECRET_KEY only in the env file)"
         )
     verb = "opens" if found.earlier == 1 else "open"
     return (

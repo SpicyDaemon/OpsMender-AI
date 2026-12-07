@@ -472,8 +472,10 @@ Capabilities cover Repos repository/file and pull-request workflows plus
 Boards work-item read/create/update. Pull-request completion always requires
 approval. A file read without a `ref` reads the repository's default branch,
 not a branch named `main`. An empty repository has none, so the read fails
-saying the repository may have no branch yet; if the repository could not be
-read, the error says it was the default branch read.
+saying the repository may have no branch yet. If the repository could not be
+read, the error says it was the default branch read, except for a rejected
+credential (401, or the sign-in page), which keeps the message every action
+gives for one.
 
 ### Jira and Confluence
 

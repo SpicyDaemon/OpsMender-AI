@@ -8,9 +8,12 @@ sent anywhere.
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
+from backend.integrations.base import INVALID_HEADER
 from backend.integrations.http import provider_answers
 from backend.integrations.tools import _credential_verdict
 from tests.test_approval_remedies import _cluster
@@ -22,7 +25,7 @@ AZURE = {"project": "Ops", "repository": "api"}
 REPOSITORY = "/Ops/_apis/git/repositories/api"
 
 
-def _azure(repository_answer):
+def _azure(repository_answer, config=None):
     """An Azure DevOps double: the repository read answers
     ``repository_answer`` (a status and a body, or a function of the
     request), the items read the file."""
@@ -40,7 +43,8 @@ def _azure(repository_answer):
             return httpx.Response(200, json={"path": "/README.md", "content": "hello"})
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
-    return _mocked("azure_devops", handler), _connector("azure_devops", AZURE), seen
+    connector = _connector("azure_devops", {**AZURE, **(config or {})})
+    return _mocked("azure_devops", handler), connector, seen
 
 
 def _items(seen):
@@ -185,6 +189,72 @@ async def test_another_failed_repository_read_says_it_was_that_read(answer, caus
     assert cause in result.error
     assert verdict is None
     assert _items(seen) == []
+
+
+HEADER_SECRET = "fake-header-secret-value"
+
+
+def _bad_header(request):
+    # What the HTTP library raises for a header it cannot send: its text
+    # quotes the header value (M1-193).
+    raise httpx.LocalProtocolError(f"Illegal header value b'Basic {HEADER_SECRET}\\n'")
+
+
+async def test_a_transport_error_on_the_repository_read_keeps_the_credential_masked():
+    adapter, connector, seen = _azure(_bad_header)
+    result, verdict = await _read(adapter, connector, {"path": "/README.md"})
+    assert result.error == (
+        "Azure DevOps could not read the default branch of the repository "
+        f"Ops/api: {INVALID_HEADER}"
+    )
+    assert HEADER_SECRET not in result.error
+    assert verdict is None
+
+
+@pytest.mark.parametrize(
+    ("auth", "config", "named"),
+    [({}, {}, "token"), (AUTH, {"api_version": "x y z"}, "API version")],
+    ids=["no-token", "invalid-api-version"],
+)
+async def test_a_configuration_error_reads_as_it_does_with_a_ref(auth, config, named):
+    """Raised before anything is sent: no request, and not taken for a
+    failed default branch read."""
+    errors = []
+    for ref in ({}, {"ref": "main"}):
+        adapter, connector, seen = _azure(
+            (200, {"defaultBranch": "refs/heads/trunk"}), config
+        )
+        result = await adapter.safe_invoke(
+            "get_file", connector, auth, {"path": "/README.md", **ref}
+        )
+        assert not result.ok and named in result.error
+        assert seen == []
+        errors.append(result.error)
+    assert errors[0] == errors[1]
+    assert "default branch" not in errors[0]
+
+
+def _bug(request):
+    raise RuntimeError("a fault in the transport")
+
+
+async def test_an_error_that_is_no_transport_failure_is_not_relabelled():
+    adapter, connector, _ = _azure(_bug)
+    result = await adapter.safe_invoke(
+        "get_file", connector, AUTH, {"path": "/README.md"}
+    )
+    assert not result.ok and "a fault in the transport" in result.error
+    assert "default branch" not in result.error
+
+
+def _cancelled(request):
+    raise asyncio.CancelledError()
+
+
+async def test_a_cancelled_repository_read_is_not_caught():
+    adapter, connector, _ = _azure(_cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await adapter.safe_invoke("get_file", connector, AUTH, {"path": "/README.md"})
 
 
 # ─── The built-in owner kinds match in their own API group only ────────────

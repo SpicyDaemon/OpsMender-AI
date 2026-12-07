@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 from typing import Any
 
+import httpx
+
 
 from backend.db.models import IntegrationConnector
 from backend.integrations.base import (
@@ -373,14 +375,18 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         (``refs/heads/trunk``). An empty repository names none.
 
         A rejected credential (401, or the sign-in page) is reported as
-        every action reports it; any other failure says it was this read."""
+        every action reports it; any other failure of the read says it was
+        this read. An error raised before anything is sent (no token, an API
+        version that is not valid) or one that is no transport failure is
+        left to read as it does with a ref given."""
         cause = None
         try:
             response, failure = await self._request(
                 connector, auth, "GET", endpoint, params={"api-version": "7.1"}
             )
-        except Exception as exc:  # noqa: BLE001
-            # A timeout or a network error, said as safe_invoke says it.
+        except httpx.HTTPError as exc:
+            # A timeout, a connection error or a request the library could
+            # not send, said as safe_invoke says it (a credential masked).
             response, failure = None, None
             cause = failure_text(exc)
         if failure:

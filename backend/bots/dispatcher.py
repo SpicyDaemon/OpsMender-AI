@@ -185,7 +185,10 @@ def _pinned_facts(action: dict) -> str:
     the request holds, which carry what was read before asking (M1-152,
     M1-192): the repository, pull request, short commit and base branch;
     the pod or deployment and its namespace; the Terraform run and its
-    workspace's name. Named values only, never a whole parameter object."""
+    workspace's name; the Terraform workspace and organization a run is
+    queued in, the Statuspage page and status change, and the Jira issue a
+    public comment goes to (M1-195). Named values only, never a whole
+    parameter object."""
     parameters = action.get("tool_parameters")
     if not isinstance(parameters, dict):
         return ""
@@ -231,6 +234,44 @@ def _pinned_facts(action: dict) -> str:
             f"run {run} in workspace {workspace or workspace_id}"
             if workspace or workspace_id
             else f"run {run}"
+        )
+    # A Terraform run to queue (M1-195): the workspace and its organization.
+    queued_in = _fact(parameters, "workspace_name")
+    if queued_in:
+        workspace_id = _fact(parameters, "workspace_id")
+        organization = _fact(parameters, "workspace_organization")
+        facts.append(
+            f"workspace {queued_in}"
+            + (f" ({workspace_id})" if workspace_id else "")
+            + (f" in {organization}" if organization else "")
+        )
+    # A Statuspage incident update (M1-195): the page and the status change.
+    page = _fact(parameters, "configured_page_id")
+    if page:
+        incident = _fact(parameters, "incident_name") or _fact(
+            parameters, "incident_id"
+        )
+        change = " to ".join(
+            part
+            for part in (
+                _fact(parameters, "current_status"),
+                _fact(parameters, "status"),
+            )
+            if part
+        )
+        facts.append(
+            f"page {page} incident {incident}" + (f": {change}" if change else "")
+        )
+    # A public Jira comment (M1-195): the issue, and that customers see it.
+    issue_id = _fact(parameters, "issue_id")
+    if issue_id and "issue_project" in parameters:
+        key = _fact(parameters, "issue_key")
+        project = _fact(parameters, "issue_project")
+        facts.append(
+            f"issue {key or issue_id}"
+            + (f" ({issue_id})" if key else "")
+            + (f" in {project}" if project else "")
+            + " public comment"
         )
     if parameters.get("customer_facing") is True:
         facts.append("customer-facing")

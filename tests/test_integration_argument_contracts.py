@@ -127,7 +127,7 @@ def test_every_action_of_every_adapter_has_a_typed_contract():
     action is named, typed and free of catch-all arguments."""
     actions = list(_actions())
     # The whole catalog, not a sample: a dropped adapter changes these.
-    assert len(actions) == 121
+    assert len(actions) == 124
     assert len({kind.kind for kind, _, _ in actions}) == 22
     total = 0
     for kind, adapter, action in actions:
@@ -146,7 +146,7 @@ def test_every_action_of_every_adapter_has_a_typed_contract():
                 f"{kind.kind}.{action}.{argument.name}: {argument.type}"
             )
             total += 1
-    assert total == 369
+    assert total == 387
 
 
 def test_the_contract_names_the_keywords_the_live_round_guessed_wrong():

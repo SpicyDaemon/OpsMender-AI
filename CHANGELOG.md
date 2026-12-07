@@ -55,6 +55,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only, with control characters shown as escapes. The masking is pattern
   matching; troubleshooting lists what it misses and the file's other
   limits.
+- Three connector actions an approval can now ask for. Statuspage
+  `update_incident` posts an update to an incident of the configured page,
+  with a new status (investigating, identified, monitoring, or resolved to
+  close it) and an optional body; Jira `public_comment_issue` adds a
+  comment the customer of a Jira Service Management request sees (an
+  ordinary comment on any other project), while `comment_issue` stays
+  internal; Terraform Cloud `create_run` queues a run that plans and then
+  waits for confirmation, with auto-apply off, whose `run_id` a later
+  `apply` confirms once the run is planned (`plan` stays speculative). All
+  three are destructive and always ask an operator; the Statuspage and Jira
+  actions are marked customer-facing. As with the other pinned actions, the
+  target is read before anyone is asked. The Statuspage approval names the
+  page, the incident, its current status and whether subscribers will be
+  told (only with `deliver_notifications` true, sent as false otherwise);
+  an incident of another page, a resolved one (OpsMender does not reopen
+  it), a scheduled maintenance, an update with the same status and no
+  body, or an incident whose status changed since, is refused. The Jira
+  approval names the issue's summary and project, and the comment goes to
+  the issue id read then. The Terraform approval names the workspace, its
+  organization, whether it is locked and its current run; a workspace
+  outside the connector's organization is refused, and so, as a safeguard,
+  is one whose own auto-apply setting is on or not reported (the run asks
+  Terraform not to apply by itself, but that every Terraform Enterprise
+  version honours this is not confirmed), when asked and again before the
+  run is queued. A queue refused with 401 or 403 names the organization
+  token, which cannot start runs. A Statuspage update is at most 20,000
+  characters, a Jira public comment 32,767 UTF-16 code units (an emoji
+  counts twice) and a Terraform run message 2,000 characters.
 
 ### Changed
 

@@ -257,6 +257,18 @@ approved call sends exactly it:
   applied, is not put to anyone, and the run is read again before the
   apply. The id is what is checked: a workspace renamed since does not stop
   the apply. The name is the one Terraform gave, never one the model sent.
+- A Terraform `discard_run` carries the run's workspace in the same way,
+  and is checked as an apply is: a run of a workspace outside the
+  connector's organization is not put to anyone, and the run is read again
+  before the discard, which is refused for a run of another workspace than
+  the approval showed. Whether a run can be discarded is Terraform's own
+  `is-discardable` flag, read both times; a run it does not report as
+  discardable is refused with its status. Terraform documents a discard
+  only for a run paused for confirmation or for its turn; a run that is
+  planning or applying can only be cancelled, which OpsMender does not
+  do. Terraform queues the discard, so the result
+  says it was queued. A discarded run can never be applied, so the action
+  is destructive and always asked.
 - A Zendesk or Freshservice `update_ticket` that sets a status the
   requester may be emailed about (Zendesk solved or closed, Freshservice
   Resolved (4) or Closed (5)) carries `customer_facing: true`, so the
@@ -586,14 +598,16 @@ requires approval.
 The hosted default is `https://app.terraform.io/api/v2`; Terraform Enterprise
 may use a custom API v2 base. Store `{"api_key":"..."}` and configure
 `{"organization":"acme","workspace_id":"ws-..."}`. Workspace/run reads are
-safe. Plan, create run and apply always require Operator Approval. A plan
-is speculative and cannot be applied; `create_run` queues a run that waits
-for confirmation (refused, as a safeguard, on a workspace whose auto-apply
-is on or not reported), and an apply confirms it once it is planned.
-`create_run` needs a team or user token: an organization token cannot
-start runs. An apply is limited to runs of the configured
-organization's workspaces, and its result says the apply was queued, not
-that it finished.
+safe. Plan, create run, apply and discard run always require Operator
+Approval. A plan is speculative and cannot be applied; `create_run` queues
+a run that waits for confirmation (refused, as a safeguard, on a workspace
+whose auto-apply is on or not reported), and an apply confirms it once it
+is planned. A run that is not to be applied is let go with `discard_run`,
+so it leaves the workspace's queue; only a run Terraform reports as
+discardable is discarded. `create_run` needs a team or user token: an
+organization token cannot start runs. An apply and a discard are limited
+to runs of the configured organization's workspaces, and their results say
+the apply or discard was queued, not that it finished.
 
 ### Argo CD
 

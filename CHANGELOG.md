@@ -111,6 +111,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open them, and its summary counts stored secrets instead of connectors
   and chat channels. The Advanced Auth Guide gives the steps, and what a
   server still running on the old key does meanwhile.
+- Terraform Cloud `discard_run` discards a run that is not to be applied,
+  such as one `create_run` queued, so Terraform skips the work left on it
+  and the workspace's queue moves on. Like `apply`, it is destructive and
+  always asks an operator, and the approval names the run and its
+  workspace by id and name, read before anyone is asked. A run of a
+  workspace outside the connector's organization is refused, and the run
+  is read again before the discard, which is refused for a run of another
+  workspace than the approval showed. Whether a run can be discarded is
+  Terraform's own `is-discardable` flag, read both times: a run Terraform
+  does not report as discardable is refused, naming its status. The result
+  says the discard was queued.
 
 ### Changed
 

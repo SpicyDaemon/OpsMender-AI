@@ -68,7 +68,20 @@ class TerraformCloudAdapter(IntegrationAdapter):
             "Queue a Terraform run that plans and then waits for confirmation "
             "(auto-apply off). It takes the workspace's run queue and may "
             "lock the workspace until it is applied or discarded. Confirm it "
-            "later with apply and the run_id this returns.",
+            "later with apply and the run_id this returns, or let it go with "
+            "discard_run.",
+            classification="destructive",
+            mutating=True,
+            always_requires_approval=True,
+        ),
+        # A run that is not to be applied (M1-200). A discarded run can never
+        # be applied, so it is asked like an apply.
+        IntegrationCapability(
+            "discard_run",
+            "Discard a Terraform run that waits for confirmation or for its "
+            "turn, so it is never applied and leaves the workspace's queue. "
+            "Only a run Terraform reports as discardable; a run that is "
+            "planning or applying is refused.",
             classification="destructive",
             mutating=True,
             always_requires_approval=True,
@@ -314,7 +327,9 @@ class TerraformCloudAdapter(IntegrationAdapter):
             next_step=(
                 "Terraform plans the run first. apply can confirm it only once "
                 "get_run shows it planned and confirmable; an apply before "
-                "then is refused. A run queued behind another waits for it."
+                "then is refused. A run queued behind another waits for it. "
+                "A run that is not to be applied can be discarded with "
+                "discard_run."
             ),
             run=data,
         )
@@ -432,21 +447,11 @@ class TerraformCloudAdapter(IntegrationAdapter):
     ):
         if not run_workspace_id:
             return unpinned("terraform_cloud.apply", "run's workspace")
-        # The run is read again just before the apply: it must still be the
-        # run of the workspace the approver saw, and waiting for an apply.
-        run, failure = await self._run(connector, auth, run_id)
-        if failure:
-            return failure
-        if run["workspace_id"] != run_workspace_id:
-            return IntegrationResult.failure(
-                f"Run {run_id} belongs to workspace {run['workspace_id']}, not "
-                f"{run_workspace_id} as approved; it was not applied."
-            )
-        if not run["confirmable"]:
-            return IntegrationResult.failure(
-                f"Run {run_id} is {run['status'] or 'in another state'} and "
-                "cannot be applied now; it was not applied."
-            )
+        refused = await self._run_still(
+            connector, auth, run_id, run_workspace_id, "confirmable", "applied"
+        )
+        if refused:
+            return refused
         payload = {"comment": comment or "Approved through OpsMender"}
         response, failure = await self._request(
             connector,
@@ -466,6 +471,73 @@ class TerraformCloudAdapter(IntegrationAdapter):
     async def pin_apply(self, connector, auth, run_id: str, **_: Any):
         """The run's workspace, read before the approval (M1-152). A run of
         a workspace outside the connector's organization is refused."""
+        return await self._pinned_run(connector, auth, run_id, "confirmable", "applied")
+
+    async def discard_run(
+        self,
+        connector,
+        auth,
+        run_id: str,
+        comment: str | None = None,
+        run_workspace_id: str | None = None,
+        # Shown on the approval beside the opaque id, as for apply.
+        run_workspace_name: str | None = None,
+    ):
+        if not run_workspace_id:
+            return unpinned("terraform_cloud.discard_run", "run's workspace")
+        refused = await self._run_still(
+            connector, auth, run_id, run_workspace_id, "discardable", "discarded"
+        )
+        if refused:
+            return refused
+        response, failure = await self._request(
+            connector,
+            auth,
+            "POST",
+            f"/runs/{path_segment(run_id, 'run_id')}/actions/discard",
+            json={"comment": comment or "Discarded through OpsMender"},
+        )
+        if failure:
+            return IntegrationResult.failure(f"{failure.error}; it was not discarded.")
+        # Terraform queues the discard; it has not happened when this returns.
+        return IntegrationResult.success(
+            discard_queued=True,
+            run_id=run_id,
+            workspace_id=run_workspace_id,
+            status_code=response.status_code,
+        )
+
+    async def pin_discard_run(self, connector, auth, run_id: str, **_: Any):
+        """The run's workspace, read before the approval, as for apply
+        (M1-200). A run Terraform does not report as discardable is
+        refused."""
+        return await self._pinned_run(
+            connector, auth, run_id, "discardable", "discarded"
+        )
+
+    async def _run_still(self, connector, auth, run_id, workspace_id, able, done):
+        """The run read again just before ``apply`` or ``discard_run``: the
+        refusal unless it is still a run of the workspace the approver saw
+        and Terraform still reports it ``able`` to be ``done``."""
+        run, failure = await self._run(connector, auth, run_id)
+        if failure:
+            return failure
+        if run["workspace_id"] != workspace_id:
+            return IntegrationResult.failure(
+                f"Run {run_id} belongs to workspace {run['workspace_id']}, not "
+                f"{workspace_id} as approved; it was not {done}."
+            )
+        if not run[able]:
+            return IntegrationResult.failure(
+                f"Run {run_id} is {run['status'] or 'in another state'} and "
+                f"cannot be {done} now; it was not {done}."
+            )
+        return None
+
+    async def _pinned_run(self, connector, auth, run_id, able, done):
+        """The run's workspace, read before the approval: a run of a
+        workspace outside the connector's organization, or one Terraform
+        does not report ``able`` to be ``done``, is refused."""
         run, failure = await self._run(connector, auth, run_id)
         if failure:
             return failure
@@ -487,10 +559,10 @@ class TerraformCloudAdapter(IntegrationAdapter):
                 f"'{organization}', not '{configured}', the connector's "
                 "organization."
             )
-        if not run["confirmable"]:
+        if not run[able]:
             return IntegrationResult.failure(
                 f"Run {run_id} is {run['status'] or 'in another state'} and "
-                "cannot be applied."
+                f"cannot be {done}."
             )
         # The workspace's name, so the approver reads more than a ws- id
         # (M1-192); none when Terraform gives none, whatever the call said.
@@ -511,12 +583,14 @@ class TerraformCloudAdapter(IntegrationAdapter):
         workspace = (
             ((data.get("relationships") or {}).get("workspace") or {}).get("data") or {}
         ).get("id")
+        actions = attributes.get("actions") or {}
         return {
             "workspace_id": required(workspace, "run workspace"),
             "status": attributes.get("status"),
-            "confirmable": bool(
-                (attributes.get("actions") or {}).get("is-confirmable")
-            ),
+            # Terraform's own word on what the run can take now; no list of
+            # statuses is kept here (M1-200).
+            "confirmable": bool(actions.get("is-confirmable")),
+            "discardable": bool(actions.get("is-discardable")),
         }, None
 
 

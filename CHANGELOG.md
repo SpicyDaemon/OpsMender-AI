@@ -875,8 +875,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `env_vars_encrypted`, without a value or a key count. Without
   `OPSMENDER_SECRET_KEY`, changing `OPSMENDER_JWT_SECRET` now makes MCP
   server tokens and environment values unreadable too (stored as entered,
-  they were not affected before): change it with `opsmender
-  rotate-secrets`. Stop every process of the earlier release before the
+  they were not affected before): set the new secret, then run `opsmender
+  rotate-secrets --old-key-env NAME` with the old one in the variable
+  NAME. Stop every process of the earlier release before the
   new server or `api` role starts: until they are replaced, earlier
   processes connect MCP servers without their token and environment, and a
   value cleared from one comes back; do not edit MCP servers during a

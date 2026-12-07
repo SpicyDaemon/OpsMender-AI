@@ -248,8 +248,9 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   has started, a process of the earlier release still running finds no token
   and no environment for each MCP server and connects without them, until it
   is replaced. A token or environment cleared from such a process comes
-  back, because the new release then reads the encrypted copy. Do not edit MCP servers until
-  every process runs the new release. Helm (a rolling update by default) and
+  back, because the new release then reads the encrypted copy. Do not edit
+  MCP servers until every process runs the new release. Helm (a rolling
+  update by default) and
   the cloud deployments under `deploy/cloud` (new revisions start beside the
   old) run both releases side by side for the length of the rollout: expect
   MCP servers to connect without their token and environment from the old
@@ -257,8 +258,10 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
 - Without `OPSMENDER_SECRET_KEY`, the key is derived from
   `OPSMENDER_JWT_SECRET`. Changing the JWT secret now makes MCP server tokens
   and environment values unreadable too (before, stored as entered, they were
-  not affected): change it with `opsmender rotate-secrets`, as [Rotating the
-  secret key](#rotating-the-secret-key) describes.
+  not affected). To change it, set the new JWT secret, then run
+  `opsmender rotate-secrets --old-key-env NAME` with the old one in the
+  variable NAME, as [Rotating the secret key](#rotating-the-secret-key)
+  describes.
 - `alembic downgrade` to the release before opens every encrypted value with
   the key in force where it runs, as the server reads it, and puts it back
   as entered, where an older server reads it. If that key cannot open one,

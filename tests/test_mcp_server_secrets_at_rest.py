@@ -710,6 +710,86 @@ async def test_the_audit_records_a_changed_token_without_its_value(world):
         assert value not in recorded
 
 
+async def test_the_audit_of_a_save_over_a_row_saved_before_the_upgrade(world):
+    """The columns that held the values as entered stay out of the entry:
+    the move shows on the encrypted columns, once, without a value."""
+    from backend.db.repos import AuditEntryRepo
+
+    server_id = await _api_server(world)
+    async with world.app.state.session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE mcp_servers SET token_encrypted = NULL, "
+                "env_vars_encrypted = NULL, token = :t, env_vars = :e"
+            ),
+            {"t": "fake-legacy-token", "e": json.dumps({"A": "fake-legacy-env"})},
+        )
+        await db.commit()
+    body = {"name": "kube", "transport": "http", "url": "https://mcp.example.test/mcp"}
+    for extra in (
+        {"env_vars": {"A": "fake-legacy-env"}},
+        {"token": "fake-changed-token", "env_vars": {"A": "fake-changed-env"}},
+    ):
+        saved = await world.client.put(
+            f"/mcp-servers/{server_id}", json={**body, **extra}, headers=world.admin
+        )
+        assert saved.status_code == 200, saved.text
+
+    async with world.app.state.session_factory() as db:
+        rows = await AuditEntryRepo.query(db, TEST_ORG_ID, entry_type="admin_change")
+    updates = [
+        row.result
+        for row in reversed(rows)
+        if row.tool_parameters["entity"] == "mcp_servers"
+        and row.tool_parameters["operation"] == "updated"
+    ]
+    fields = ["env_vars_encrypted", "token_encrypted"]
+    assert updates == [
+        {
+            "fields": fields,
+            "before": {"env_vars_encrypted": None, "token_encrypted": None},
+            "after": {"env_vars_encrypted": "<set>", "token_encrypted": "<set>"},
+        },
+        {
+            "fields": fields,
+            "before": {"env_vars_encrypted": "<set>", "token_encrypted": "<set>"},
+            "after": {"env_vars_encrypted": "<set>", "token_encrypted": "<set>"},
+        },
+    ]
+    recorded = json.dumps([(row.tool_parameters, row.result) for row in rows])
+    for value in ("fake-legacy", "fake-changed", TOKEN, "gAAAA"):
+        assert value not in recorded
+
+
+async def test_clear_env_vars_wins_over_values_sent_with_it(world):
+    """As clear_token wins over a token: on create and on update."""
+    body = {
+        "name": "kube",
+        "transport": "http",
+        "url": "https://mcp.example.test/mcp",
+        "env_vars": ENV,
+        "clear_env_vars": True,
+    }
+    made = await world.client.post("/mcp-servers", json=body, headers=world.admin)
+    assert made.status_code == 201, made.text
+    assert (made.json()["env_vars"], made.json()["env_keys"]) == (None, [])
+
+    filled = await world.client.put(
+        f"/mcp-servers/{made.json()['id']}",
+        json={**body, "clear_env_vars": False},
+        headers=world.admin,
+    )
+    assert filled.status_code == 200, filled.text
+    assert filled.json()["env_vars"] == ENV
+    cleared = await world.client.put(
+        f"/mcp-servers/{made.json()['id']}", json=body, headers=world.admin
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert (cleared.json()["env_vars"], cleared.json()["env_keys"]) == (None, [])
+    rows = await _columns(world.app.state.session_factory)
+    assert rows["kube"]["env_vars_encrypted"] is None
+
+
 async def test_an_unreadable_value_is_named_not_sent(world, monkeypatch):
     import backend.api.routes.mcp_servers as routes
 

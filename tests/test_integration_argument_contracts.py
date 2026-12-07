@@ -146,7 +146,7 @@ def test_every_action_of_every_adapter_has_a_typed_contract():
                 f"{kind.kind}.{action}.{argument.name}: {argument.type}"
             )
             total += 1
-    assert total == 377
+    assert total == 387
 
 
 def test_the_contract_names_the_keywords_the_live_round_guessed_wrong():

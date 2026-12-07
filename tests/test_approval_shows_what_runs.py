@@ -89,7 +89,7 @@ MERGES = [
         {"pull_number": 7},
         {"owner": "acme", "repo": "api"},
         "/repos/acme/api/pulls/7",
-        lambda head: {"head": {"sha": head}},
+        lambda head, base: {"head": {"sha": head}, "base": {"ref": base}},
         ("PUT", "/repos/acme/api/pulls/7/merge"),
         "sha",
         lambda body: body.get("sha"),
@@ -101,7 +101,7 @@ MERGES = [
         {"merge_request_iid": 7},
         {"project": "acme/api"},
         "/merge_requests/7",
-        lambda head: {"sha": head},
+        lambda head, base: {"sha": head, "target_branch": base},
         ("PUT", "/merge_requests/7/merge"),
         "sha",
         lambda body: body.get("sha"),
@@ -113,7 +113,7 @@ MERGES = [
         {"pull_number": 7},
         {"owner": "acme", "repo": "api"},
         "/repos/acme/api/pulls/7",
-        lambda head: {"head": {"sha": head}},
+        lambda head, base: {"head": {"sha": head}, "base": {"ref": base}},
         ("POST", "/repos/acme/api/pulls/7/merge"),
         "head_commit_id",
         lambda body: body.get("head_commit_id"),
@@ -125,7 +125,10 @@ MERGES = [
         {"pull_request_id": 7},
         {"workspace": "acme", "repo": "api"},
         "/repositories/acme/api/pullrequests/7",
-        lambda head: {"source": {"commit": {"hash": head}}},
+        lambda head, base: {
+            "source": {"commit": {"hash": head}},
+            "destination": {"branch": {"name": base}},
+        },
         ("POST", "/repositories/acme/api/pullrequests/7/merge"),
         "source_commit",
         lambda body: None,
@@ -137,8 +140,9 @@ MERGES = [
         {"pull_request_id": 7},
         {"edition": "data_center", "project": "OPS", "repo": "api"},
         "/projects/OPS/repos/api/pull-requests/7",
-        lambda head: {
+        lambda head, base: {
             "fromRef": {"latestCommit": head},
+            "toRef": {"id": f"refs/heads/{base}", "displayId": base},
             "version": 3 if head == "c0ffee1" else 4,
         },
         ("POST", "/projects/OPS/repos/api/pull-requests/7/merge"),
@@ -152,7 +156,10 @@ MERGES = [
         {"pull_request_id": 7},
         {"organization": "acme", "project": "Ops", "repository": "api"},
         "/pullrequests/7",
-        lambda head: {"lastMergeSourceCommit": {"commitId": head}},
+        lambda head, base: {
+            "lastMergeSourceCommit": {"commitId": head},
+            "targetRefName": f"refs/heads/{base}",
+        },
         ("PATCH", "/pullrequests/7"),
         "last_merge_source_commit",
         lambda body: (body.get("lastMergeSourceCommit") or {}).get("commitId"),
@@ -183,6 +190,8 @@ class _Repository:
             self.provider_checks,
         ) = case
         self.head = "c0ffee1"
+        # The branch the pull request merges into; a test can retarget it.
+        self.base = "main"
         # What a read reports, when a test makes it lag behind the head (a
         # push between the adapter's last read and the merge).
         self.shown: str | None = None
@@ -195,15 +204,17 @@ class _Repository:
             sent = self.sent_pin(_body(request))
             if self.provider_checks and sent != self.head:
                 return httpx.Response(409, json={"message": "Head branch was modified"})
-            version = self.answer(self.head).get("version")
+            version = self.answer(self.head, self.base).get("version")
             if version is not None and request.url.params.get("version") != str(
                 version
             ):
                 # Bitbucket Data Center refuses a stale pull request version.
                 return httpx.Response(409, json={"errors": [{"message": "stale"}]})
-            return httpx.Response(200, json={"merged": True})
+            return httpx.Response(200, json={"merged": True, "status": "completed"})
         if request.method == "GET" and request.url.path.endswith(self.pull_path):
-            return httpx.Response(200, json=self.answer(self.shown or self.head))
+            return httpx.Response(
+                200, json=self.answer(self.shown or self.head, self.base)
+            )
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
     def adapter(self):
@@ -211,6 +222,14 @@ class _Repository:
 
     def connector(self):
         return _connector(self.kind, self.config)
+
+    def where(self):
+        """The repository the pin names: the connector's, as configured."""
+        return {
+            key: value
+            for key, value in self.config.items()
+            if key not in {"edition", "organization"}
+        }
 
 
 @pytest.mark.parametrize("case", MERGES, ids=MERGE_IDS)
@@ -220,7 +239,13 @@ async def test_a_merge_sends_the_head_commit_read_for_its_approval(case):
 
     pinned = await adapter.pin(repository.action, connector, AUTH, repository.arguments)
     assert pinned.ok, pinned.error
-    assert pinned.data == {repository.pinned: "c0ffee1"}
+    # The head commit, the base branch and the repository, as the approval
+    # card shows them (M1-152, M1-192).
+    assert pinned.data == {
+        **repository.where(),
+        repository.pinned: "c0ffee1",
+        "base_branch": "main",
+    }
 
     asked = {**repository.arguments, **pinned.data}
     result = await adapter.safe_invoke(repository.action, connector, AUTH, asked)
@@ -387,7 +412,13 @@ async def test_the_approved_merge_is_the_merge_the_request_showed(
     )
 
     # The request the operator saw names the head commit read before asking.
-    assert request.action["tool_parameters"] == {"pull_number": 7, "sha": "c0ffee1"}
+    assert request.action["tool_parameters"] == {
+        "pull_number": 7,
+        "owner": "acme",
+        "repo": "api",
+        "sha": "c0ffee1",
+        "base_branch": "main",
+    }
     (approved,) = update["approved_actions"]
     assert approved["tool_parameters"] == request.action["tool_parameters"]
 
@@ -457,7 +488,13 @@ async def test_an_empty_pinned_value_is_left_out_and_the_read_value_used(
     pinned = await runtime.pin_action(
         {"tool_name": tool, "tool_parameters": {"pull_number": 7, "sha": empty}}
     )
-    assert pinned["tool_parameters"] == {"pull_number": 7, "sha": "c0ffee1"}
+    assert pinned["tool_parameters"] == {
+        "pull_number": 7,
+        "owner": "acme",
+        "repo": "api",
+        "sha": "c0ffee1",
+        "base_branch": "main",
+    }
 
 
 async def test_a_call_that_does_not_fit_a_pinned_action_says_so(factory, monkeypatch):
@@ -577,7 +614,13 @@ async def test_a_workflow_step_request_shows_one_parameter_set_the_one_that_runs
     )
 
     assert "inputs" not in request.action
-    assert request.action["tool_parameters"] == {"pull_number": 7, "sha": "c0ffee1"}
+    assert request.action["tool_parameters"] == {
+        "pull_number": 7,
+        "owner": "acme",
+        "repo": "api",
+        "sha": "c0ffee1",
+        "base_branch": "main",
+    }
     assert [o.status for o in result.outcomes] == ["completed"]
     (merge,) = repository.merges
     assert _body(merge)["sha"] == "c0ffee1"
@@ -1140,7 +1183,7 @@ async def test_an_apply_runs_the_run_of_the_workspace_the_approval_named():
     adapter = _mocked("terraform_cloud", terraform.handler)
     connector = _connector("terraform_cloud", {"organization": "acme"})
     pinned = await adapter.pin("apply", connector, AUTH, {"run_id": "run-9"})
-    assert pinned.data == {"run_workspace_id": "ws-1"}
+    assert pinned.data == {"run_workspace_id": "ws-1", "run_workspace_name": None}
 
     result = await adapter.safe_invoke(
         "apply", connector, AUTH, {"run_id": "run-9", **pinned.data}
@@ -1203,7 +1246,9 @@ def _cluster(owners, uid="uid-1", config=None):
                         "name": "ratings-1",
                         "uid": state["uid"],
                         "ownerReferences": owners,
-                    }
+                    },
+                    # The API server's default; the approval shows it (M1-192).
+                    "spec": {"terminationGracePeriodSeconds": 30},
                 },
             )
         if request.method == "DELETE" and path.endswith("/pods/ratings-1"):
@@ -1226,7 +1271,11 @@ REPLICA = [{"kind": "ReplicaSet", "name": "ratings-7d9", "controller": True}]
 async def test_delete_pod_sends_the_uid_its_approval_showed(recreated):
     adapter, connector, state, deletes = _cluster(REPLICA)
     pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
-    assert pinned.data == {"uid": "uid-1"}
+    assert pinned.data == {
+        "namespace": "shop",
+        "uid": "uid-1",
+        "grace_period_seconds": 30,
+    }
     if recreated:
         # Another pod took the name between the approval and the call.
         state["uid"] = "uid-2"
@@ -1274,7 +1323,11 @@ async def test_an_admin_names_the_owners_that_replace_their_pods():
         OPERATOR, config={"replacing_owner_kinds": "StrimziPodSet, Cluster"}
     )
     pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
-    assert pinned.ok and pinned.data == {"uid": "uid-1"}
+    assert pinned.ok and pinned.data == {
+        "namespace": "shop",
+        "uid": "uid-1",
+        "grace_period_seconds": 30,
+    }
     result = await adapter.safe_invoke(
         "delete_pod", connector, AUTH, {"pod": "ratings-1", **pinned.data}
     )

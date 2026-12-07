@@ -380,6 +380,11 @@ KINDS = [
         "pat",
         _token,
         {
+            "/api/v1/session/userinfo": {
+                "loggedIn": True,
+                "username": "ops",
+                "iss": "argocd",
+            },
             "/api/v1/applications/payments": {"metadata": {"name": "payments"}},
             "/api/v1/applications": {"items": []},
         },
@@ -387,12 +392,12 @@ KINDS = [
         default={"application": "payments"},
         default_route="/applications/payments",
         named="payments",
-        refuses_everywhere=(
-            "not changed here (M1-145): Argo CD v3.6.1 answered a wrong token "
-            "401 in the 2026-11-05 live round, with anonymous access off; with "
-            "it on, see the known limits"
-        ),
-        public={"/api/version": {"Version": "v3.6.1"}},
+        public={
+            "/api/version": {"Version": "v3.6.1"},
+            # Argo CD answers the user info whatever the token (M1-191);
+            # ``loggedIn`` false is left out of its JSON.
+            "/api/v1/session/userinfo": {},
+        },
     ),
     Kind(
         "ansible",
@@ -472,15 +477,16 @@ KINDS = [
         _token,
         {"/ready": {"status": "ok"}},
         base_url="https://service.example.test",
-        config={"health_path": "/ready"},
+        # A Custom HTTP connector probes whatever endpoint the operator
+        # names; with the answer it is told to expect (M1-193), a page from
+        # a proxy or a sign-in screen fails like any other kind's.
+        config={"health_path": "/ready", "expected_json_key": "status"},
     ),
 ]
 BY_ID = {item.id: item for item in KINDS}
 SCOPED = [item.id for item in KINDS if item.default_route]
 UNSCOPED = [item.id for item in KINDS if not item.always_scoped]
-# A Custom HTTP connector probes whatever endpoint the operator names, and a
-# health page may be HTML: there is no provider API to recognize.
-HTML_CHECKED = [item.id for item in KINDS if item.kind != "custom"]
+HTML_CHECKED = list(BY_ID)
 
 
 def _target(request: httpx.Request) -> str:
@@ -762,7 +768,11 @@ async def test_an_azure_devops_sign_in_page_is_a_rejected_credential():
 
     result, requests = await _test(item, sign_in, with_default=False)
     assert result.ok is False
-    assert "did not accept the credential" in result.error
+    assert result.error == (
+        "Azure DevOps rejected the credential (Azure DevOps HTTP 203: it "
+        "answered with its sign-in page). Check it, and the username or email "
+        "where one is needed, and save it again."
+    )
     # Azure DevOps is asked to answer 401 instead of its sign-in page.
     assert requests[0].headers["X-TFS-FedAuthRedirect"] == "Suppress"
 

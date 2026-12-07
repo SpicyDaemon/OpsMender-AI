@@ -113,6 +113,11 @@ async def test_github_pat_capabilities_use_expected_rest_contracts():
             )
         if path.endswith("/pulls/4/merge"):
             return httpx.Response(200, json={"merged": True, "sha": "merge-sha"})
+        if path.endswith("/pulls/4") and request.method == "GET":
+            # The merge reads the base branch again first (M1-192).
+            return httpx.Response(
+                200, json={"head": {"sha": "head-sha"}, "base": {"ref": "main"}}
+            )
         if path.endswith("/repos/acme/api"):
             return httpx.Response(
                 200,
@@ -173,7 +178,12 @@ async def test_github_pat_capabilities_use_expected_rest_contracts():
         "merge_pull_request",
         connector,
         auth,
-        {"pull_number": 4, "sha": "head-sha", "merge_method": "squash"},
+        {
+            "pull_number": 4,
+            "sha": "head-sha",
+            "merge_method": "squash",
+            "base_branch": "main",
+        },
     )
     assert merged.data["merge"]["merged"] is True
     assert any(
@@ -276,6 +286,9 @@ async def test_gitlab_pat_and_oauth_use_encoded_v4_contracts():
             )
         if path.endswith("/merge_requests/3/merge"):
             return httpx.Response(200, json={"state": "merged"})
+        if path.endswith("/merge_requests/3") and request.method == "GET":
+            # The merge reads the target branch again first (M1-192).
+            return httpx.Response(200, json={"sha": "head", "target_branch": "main"})
         if path.endswith("/projects/group%2Fproject"):
             return httpx.Response(
                 200,
@@ -335,7 +348,7 @@ async def test_gitlab_pat_and_oauth_use_encoded_v4_contracts():
             "merge_merge_request",
             connector,
             auth,
-            {"merge_request_iid": 3, "sha": "head"},
+            {"merge_request_iid": 3, "sha": "head", "base_branch": "main"},
         )
     ).ok
     assert all(

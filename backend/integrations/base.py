@@ -12,6 +12,58 @@ from typing import Any, Literal
 
 from backend.db.models import IntegrationConnector
 
+INVALID_HEADER = (
+    "A request header name or value is not valid, for example a line break "
+    "in a token or a header. Check the connector's credentials and save "
+    "them again."
+)
+INVALID_ADDRESS = (
+    "The request address is not valid. Check the connector's base URL and "
+    "the action's arguments."
+)
+
+
+def failure_text(exc: BaseException) -> str:
+    """What a failed call says in its result, the connector's last error
+    and the audit (M1-193).
+
+    The HTTP library's errors about the request it was asked to build quote
+    the header or address it refused, which can hold a credential (a token
+    with a stray line break gave "Illegal header value b'...'"). Those, also
+    when another exception wraps them, become a fixed message. An encode
+    error counts only where sending the request raised it: as the failure
+    itself (the library encodes header values as ASCII) or as the direct
+    cause of the library's own error, not when some other failure merely
+    happened while one was being handled.
+    """
+    import h11
+    import httpcore
+    import httpx
+
+    if isinstance(exc, UnicodeEncodeError):
+        return INVALID_HEADER
+    cause: BaseException | None = exc
+    for _ in range(8):
+        if cause is None:
+            break
+        if isinstance(
+            cause,
+            (
+                httpx.LocalProtocolError,
+                httpcore.LocalProtocolError,
+                h11.LocalProtocolError,
+            ),
+        ):
+            return INVALID_HEADER
+        if isinstance(cause, (httpx.HTTPError, httpcore.ProtocolError)) and isinstance(
+            cause.__cause__, UnicodeEncodeError
+        ):
+            return INVALID_HEADER
+        if isinstance(cause, httpx.InvalidURL):
+            return INVALID_ADDRESS
+        cause = cause.__cause__ or cause.__context__
+    return str(exc) or type(exc).__name__
+
 
 IntegrationFieldKind = Literal[
     "text",
@@ -93,6 +145,20 @@ def unpinned(label: str, what: str) -> "IntegrationResult":
     return IntegrationResult.failure(
         f"{label} runs only with the {what} read when the approval was asked; "
         "none was given. Ask for the action again."
+    )
+
+
+def retargeted(now: Any, approved: Any) -> "IntegrationResult | None":
+    """The refusal of a merge whose pull request was moved to another base
+    branch since the approval, or ``None`` when it was not (M1-192). The
+    approver saw the base branch; merging into another is not what they
+    approved."""
+    if str(now) == str(approved):
+        return None
+    return IntegrationResult.failure(
+        f"The pull request now targets {str(now)[:80]}, not "
+        f"{str(approved)[:80]} as approved; it was not merged. Ask for the "
+        "merge again."
     )
 
 
@@ -233,6 +299,11 @@ class IntegrationAdapter(abc.ABC):
     # What an argument falls back to when neither the call nor the
     # connector's configuration names it (Kubernetes' "default" namespace).
     argument_fallbacks: typing.ClassVar[dict[str, str]] = {}
+    # Pinned arguments that only describe the target to the approver (a
+    # workspace's name, a customer-facing mark): the reader's value replaces
+    # whatever the caller gave, and ``None`` from the reader removes it, so
+    # the request never shows a value the model wrote (M1-192).
+    shown_pins: typing.ClassVar[frozenset[str]] = frozenset()
 
     @abc.abstractmethod
     async def test_connection(
@@ -424,8 +495,9 @@ class IntegrationAdapter(abc.ABC):
 
     def same_pin(self, name: str, given: Any, read: Any) -> bool:
         """Whether a value the caller gave for a pinned argument names what
-        the reader read. Exact by default."""
-        return str(given) == str(read)
+        the reader read. Exact by default, but for surrounding white space,
+        which the adapters strip from a name before using it."""
+        return str(given).strip() == str(read).strip()
 
     async def pin(
         self,
@@ -457,7 +529,7 @@ class IntegrationAdapter(abc.ABC):
                 connector, auth, **self._call_arguments(action, parameters, connector)
             )
         except Exception as exc:  # noqa: BLE001 - reported, never asked
-            return IntegrationResult.failure(str(exc) or type(exc).__name__)
+            return IntegrationResult.failure(failure_text(exc))
         if not isinstance(result, IntegrationResult):
             return IntegrationResult.failure(
                 f"{self.kind}.{action} could not read its target"
@@ -474,7 +546,7 @@ class IntegrationAdapter(abc.ABC):
         try:
             result = await self.invoke(action, connector, auth, parameters or {})
         except Exception as exc:  # noqa: BLE001
-            return IntegrationResult.failure(str(exc))
+            return IntegrationResult.failure(failure_text(exc))
         if not isinstance(result, IntegrationResult):
             return IntegrationResult.failure(
                 f"{self.kind}.{action} returned an invalid result"

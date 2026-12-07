@@ -63,7 +63,16 @@ _CONFIG_TABLES = frozenset(
 )
 # Enum-like values that stay readable. Booleans are always readable.
 _SAFE_VALUES = frozenset(
-    {"role", "status", "priority", "tier", "step_index", "kind", "auth_type"}
+    {
+        "role",
+        "status",
+        "priority",
+        "tier",
+        "step_index",
+        "kind",
+        "auth_type",
+        "auth_failures",
+    }
 )
 # Addresses are recorded as their origin (scheme, host, port), so a change
 # of where a connector sends its credentials is visible (M1-157). The rest

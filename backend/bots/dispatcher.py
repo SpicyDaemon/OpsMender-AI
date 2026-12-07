@@ -7,6 +7,7 @@ audit logging, and command handlers.
 from __future__ import annotations
 
 import asyncio
+import unicodedata
 import uuid
 from dataclasses import dataclass
 
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.deps import get_current_session_factory
 from backend.api.routes.ws import publish
+from backend.agent.hygiene import redact_value
 from backend.api.schemas import WSMessage
 from backend.bots.connectors.base import InboundMessage
 from backend.bots.rate_limit import rate_limiter, resolve_per_minute
@@ -131,21 +133,149 @@ def _format_session_list(sessions) -> str:
     return "\n".join(lines)
 
 
+# What the model or a provider wrote can reach a chat in the approvals list
+# (M1-192). These characters are replaced so that no platform reads a value
+# as a mention, a link or formatting: a backtick would end the code span the
+# value is shown in, ``<`` and ``>`` make Slack's ``<!channel>`` and
+# ``<url|text>``, and ``@`` starts a mention (``@everyone``, ``@here``,
+# Matrix's ``@room``). Lookalike characters, not HTML entities, so the value
+# reads the same on every platform: Telegram's renderer and Discord would
+# show an entity as typed. An ``&`` alone forms nothing once ``<`` and ``>``
+# cannot appear.
+_CHAT_UNSAFE = str.maketrans({"`": "'", "<": "\u2039", ">": "\u203a", "@": "@\u200b"})
+# Invisible characters a value could use to read as something else: format
+# characters (a right-to-left override, isolates, joiners, marks), controls,
+# surrogates, private use and unassigned code points. Dropped before the
+# replacement above adds its own zero-width space after an ``@``.
+_INVISIBLE = frozenset({"Cf", "Cc", "Cs", "Co", "Cn"})
+# Discord refuses a message over 2,000 characters, counted in UTF-16 code
+# units as Telegram counts its 4,096; the list stays under it.
+_CHAT_LIMIT = 1900
+
+
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _chat_text(value: object, limit: int) -> str:
+    """``value`` on one line, without invisible characters, masked like any
+    tool text, made inert for every chat platform and cut to ``limit``."""
+    text = " ".join(str(value).split())
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in _INVISIBLE)
+    text, _ = redact_value(text)
+    text = str(text).translate(_CHAT_UNSAFE)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _fact(parameters: dict, *names: str, limit: int = 60) -> str:
+    """The first of ``names`` the parameters hold as a plain value, made
+    safe for a chat by ``_chat_text``; "" when none."""
+    for name in names:
+        value = parameters.get(name)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        text = _chat_text(value, limit)
+        if text:
+            return text
+    return ""
+
+
+def _pinned_facts(action: dict) -> str:
+    """What a chat approver needs to know the target, from the parameters
+    the request holds, which carry what was read before asking (M1-152,
+    M1-192): the repository, pull request, short commit and base branch;
+    the pod or deployment and its namespace; the Terraform run and its
+    workspace's name. Named values only, never a whole parameter object."""
+    parameters = action.get("tool_parameters")
+    if not isinstance(parameters, dict):
+        return ""
+    facts: list[str] = []
+    repository = "/".join(
+        part
+        for part in (
+            _fact(parameters, "owner", "workspace", "project"),
+            _fact(parameters, "repo", "repository"),
+        )
+        if part
+    )
+    if repository:
+        facts.append(repository)
+    pull = _fact(parameters, "pull_number", "merge_request_iid", "pull_request_id")
+    if pull:
+        facts.append(f"#{pull}")
+    commit = _fact(
+        parameters, "sha", "head_commit_id", "source_commit", "last_merge_source_commit"
+    )
+    if commit:
+        facts.append(f"at {commit[:7]}")
+    base = _fact(parameters, "base_branch")
+    if base:
+        facts.append(f"into {base}")
+    strategy = _fact(parameters, "merge_strategy")
+    if strategy:
+        facts.append(f"({strategy})")
+    target = _fact(parameters, "pod", "deployment")
+    if target:
+        namespace = _fact(parameters, "namespace")
+        facts.append(f"{namespace}/{target}" if namespace else target)
+    grace = _fact(parameters, "grace_period_seconds")
+    if grace:
+        facts.append(f"grace {grace}s")
+    run = _fact(parameters, "run_id")
+    if run:
+        workspace = _fact(parameters, "run_workspace_name")
+        workspace_id = _fact(parameters, "run_workspace_id")
+        if workspace and workspace_id:
+            workspace = f"{workspace} ({workspace_id})"
+        facts.append(
+            f"run {run} in workspace {workspace or workspace_id}"
+            if workspace or workspace_id
+            else f"run {run}"
+        )
+    if parameters.get("customer_facing") is True:
+        facts.append("customer-facing")
+    return " ".join(facts)
+
+
+def _approval_line(request, facts_limit: int | None) -> str:
+    action = request.action if isinstance(request.action, dict) else {}
+    tool_name = _chat_text(
+        action.get("tool_name") or action.get("name") or "action", 200
+    )
+    line = f"- `{request.id}` session `{request.session_id}` action `{tool_name}`"
+    facts = _pinned_facts(action)
+    if facts and facts_limit is not None and len(facts) > facts_limit:
+        facts = facts[: facts_limit - 3] + "..."
+    if facts:
+        # One code span: shown as typed on Slack, Discord, Mattermost and
+        # Teams, and escaped by the Telegram renderer.
+        line += f": `{facts}`"
+    # A request of a later planning round was planned from what the
+    # session's tools returned (M1-166): say so where it can be approved.
+    if (getattr(request, "evidence", None) or {}).get("source") == "tool_results":
+        line += " (written after reading tool results; see the calls in OpsMender)"
+    return line
+
+
 def _format_approval_list(requests) -> str:
     if not requests:
         return "No pending approvals."
-    lines = ["Pending approvals:"]
-    for request in requests:
-        tool_name = (
-            request.action.get("tool_name") or request.action.get("name") or "action"
-        )
-        line = f"- `{request.id}` session `{request.session_id}` action `{tool_name}`"
-        # A request of a later planning round was planned from what the
-        # session's tools returned (M1-166): say so where it can be approved.
-        if (getattr(request, "evidence", None) or {}).get("source") == "tool_results":
-            line += " (written after reading tool results; see the calls in OpsMender)"
-        lines.append(line)
-    return "\n".join(lines)
+    header = "Pending approvals:"
+    # Shorter facts first, then fewer lines with a count of the rest: a
+    # message over the platform's limit is refused or cut silently.
+    for facts_limit in (None, 120, 40):
+        lines = [_approval_line(request, facts_limit) for request in requests]
+        if _utf16_units("\n".join([header, *lines])) <= _CHAT_LIMIT:
+            return "\n".join([header, *lines])
+    shown: list[str] = []
+    for index, line in enumerate(lines):
+        rest = len(lines) - index - 1
+        more = f"... and {rest} more; see Approvals in OpsMender." if rest else ""
+        if _utf16_units("\n".join([header, *shown, line, more])) > _CHAT_LIMIT:
+            more = f"... and {len(lines) - index} more; see Approvals in OpsMender."
+            return "\n".join([header, *shown, more])
+        shown.append(line)
+    return "\n".join([header, *shown])
 
 
 async def _audit(

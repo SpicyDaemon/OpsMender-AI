@@ -141,6 +141,9 @@ async def test_argocd_reads_application_state_and_runs_guarded_operations():
         seen.append(request)
         assert request.headers["authorization"] == "Bearer argo-token"
         path = request.url.path
+        if path.endswith("/api/v1/session/userinfo"):
+            # The connection test proves the token here first (M1-191).
+            return httpx.Response(200, json={"loggedIn": True, "username": "ops"})
         if path.endswith("/api/v1/applications"):
             return httpx.Response(200, json={"items": [{"metadata": {"name": "api"}}]})
         if path.endswith("/api/v1/applications/api/managed-resources"):

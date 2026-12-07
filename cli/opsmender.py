@@ -2465,6 +2465,7 @@ async def _run_mcp(cfg: Config, args: argparse.Namespace) -> int:
 
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+    from backend.db.models import UnreadableMCPSecret
     from backend.mcp.mcp_json import MCPJSONSyncer, default_path
 
     if args.mcp_command not in {"export", "reload"}:
@@ -2486,7 +2487,11 @@ async def _run_mcp(cfg: Config, args: argparse.Namespace) -> int:
         syncer = MCPJSONSyncer(factory, path=path, enabled=True)
 
         if args.mcp_command == "export":
-            await syncer.export_org(org_id)
+            try:
+                await syncer.export_org(org_id)
+            except UnreadableMCPSecret as exc:
+                print(f"opsmender mcp: {exc} Nothing was exported.", file=sys.stderr)
+                return 1
             print(f"Exported MCP servers for org {org_id} to {path}")
             return 0
 

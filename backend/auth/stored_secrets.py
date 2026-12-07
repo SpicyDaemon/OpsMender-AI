@@ -383,7 +383,10 @@ async def encrypt_as_entered(factory) -> int:
     (M1-205), in one transaction, and return how many. Runs when the server
     starts, so the values are encrypted with the key that server reads
     with. Without a key nothing is written and one warning says so; the
-    values keep working, read as they are. No value is logged."""
+    values keep working, read as they are. A row saved since it was read
+    (every save empties the column stored as entered) is left as saved; a
+    value still stored as entered is picked up at the next start. No value
+    is logged."""
     try:
         keys = secret_keys()
     except RuntimeError as exc:
@@ -398,13 +401,18 @@ async def encrypt_as_entered(factory) -> int:
             async for results, new in _scan(db, entry, current, None, lock=True):
                 if results[0].outcome != AS_ENTERED:
                     continue
-                await db.execute(
+                # Only while the value is still stored as entered: on SQLite,
+                # which has no row locks, an admin's save in between wins.
+                written = await db.execute(
                     update(entry.model)
-                    .where(_primary_key(entry.model) == results[0].row_id)
+                    .where(
+                        _primary_key(entry.model) == results[0].row_id,
+                        getattr(entry.model, entry.legacy).is_not(None),
+                    )
                     .values(**new)
                     .execution_options(synchronize_session=False)
                 )
-                moved += 1
+                moved += written.rowcount
     if moved:
         log.info("stored secrets: encrypted %d value(s) stored as entered", moved)
     return moved

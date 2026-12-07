@@ -376,6 +376,174 @@ class TestUnreadable:
             "with this server's secret key; enter them again."
         )
 
+        async def last_error(factory):
+            async with factory() as db:
+                return (
+                    await db.execute(
+                        text("SELECT last_error FROM mcp_servers WHERE name = 'kube'")
+                    )
+                ).scalar_one()
+
+        assert _run(db_url, last_error) == message
+
+    def test_environment_values_that_are_not_an_object_are_unreadable(self, db_url):
+        """The model, the pool and the doctor agree on what opens but is not
+        a JSON object."""
+        from backend import doctor
+        from backend.auth.secrets import encrypt_secret
+        from backend.db.models import UnreadableMCPSecret
+        from backend.db.repos import MCPServerRepo
+        from backend.mcp.pool import MCPServerPool
+
+        async def plant(factory):
+            await _save(factory, name="fine", token=None, env={"A": "1"})
+            for name, stored in (("a-list", "[1, 2]"), ("not-json", "fake")):
+                await _save(factory, name=name, token=None, env={"A": "1"})
+                async with factory() as db:
+                    await db.execute(
+                        text(
+                            "UPDATE mcp_servers SET env_vars_encrypted = :e "
+                            "WHERE name = :n"
+                        ),
+                        {"e": encrypt_secret(stored), "n": name},
+                    )
+                    await db.commit()
+
+        async def look(factory):
+            async with factory() as db:
+                for name in ("a-list", "not-json"):
+                    server = await MCPServerRepo.get_by_name(db, ORG_ID, name)
+                    with pytest.raises(UnreadableMCPSecret):
+                        server.env_vars
+            listed = await MCPServerPool(factory).list_servers(ORG_ID)
+            return [server.name for server in listed]
+
+        _run(db_url, plant)
+        assert _run(db_url, look) == ["fine"]
+        (result,) = _run(db_url, doctor.check_stored_credentials)
+        assert result.detail.startswith("2 rows cannot be read")
+        named = result.detail.split(": ", 1)[1].split(". ", 1)[0]
+        assert set(named.split(", ")) == {"MCP server a-list", "MCP server not-json"}
+
+
+class TestRowsStoredAsEnteredOnSave:
+    """A save by this release over a row saved before the upgrade."""
+
+    @staticmethod
+    async def _edit(factory, token, env):
+        from backend.db.repos import MCPServerRepo
+
+        async with factory() as db:
+            server = await MCPServerRepo.get_by_name(db, ORG_ID, "kube")
+            await MCPServerRepo.update(
+                db,
+                ORG_ID,
+                server.id,
+                name="kube",
+                transport="http",
+                url="https://mcp.example.test/mcp",
+                token=token,
+                env_vars=env,
+            )
+            await db.commit()
+
+    @pytest.mark.parametrize(
+        ("token", "env"),
+        [("fake-new-token", {"API_KEY": "fake-new-value"}), (TOKEN, ENV)],
+        ids=["changed", "unchanged"],
+    )
+    def test_it_encrypts_the_values_and_empties_the_old_columns(
+        self, db_url, token, env
+    ):
+        _run(db_url, _save_as_entered)
+        _run(db_url, lambda f: self._edit(f, token, env))
+        row = _run(db_url, _columns)["kube"]
+        assert row["token"] is None and row["env_vars"] is None
+        assert _opened(row["token_encrypted"]) == token
+        assert json.loads(_opened(row["env_vars_encrypted"])) == env
+        runtime = _run(db_url, _runtime)
+        assert (runtime.token, runtime.env) == (token, env)
+
+    def test_a_token_stored_as_entered_counts_as_a_token(self):
+        from backend.db.models import MCPServer
+
+        assert MCPServer(name="kube", token_as_entered=TOKEN).has_token is True
+        assert MCPServer(name="kube").has_token is False
+
+    def test_setting_a_value_empties_its_old_column(self):
+        from backend.db.models import MCPServer
+
+        server = MCPServer(
+            name="kube", token_as_entered="fake-old", env_vars_as_entered={"A": "old"}
+        )
+        server.token = "fake-new"
+        server.env_vars = {"A": "new"}
+        assert (server.token_as_entered, server.env_vars_as_entered) == (None, None)
+        assert (server.token, server.env_vars) == ("fake-new", {"A": "new"})
+
+
+class TestTheStartAndASaveAtTheSameTime:
+    def test_a_save_between_the_read_and_the_write_is_kept(self, db_url, monkeypatch):
+        """SQLite has no row locks: an admin saves the server after the start
+        step read it and before it wrote. The admin's values stay."""
+        from backend.auth import stored_secrets
+        from backend.db.repos import MCPServerRepo
+
+        _run(db_url, _save_as_entered)
+        scan = stored_secrets._scan
+
+        async def go(factory):
+            saved = []
+
+            async def scan_then_save(db, entry, *args, **kwargs):
+                async for item in scan(db, entry, *args, **kwargs):
+                    if not saved:
+                        saved.append(True)
+                        async with factory() as other:
+                            row = await MCPServerRepo.get_by_name(other, ORG_ID, "kube")
+                            await MCPServerRepo.update(
+                                other,
+                                ORG_ID,
+                                row.id,
+                                name="kube",
+                                transport="http",
+                                url="https://mcp.example.test/mcp",
+                                token="fake-admin-token",
+                                env_vars={"A": "admin"},
+                            )
+                            await other.commit()
+                    yield item
+
+            monkeypatch.setattr(stored_secrets, "_scan", scan_then_save)
+            return await stored_secrets.encrypt_as_entered(factory)
+
+        assert _run(db_url, go) == 0
+        runtime = _run(db_url, _runtime)
+        assert (runtime.token, runtime.env) == ("fake-admin-token", {"A": "admin"})
+        row = _run(db_url, _columns)["kube"]
+        assert row["token"] is None and row["env_vars"] is None
+
+
+def test_mcp_export_names_a_server_it_cannot_read(db_url, tmp_path, capsys):
+    from cli.opsmender import main
+
+    _run(db_url, _save_under_another_key)
+    env_file = tmp_path / "server.env"
+    env_file.write_text(
+        f"OPSMENDER_DATABASE_URL={db_url}\n"
+        f"OPSMENDER_AUDIT_LOG={tmp_path / 'audit.jsonl'}\n",
+        encoding="utf-8",
+    )
+    target = tmp_path / "mcp.json"
+    with pytest.raises(SystemExit) as exc:
+        main(["--config", str(env_file), "mcp", "export", "--path", str(target)])
+    assert exc.value.code == 1
+    _, err = capsys.readouterr()
+    assert "MCP server kube cannot be read" in err
+    assert "Nothing was exported." in err
+    assert "Traceback" not in err
+    assert not target.exists()
+
 
 class TestEarlierKey:
     """M1-203's read fallback holds for these values as for the others."""
@@ -514,6 +682,29 @@ async def test_the_audit_records_a_changed_token_without_its_value(world):
         and row.tool_parameters["operation"] == "updated"
     ]
     assert updates == [["token_encrypted"]]
+    (created,) = [
+        row.result["fields"]
+        for row in rows
+        if row.tool_parameters["entity"] == "mcp_servers"
+        and row.tool_parameters["operation"] == "created"
+    ]
+    # Main's fields, url among them, with the encrypted columns in place of
+    # token and env_vars; the emptied old columns are left out.
+    assert created == sorted(
+        [
+            "args",
+            "command",
+            "env_vars_encrypted",
+            "inherit_env",
+            "is_active",
+            "last_error",
+            "last_successful_call_at",
+            "name",
+            "token_encrypted",
+            "transport",
+            "url",
+        ]
+    )
     recorded = str([(row.tool_parameters, row.result) for row in rows])
     for value in (TOKEN, "fake-changed-token", *ENV.values()):
         assert value not in recorded
@@ -572,6 +763,94 @@ async def test_an_unreadable_value_is_named_not_sent(world, monkeypatch):
     )
     assert entered.status_code == 200, entered.text
     assert entered.json()["env_vars"] == {"A": "1"}
+
+
+async def _env_under_another_key(w) -> str:
+    server_id = await _api_server(w)
+    other = Fernet(key_for_seed(OTHER_SEED))
+    async with w.app.state.session_factory() as db:
+        await db.execute(
+            text("UPDATE mcp_servers SET env_vars_encrypted = :e"),
+            {"e": other.encrypt(json.dumps(ENV).encode()).decode()},
+        )
+        await db.commit()
+    return server_id
+
+
+# As the MCP Servers page saves: the environment it shows (none for these)
+# and the token cleared.
+PAGE_SAVE = {
+    "name": "kube",
+    "transport": "http",
+    "url": "https://mcp.example.test/mcp",
+    "env_vars": {},
+    "clear_token": True,
+}
+
+
+async def test_a_save_for_something_else_keeps_an_unreadable_environment(
+    world, monkeypatch
+):
+    from backend.db.repos import MCPServerRepo
+
+    server_id = await _env_under_another_key(world)
+    toggled = await world.client.put(
+        f"/mcp-servers/{server_id}",
+        json={**PAGE_SAVE, "is_active": False},
+        headers=world.admin,
+    )
+    assert toggled.status_code == 400, toggled.text
+    detail = toggled.json()["detail"]
+    assert detail.startswith(
+        "The stored environment values of MCP server kube cannot be read"
+    )
+    assert "clear_env_vars" in detail and "secret key that saved them" in detail
+
+    # The key that saved them put back: they are still there.
+    monkeypatch.setenv("OPSMENDER_SECRET_KEY", OTHER_SEED)
+    async with world.app.state.session_factory() as db:
+        server = await MCPServerRepo.get_by_id(db, TEST_ORG_ID, uuid.UUID(server_id))
+        assert (server.env_vars, server.is_active) == (ENV, True)
+
+
+async def test_an_unreadable_environment_is_replaced_by_values_entered_again(world):
+    server_id = await _env_under_another_key(world)
+    replaced = await world.client.put(
+        f"/mcp-servers/{server_id}",
+        json={**PAGE_SAVE, "env_vars": {"B": "fake-entered-again"}},
+        headers=world.admin,
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["env_vars"] == {"B": "fake-entered-again"}
+
+
+async def test_an_unreadable_environment_is_cleared_on_request(world):
+    server_id = await _env_under_another_key(world)
+    cleared = await world.client.put(
+        f"/mcp-servers/{server_id}",
+        json={**PAGE_SAVE, "clear_env_vars": True},
+        headers=world.admin,
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert (cleared.json()["env_vars"], cleared.json()["env_keys"]) == (None, [])
+    rows = await _columns(world.app.state.session_factory)
+    assert rows["kube"]["env_vars_encrypted"] is None
+
+
+async def test_an_environment_that_is_not_an_object_does_not_fail_the_page(world):
+    from backend.auth.secrets import encrypt_secret
+
+    await _api_server(world)
+    async with world.app.state.session_factory() as db:
+        await db.execute(
+            text("UPDATE mcp_servers SET env_vars_encrypted = :e"),
+            {"e": encrypt_secret("[1, 2]")},
+        )
+        await db.commit()
+    listed = await world.client.get("/mcp-servers", headers=world.admin)
+    assert listed.status_code == 200, listed.text
+    (item,) = listed.json()["items"]
+    assert (item["env_vars"], item["env_keys"]) == (None, [])
 
 
 # ---------------------------------------------------------------------------

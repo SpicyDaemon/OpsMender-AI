@@ -168,7 +168,14 @@ class MCPServerPool:
                     if row is None:
                         return None, None
 
-                    cfg = _db_to_runtime(row)
+                    try:
+                        cfg = _db_to_runtime(row)
+                    except UnreadableMCPSecret as exc:
+                        await MCPServerRepo.mark_connection_failure(
+                            db, org_id, row.id, error=str(exc)
+                        )
+                        await db.commit()
+                        raise
 
                     if row.transport in ("http", "sse") and row.url:
                         token_row = await MCPServerOAuthTokenRepo.get_for_server(

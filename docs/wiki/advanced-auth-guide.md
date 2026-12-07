@@ -228,15 +228,37 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   connecting. Which column a value is in says whether it is encrypted, so a
   token that happens to begin like an encrypted value is never mistaken for
   one.
-- When the server starts it encrypts those values with the key it reads
-  with and empties the old columns, in one transaction. Where it cannot (no
-  key can be read, or the database refuses), it says so in its log and the
-  values keep working as they are. A rotation that meets such a value
-  encrypts it with the current key and counts it as rewritten.
+- When the server starts (the single process, or the `api` role of a
+  distributed deployment) it encrypts those values with the key it reads
+  with and empties the old columns, in one transaction. A server saved in
+  the meantime is left as saved. Where it cannot (no key can be read, or the
+  database refuses), it says so in its log and the values keep working as
+  they are. A key rotation that meets such a value encrypts it with the
+  current key and counts it as rewritten; `opsmender rotate-secrets` refuses
+  to run without a real old key, so it helps only during a rotation.
 - `opsmender doctor`'s **Stored credentials** check counts values still
   stored as entered, and names an MCP server whose values the key cannot
-  open. Such a server is left out of AI sessions, its **Test** says why, and
-  saving it asks for its token again.
+  open. Such a server is left out of AI sessions and its **Test** says why.
+  Saving it asks for its token again, and for its environment values unless
+  you enter them again or save with `clear_env_vars` (the API's flag; the
+  page has no control for it), so a save made for something else does not
+  lose values that putting the old key back would recover.
+- Stop every process of the earlier release, every role of a distributed
+  deployment, before the new release's server or `api` role starts. Once it
+  has started, a process of the earlier release still running finds no token
+  and no environment for each MCP server and connects without them, until it
+  is replaced. A token or environment cleared from such a process comes
+  back, because the new release then reads the encrypted copy. Do not edit MCP servers until
+  every process runs the new release. Helm (a rolling update by default) and
+  the cloud deployments under `deploy/cloud` (new revisions start beside the
+  old) run both releases side by side for the length of the rollout: expect
+  MCP servers to connect without their token and environment from the old
+  pods or tasks during it.
+- Without `OPSMENDER_SECRET_KEY`, the key is derived from
+  `OPSMENDER_JWT_SECRET`. Changing the JWT secret now makes MCP server tokens
+  and environment values unreadable too (before, stored as entered, they were
+  not affected): change it with `opsmender rotate-secrets`, as [Rotating the
+  secret key](#rotating-the-secret-key) describes.
 - `alembic downgrade` to the release before opens every encrypted value with
   the key in force where it runs, as the server reads it, and puts it back
   as entered, where an older server reads it. If that key cannot open one,

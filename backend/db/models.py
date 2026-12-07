@@ -782,10 +782,13 @@ class MCPServer(Base):
     # and ``env_vars`` in the table hold them as entered, from rows saved
     # before that (or by an older server since): a value there is read as it
     # is and wins, being the newer, until the server's start or a key
-    # rotation encrypts it (backend/auth/stored_secrets.py).
-    token_as_entered: Mapped[str | None] = mapped_column("token", Text, nullable=True)
+    # rotation encrypts it (backend/auth/stored_secrets.py). The admin audit
+    # leaves these two out: a change shows on the encrypted column.
+    token_as_entered: Mapped[str | None] = mapped_column(
+        "token", Text, nullable=True, info={"audit": False}
+    )
     env_vars_as_entered: Mapped[dict | None] = mapped_column(
-        "env_vars", JSON(none_as_null=True), nullable=True
+        "env_vars", JSON(none_as_null=True), nullable=True, info={"audit": False}
     )
     token_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     env_vars_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -820,11 +823,20 @@ class MCPServer(Base):
 
     @property
     def env_vars(self) -> dict | None:
-        """The environment values in plain text, as :attr:`token` is."""
+        """The environment values in plain text, as :attr:`token` is. What
+        opens but is not a JSON object is unreadable too."""
         if self.env_vars_as_entered is not None:
             return self.env_vars_as_entered
         opened = self._open(self.env_vars_encrypted, "environment values")
-        return json.loads(opened) if opened else None
+        if not opened:
+            return None
+        try:
+            env = json.loads(opened)
+        except ValueError:
+            env = None
+        if not isinstance(env, dict):
+            raise self._unreadable("environment values")
+        return env
 
     @env_vars.setter
     def env_vars(self, value: dict | None) -> None:
@@ -869,11 +881,14 @@ class MCPServer(Base):
         try:
             return decrypt_secret(stored or "")
         except ValueError as exc:
-            them = "them" if what.endswith("s") else "it"
-            raise UnreadableMCPSecret(
-                f"The stored {what} of MCP server {self.name} cannot be read "
-                f"with this server's secret key; enter {them} again."
-            ) from exc
+            raise self._unreadable(what) from exc
+
+    def _unreadable(self, what: str) -> UnreadableMCPSecret:
+        them = "them" if what.endswith("s") else "it"
+        return UnreadableMCPSecret(
+            f"The stored {what} of MCP server {self.name} cannot be read "
+            f"with this server's secret key; enter {them} again."
+        )
 
 
 class UnreadableMCPSecret(ValueError):

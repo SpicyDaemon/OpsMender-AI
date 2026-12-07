@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import Any
 
 import httpx
@@ -32,9 +33,25 @@ from backend.integrations.registry import (
     register_adapter,
 )
 
-# OpsMender's own bound on a queued run's message (M1-195); Terraform's own
-# limit was not found in its documentation.
+# OpsMender's own bound on a queued run's message (M1-195) and on a
+# discard's comment (M1-200); Terraform's own limit was not found in its
+# documentation.
 _RUN_MESSAGE_LIMIT = 2_000
+# Terraform's answers to a discard that refuse it, so the run was not
+# discarded: the token refused (401), the action not allowed (403), the run
+# not found or not visible to the token (404), the run not paused for
+# confirmation (409). After any other answer, or none, the discard may have
+# been queued.
+_DISCARD_REFUSED = re.compile(r"Terraform Cloud HTTP (401|403|404|409)\b")
+
+
+def _discard_comment(comment: Any) -> Any:
+    """``comment`` when it is text within the bound, else a ValueError: the
+    contract lets a number stand for a string, and it would be sent as a
+    JSON number."""
+    if comment is not None and not isinstance(comment, str):
+        raise ValueError("comment must be text.")
+    return bounded(comment, "comment", _RUN_MESSAGE_LIMIT)
 
 
 class TerraformCloudAdapter(IntegrationAdapter):
@@ -78,9 +95,10 @@ class TerraformCloudAdapter(IntegrationAdapter):
         # be applied, so it is asked like an apply.
         IntegrationCapability(
             "discard_run",
-            "Discard a Terraform run that waits for confirmation or for its "
-            "turn, so it is never applied and leaves the workspace's queue. "
-            "Only a run Terraform reports as discardable; a run that is "
+            "Discard a Terraform run that waits for confirmation, so it is "
+            "never applied. Only a run Terraform reports as discardable is "
+            "discarded: a run still waiting for its turn in the queue may be "
+            "refused (discard it in Terraform then), and a run that is "
             "planning or applying is refused.",
             classification="destructive",
             mutating=True,
@@ -328,8 +346,8 @@ class TerraformCloudAdapter(IntegrationAdapter):
                 "Terraform plans the run first. apply can confirm it only once "
                 "get_run shows it planned and confirmable; an apply before "
                 "then is refused. A run queued behind another waits for it. "
-                "A run that is not to be applied can be discarded with "
-                "discard_run."
+                "Once it waits for confirmation, a run that is not to be "
+                "applied can be discarded with discard_run."
             ),
             run=data,
         )
@@ -483,6 +501,7 @@ class TerraformCloudAdapter(IntegrationAdapter):
         # Shown on the approval beside the opaque id, as for apply.
         run_workspace_name: str | None = None,
     ):
+        _discard_comment(comment)
         if not run_workspace_id:
             return unpinned("terraform_cloud.discard_run", "run's workspace")
         refused = await self._run_still(
@@ -490,15 +509,32 @@ class TerraformCloudAdapter(IntegrationAdapter):
         )
         if refused:
             return refused
-        response, failure = await self._request(
-            connector,
-            auth,
-            "POST",
-            f"/runs/{path_segment(run_id, 'run_id')}/actions/discard",
-            json={"comment": comment or "Discarded through OpsMender"},
+        path = f"/runs/{path_segment(run_id, 'run_id')}/actions/discard"
+        unknown = (
+            f"whether run {run_id} was discarded is not known. Read it with "
+            "get_run before asking again."
         )
+        try:
+            response, failure = await self._request(
+                connector,
+                auth,
+                "POST",
+                path,
+                json={"comment": comment or "Discarded through OpsMender"},
+            )
+        except httpx.HTTPError as exc:
+            # A timeout or a lost connection: Terraform may have queued it.
+            return IntegrationResult.failure(
+                f"Terraform Cloud did not answer the discard "
+                f"({type(exc).__name__}); {unknown}"
+            )
         if failure:
-            return IntegrationResult.failure(f"{failure.error}; it was not discarded.")
+            if _DISCARD_REFUSED.match(str(failure.error)):
+                return IntegrationResult.failure(
+                    f"{failure.error}; it was not discarded."
+                )
+            # A server or gateway error can come after Terraform queued it.
+            return IntegrationResult.failure(f"{failure.error}; {unknown}")
         # Terraform queues the discard; it has not happened when this returns.
         return IntegrationResult.success(
             discard_queued=True,
@@ -507,10 +543,13 @@ class TerraformCloudAdapter(IntegrationAdapter):
             status_code=response.status_code,
         )
 
-    async def pin_discard_run(self, connector, auth, run_id: str, **_: Any):
+    async def pin_discard_run(
+        self, connector, auth, run_id: str, comment: str | None = None, **_: Any
+    ):
         """The run's workspace, read before the approval, as for apply
         (M1-200). A run Terraform does not report as discardable is
-        refused."""
+        refused, and so is a comment that is not text or is too long."""
+        _discard_comment(comment)
         return await self._pinned_run(
             connector, auth, run_id, "discardable", "discarded"
         )
@@ -590,7 +629,9 @@ class TerraformCloudAdapter(IntegrationAdapter):
             # Terraform's own word on what the run can take now; no list of
             # statuses is kept here (M1-200).
             "confirmable": bool(actions.get("is-confirmable")),
-            "discardable": bool(actions.get("is-discardable")),
+            # Only a real true: a missing flag, or the text "false", is not
+            # taken as discardable.
+            "discardable": actions.get("is-discardable") is True,
         }, None
 
 

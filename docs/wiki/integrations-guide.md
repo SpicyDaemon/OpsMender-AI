@@ -263,12 +263,17 @@ approved call sends exactly it:
   before the discard, which is refused for a run of another workspace than
   the approval showed. Whether a run can be discarded is Terraform's own
   `is-discardable` flag, read both times; a run it does not report as
-  discardable is refused with its status. Terraform documents a discard
-  only for a run paused for confirmation or for its turn; a run that is
-  planning or applying can only be cancelled, which OpsMender does not
-  do. Terraform queues the discard, so the result
-  says it was queued. A discarded run can never be applied, so the action
-  is destructive and always asked.
+  discardable (the flag missing or anything but true) is refused with its
+  status. Discard a run that waits for confirmation: a run still waiting
+  for its turn in the queue may be reported as not discardable, and is
+  then discarded in Terraform; a run that is planning or applying can
+  only be cancelled, which OpsMender does not do. The comment is text of
+  at most 2,000 characters. Terraform queues the discard, so the result
+  says it was queued. A refusal (HTTP 401, 403, 404 or 409) says the run
+  was not discarded; after a server error, a timeout or a lost connection
+  the result says whether it was discarded is not known, and the run is
+  read with `get_run` before asking again. A discarded run can never be
+  applied, so the action is destructive and always asked.
 - A Zendesk or Freshservice `update_ticket` that sets a status the
   requester may be emailed about (Zendesk solved or closed, Freshservice
   Resolved (4) or Closed (5)) carries `customer_facing: true`, so the
@@ -602,9 +607,10 @@ safe. Plan, create run, apply and discard run always require Operator
 Approval. A plan is speculative and cannot be applied; `create_run` queues
 a run that waits for confirmation (refused, as a safeguard, on a workspace
 whose auto-apply is on or not reported), and an apply confirms it once it
-is planned. A run that is not to be applied is let go with `discard_run`,
-so it leaves the workspace's queue; only a run Terraform reports as
-discardable is discarded. `create_run` needs a team or user token: an
+is planned. A run that waits for confirmation and is not to be applied is
+discarded with `discard_run`; only a run Terraform reports as discardable
+is discarded, so a run still waiting for its turn may be refused and is
+then discarded in Terraform. `create_run` needs a team or user token: an
 organization token cannot start runs. An apply and a discard are limited
 to runs of the configured organization's workspaces, and their results say
 the apply or discard was queued, not that it finished.

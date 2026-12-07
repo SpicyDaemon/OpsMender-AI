@@ -24,7 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from backend.audit.logger import AuditEntry, AuditLogger
 from backend.approvals import ApprovalNotAsked, ApprovalService
 from backend.approvals.service import session_end_reason
-from backend.config_loader import Config, mask_url, masked_settings
+from backend.config_loader import Config, mask_url, masked_settings, using_env_file
 from backend.db.engine import get_engine, get_session_factory, resolve_database_url
 from backend.db.models import Organization
 from backend.db.models import Session as SessionRow
@@ -2090,13 +2090,12 @@ def _run_serve(args: argparse.Namespace) -> int:
     from alembic import command
     from alembic.config import Config as AlembicConfig
 
-    from backend.config_loader import AppConfig, set_env_path
+    from backend.config_loader import SERVE_ENV_FILE, AppConfig
     from backend.db.bootstrap import initialize_sqlite_schema
     from backend.db.engine import get_engine, resolve_database_url
     from backend.resource import is_frozen, resource_path
 
-    if args.config:
-        set_env_path(args.config)
+    # ``main`` has pointed ``AppConfig.load()`` at the --config file.
     try:
         database_url = resolve_database_url(AppConfig.load().db)
     except Exception as exc:  # noqa: BLE001
@@ -2154,13 +2153,25 @@ def _run_serve(args: argparse.Namespace) -> int:
     # Reload only makes sense when running from source.
     reload = bool(args.reload) and not is_frozen()
 
-    uvicorn.run(
-        "backend.api.app:create_app",
-        factory=True,
-        host=args.host,
-        port=args.port,
-        reload=reload,
-    )
+    # uvicorn's reloader runs the app in a process it starts, where the
+    # --config override set in this one is gone: the file goes there in the
+    # environment, and only while the server runs.
+    previous = os.environ.get(SERVE_ENV_FILE)
+    if args.config:
+        os.environ[SERVE_ENV_FILE] = str(args.config)
+    try:
+        uvicorn.run(
+            "backend.api.app:create_app",
+            factory=True,
+            host=args.host,
+            port=args.port,
+            reload=reload,
+        )
+    finally:
+        if previous is None:
+            os.environ.pop(SERVE_ENV_FILE, None)
+        else:
+            os.environ[SERVE_ENV_FILE] = previous
     return 0
 
 
@@ -2273,60 +2284,29 @@ async def _run_doctor(
     return rc
 
 
-@contextlib.contextmanager
-def _config_env_file(path: str | None):
-    """While a command runs, ``AppConfig.load()`` without a path, which the
-    secret key falls back to, reads the env file ``--config`` names, as
-    ``serve --config`` makes the server do. Restored afterwards for callers
-    that run several commands in one process."""
-    from backend import config_loader
-
-    previous = config_loader._ENV_PATH_OVERRIDE
-    if path:
-        config_loader.set_env_path(path)
-    try:
-        yield
-    finally:
-        config_loader.set_env_path(previous)
-
-
 async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
     """``opsmender rotate-secrets``: every stored secret the old key opens is
     re-encrypted with the current key in one transaction (M1-197). The old
-    key is read from the variable ``--old-key-env`` names; no key and no
-    stored value is ever printed. Not recorded in the audit log, like every
-    administrative CLI change (``approvals approve``, ``config model set``,
-    ``mcp reload --apply``)."""
-    from dotenv import dotenv_values
-
+    key is read from the variable ``--old-key-env`` names, in the process
+    environment or else the env file the configuration loads, as every
+    setting is (M1-203); no key and no stored value is ever printed. Not
+    recorded in the audit log, like every administrative CLI change
+    (``approvals approve``, ``config model set``, ``mcp reload --apply``)."""
     from backend.auth.secrets import current_key, key_for_seed
     from backend.auth.stored_secrets import UnreadableSecret, rotate
-    from backend.config_loader import _DEFAULT_JWT_SECRETS
+    from backend.config_loader import _DEFAULT_JWT_SECRETS, read_setting
     from backend.doctor import _count, describe_error
 
-    old_seed = os.environ.get(args.old_key_env) or ""
+    old_seed, old_source = read_setting(args.old_key_env) or ("", "")
     if not old_seed:
         # The name is not echoed: it may be the key typed in its place.
         print(
             "Refused: --old-key-env names a variable that is not set or is "
-            "empty. Put the old key's text (the earlier OPSMENDER_SECRET_KEY, "
-            "or the earlier OPSMENDER_JWT_SECRET where no OPSMENDER_SECRET_KEY "
-            "was set) in a variable and give the variable's name, not the key. "
-            "Nothing was read.",
-            file=sys.stderr,
-        )
-        return 1
-    env_file = pathlib.Path(cfg.env_file)
-    in_file = env_file.is_file() and dotenv_values(env_file).get("OPSMENDER_SECRET_KEY")
-    if in_file and not os.environ.get("OPSMENDER_SECRET_KEY"):
-        # The key is read from the process environment only. Under Docker
-        # Compose the env file becomes the environment, so this is not met.
-        print(
-            f"Refused: {env_file} sets OPSMENDER_SECRET_KEY, but it is read "
-            "from the process environment only, so neither a server started "
-            "from this file nor this command uses it. Export it in the "
-            "environment of the server and of this command, or remove it from "
-            "the file. Nothing was read.",
+            "empty, in the environment and in the env file. Put the old key's "
+            "text (the earlier OPSMENDER_SECRET_KEY, or the earlier "
+            "OPSMENDER_JWT_SECRET where no OPSMENDER_SECRET_KEY was in force) "
+            "in a variable and give the variable's name, not the key. Nothing "
+            "was read.",
             file=sys.stderr,
         )
         return 1
@@ -2354,7 +2334,7 @@ async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
     # Not OPSMENDER_SECRET_KEY, so the key comes from the JWT secret the
     # configuration holds; judged as the server's startup guard judges it.
     if (
-        source != "OPSMENDER_SECRET_KEY"
+        not source.startswith("OPSMENDER_SECRET_KEY")
         and (cfg.auth.jwt_secret or "").strip() in _DEFAULT_JWT_SECRETS
         and cfg.deployment.environment == "production"
     ):
@@ -2409,7 +2389,7 @@ async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
                 {
                     "dry_run": args.dry_run,
                     "current_key_from": source,
-                    "old_key_from": args.old_key_env,
+                    "old_key_from": old_source,
                     "tables": {
                         table: {
                             "rewritten": c.rewritten,
@@ -2426,8 +2406,7 @@ async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
         return 0
 
     print(
-        f"Stored secrets: the current key from {source}, the old key from "
-        f"{args.old_key_env}."
+        f"Stored secrets: the current key from {source}, the old key from {old_source}."
     )
     for table, c in counts.items():
         print(
@@ -2608,6 +2587,15 @@ def main(argv: list[str] | None = None) -> None:
         print(importlib.metadata.version("opsmender"))
         sys.exit(0)
 
+    # Every command, the server included, reads the --config file wherever
+    # the configuration is loaded without a path, so the secret key is the
+    # same for all of them (M1-203). Restored afterwards, also on exit, for
+    # callers that run several commands in one process.
+    with using_env_file(args.config):
+        _run_command(args)
+
+
+def _run_command(args: argparse.Namespace) -> None:
     # `serve` doesn't need the Config object loaded eagerly - the FastAPI app
     # factory reads its own AppConfig inside uvicorn's worker. Loading it here
     # would couple CLI startup to ~optional dependencies like asyncpg.
@@ -2643,16 +2631,12 @@ def main(argv: list[str] | None = None) -> None:
         rc = asyncio.run(_run_approvals(cfg, args))
         sys.exit(rc)
 
-    # Both read stored secrets: the key comes from the env file --config
-    # names, as the database address does.
     if args.command == "doctor":
-        with _config_env_file(args.config):
-            rc = asyncio.run(_run_doctor(cfg, args))
+        rc = asyncio.run(_run_doctor(cfg, args))
         sys.exit(rc)
 
     if args.command == "rotate-secrets":
-        with _config_env_file(args.config):
-            rc = asyncio.run(_run_rotate_secrets(cfg, args))
+        rc = asyncio.run(_run_rotate_secrets(cfg, args))
         sys.exit(rc)
 
     if args.command == "mcp":

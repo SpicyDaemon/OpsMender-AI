@@ -547,44 +547,80 @@ async def check_stored_credentials(
     """Rows holding a stored secret this server's secret key cannot decrypt
     (M1-193): the key changed, or another server saved them. Every table in
     the rotation command's inventory is checked (M1-197): connectors, chat
-    channels, SSO, MFA, MCP OAuth tokens, email and voice settings. Names
-    the row only; nothing stored is printed."""
+    channels, SSO, MFA, MCP OAuth tokens, email and voice settings. Values
+    that open only with the key in force before ``OPSMENDER_SECRET_KEY``
+    was read from the env file are readable; they are counted with the
+    rotation that moves them (M1-203). Names the row only; nothing stored
+    is printed."""
     name = "Stored credentials"
     if factory is None:
         return [
             CheckResult(name, "warn", "No DB connection; credentials check skipped.")
         ]
     try:
+        from backend.auth.secrets import secret_keys
         from backend.auth.stored_secrets import unreadable_rows
 
-        checked, unreadable = await unreadable_rows(factory)
+        found = await unreadable_rows(factory)
+        keys = secret_keys()
     except Exception as exc:  # noqa: BLE001 - advisory check never fails the run
         return [
             CheckResult(
                 name, "warn", f"Credentials check skipped: {describe_error(exc)}"
             )
         ]
-    if not unreadable:
-        return [
+    results: list[CheckResult] = []
+    if found.unreadable:
+        results.append(
             CheckResult(
                 name,
-                "ok",
-                f"{_count(checked, 'stored secret')} checked; all can be read.",
+                "warn",
+                f"{_count(len(found.unreadable), 'row')} cannot be read with "
+                f"this server's secret key: {', '.join(found.unreadable)}. The "
+                "key (OPSMENDER_SECRET_KEY, or OPSMENDER_JWT_SECRET when it is "
+                "not set) changed, or another server saved them (or, for a "
+                "chat channel, they are not stored as an object): restore the "
+                "key, run `opsmender rotate-secrets` with the old key, or "
+                "enter their credentials again.",
             )
-        ]
-    return [
+        )
+    if found.earlier:
+        results.append(CheckResult(name, "warn", _under_earlier_key(found, keys)))
+    return results or [
         CheckResult(
             name,
-            "warn",
-            f"{_count(len(unreadable), 'row')} cannot be read with this "
-            f"server's secret key: {', '.join(unreadable)}. The key "
-            "(OPSMENDER_SECRET_KEY, or OPSMENDER_JWT_SECRET when it is not "
-            "set) changed, or another server saved them (or, for a chat "
-            "channel, they are not stored as an object): restore the key, "
-            "run `opsmender rotate-secrets` with the old key, or enter "
-            "their credentials again.",
+            "ok",
+            f"{_count(found.checked, 'stored secret')} checked; all can be read.",
         )
     ]
+
+
+def _under_earlier_key(found, keys) -> str:
+    """Values the server reads only with the key derived from the JWT
+    secret, used before ``OPSMENDER_SECRET_KEY`` was read from the env
+    file, and the one rotation that moves them to the key in force."""
+    # No file paths: the line stays short enough to keep the remedy, and the
+    # Configuration check names the env file.
+    if (keys.earlier_source or "").startswith("OPSMENDER_JWT_SECRET"):
+        seed = "OPSMENDER_JWT_SECRET"
+        remedy = (
+            "run `opsmender rotate-secrets --old-key-env OPSMENDER_JWT_SECRET` "
+            "with the same configuration"
+        )
+    else:
+        seed = "the built-in development JWT secret"
+        remedy = (
+            "put that secret in a variable and run `opsmender rotate-secrets "
+            "--old-key-env` with its name (the advanced auth guide, Upgrading "
+            "with OPSMENDER_SECRET_KEY only in the env file)"
+        )
+    verb = "opens" if found.earlier == 1 else "open"
+    return (
+        f"{_count(found.earlier, 'stored secret')} {verb} only with the key in "
+        "force before OPSMENDER_SECRET_KEY was read from the env file: the "
+        f"one derived from {seed}. The server still reads them. To "
+        f"re-encrypt them with OPSMENDER_SECRET_KEY, {remedy}."
+    )
 
 
 async def check_paging_chain_age(

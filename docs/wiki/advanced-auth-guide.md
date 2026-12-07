@@ -87,7 +87,11 @@ password and the voice provider's auth token. It is derived from
 `OPSMENDER_SECRET_KEY` changes its encryption key whenever it changes its JWT
 secret. Outside Docker, `OPSMENDER_SECRET_KEY` is read from the process
 environment only, not from the env file; under Docker Compose the services load
-the env file into their environment.
+the env file into their environment. `OPSMENDER_JWT_SECRET` is read from the
+environment, then from the env file: `.env`, or the file `--config` names. Like
+the server started with `opsmender serve --config FILE`, `rotate-secrets` and
+`doctor` with `--config FILE` read the key from that file, as they read the
+database address, so run them with the env file the server uses.
 
 `opsmender rotate-secrets --old-key-env NAME` re-encrypts every stored secret
 from the old key to the current one. `NAME` is the name of an environment
@@ -108,11 +112,28 @@ printed.
    - From source: `uv run opsmender rotate-secrets --old-key-env OLD_OPSMENDER_SECRET_KEY --dry-run`
    - Docker Compose, app stopped and database running:
      `docker compose -f docker/docker-compose.yml run --rm --no-deps -e OLD_OPSMENDER_SECRET_KEY app python -m cli.opsmender rotate-secrets --old-key-env OLD_OPSMENDER_SECRET_KEY --dry-run`
+   - Distributed Compose: stop `api`, `worker`, `scheduler` and `dispatcher`
+     (`db` and `redis` keep running), then run the same command against
+     `docker/docker-compose.distributed.yml` with the `api` service in place
+     of `app`; every role reads the same `.env`.
+   - Helm: the chart has no job for this. After the pods have restarted on the
+     new key, run it in one of the release's pods, which carries the
+     Deployment's environment: `kubectl exec -it deploy/<release>-opsmender -- bash`
+     (the Deployment is named after the release alone when the release name
+     contains `opsmender`), then steps 4 and 5 in that shell with
+     `python -m cli.opsmender`. The app keeps running meanwhile, as the last
+     paragraph of this section describes.
 
-   The first line names where the current key came from: when you set
-   `OPSMENDER_SECRET_KEY`, it must name it. Then come the counts per table:
-   rewritten (the old key opens it), already current (the current key opens
-   it) and skipped (empty, or a chat channel value that is not encrypted).
+   The first line names where the current key came from:
+   `OPSMENDER_SECRET_KEY`, `OPSMENDER_JWT_SECRET`, `OPSMENDER_JWT_SECRET in
+   <env file>`, or, with no secret set anywhere, "the built-in development JWT
+   secret (no OPSMENDER_SECRET_KEY or OPSMENDER_JWT_SECRET is set)". When you
+   set `OPSMENDER_SECRET_KEY`, it must name it. In production the command
+   refuses to rotate onto the built-in secret or the `.env.example`
+   placeholder, as the server refuses to start with them. Then come the counts
+   per table: rewritten (the old key opens it), already current (the current
+   key opens it) and skipped (empty, or a chat channel value that is not
+   encrypted).
 6. Run it again without `--dry-run`. Everything is rewritten in one
    transaction.
 7. Start the app and run `opsmender doctor`: its **Stored credentials** check
@@ -125,11 +146,14 @@ it is, not encrypted. A value neither key opens, written under a third key or
 damaged, fails the whole run before anything is written, naming the table, the
 row and the column, never the value: enter that credential again with the app on
 the new key, or find the key that wrote it, then run the command again. It is
-refused before anything is read when the variable is not set or is empty, or
-holds the current key. `--dry-run` reads, counts and fails the same way and
-writes nothing; `--json` prints the counts as JSON; the exit status is 1 on a
-refusal or a failure. The run is not recorded in the audit log, as no
-command-line change is.
+refused before anything is read when the variable is not set, is empty, is not
+valid UTF-8 text or holds the current key, and an argument it cannot read is
+refused without being repeated, in case it is the key. `--dry-run` reads,
+counts and fails the same way and writes nothing; `--json` prints the counts as
+JSON, while a refusal or a failure is still plain text on standard error; the
+exit status is 1 on a refusal or a failure. Like every administrative
+command-line change (`approvals approve`, `config model set`,
+`mcp reload --apply`), the run is not recorded in the audit log.
 
 An app still running on the old key cannot read what the command rewrote, and
 anything it saves meanwhile is encrypted with the old key. On PostgreSQL the
@@ -137,7 +161,9 @@ command locks the rows it reads until it commits, so the app's write waits
 instead of being overwritten, but it is still written with the app's key; a row
 added after the command read its table is not in the run. In either case,
 restart every process on the new key and run the command again: it rewrites only
-what the old key still opens. SQLite has no row locks, so stop the app there.
+what the old key still opens. An app already on the new key, as with Helm,
+cannot read the old values until the run commits, and what it saves is already
+current. SQLite has no row locks, so stop the app there.
 
 ---
 

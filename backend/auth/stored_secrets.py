@@ -13,7 +13,8 @@ row is named by its table, id, column and, in a JSON object, its field.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import json
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from functools import partial
 
@@ -26,37 +27,80 @@ from backend.bots.connectors.credentials import ENCRYPTED_PREFIX, is_sealed
 from backend.db.models import (
     BotConnector,
     IntegrationConnector,
+    MCPServer,
     MCPServerOAuthToken,
     OrgEmailSettings,
     OrgSSOConfig,
     OrgVoiceSettings,
+    User,
     UserMFA,
 )
 
 
-@dataclass(frozen=True)
+def _connector_auth(plaintext: bytes) -> object:
+    """Read as ``IntegrationConnectorRepo.decrypt_auth`` reads it: text that
+    is not JSON makes the connector page call the credentials unreadable."""
+    return json.loads(plaintext.decode("utf-8"))
+
+
+# Not compared: the model attributes below build SQL on ``==``.
+@dataclass(frozen=True, eq=False)
 class EncryptedColumn:
     model: type
     column: str
-    # How the doctor names a row of this table, before its name or id.
+    # How the doctor names a row of this table: the label, then the value of
+    # ``name`` (read through ``join`` when it is in another table). With no
+    # ``name`` the label alone: one workspace per instance, so one row.
     label: str
+    name: object = None
+    join: tuple = ()
     # A JSON object whose ``enc:<token>`` values are encrypted; its other
     # values are plain (chat channels of platforms that are not sealed).
     sealed: bool = False
+    # For the doctor: how the product reads an opened value; ValueError or
+    # TypeError means its page calls it unreadable. The rotation re-encrypts
+    # the bytes as they are and does not read them.
+    reader: Callable[[bytes], object] | None = None
 
     @property
     def table(self) -> str:
         return self.model.__tablename__
 
 
+_MFA_USER = (User, User.id == UserMFA.user_id)
+_MCP_SERVER = (MCPServer, MCPServer.id == MCPServerOAuthToken.mcp_server_id)
+_MCP = {
+    "label": "OAuth tokens of MCP server",
+    "name": MCPServer.name,
+    "join": _MCP_SERVER,
+}
+
 ENCRYPTED_COLUMNS: tuple[EncryptedColumn, ...] = (
-    EncryptedColumn(IntegrationConnector, "auth_encrypted", "connector"),
-    EncryptedColumn(BotConnector, "credentials", "chat channel", sealed=True),
+    EncryptedColumn(
+        IntegrationConnector,
+        "auth_encrypted",
+        "connector",
+        name=IntegrationConnector.name,
+        reader=_connector_auth,
+    ),
+    EncryptedColumn(
+        BotConnector,
+        "credentials",
+        "chat channel",
+        name=BotConnector.name,
+        sealed=True,
+    ),
     EncryptedColumn(OrgSSOConfig, "client_secret_encrypted", "SSO settings"),
-    EncryptedColumn(UserMFA, "totp_secret_encrypted", "MFA enrolment of user"),
-    EncryptedColumn(MCPServerOAuthToken, "access_token_encrypted", "MCP OAuth tokens"),
-    EncryptedColumn(MCPServerOAuthToken, "refresh_token_encrypted", "MCP OAuth tokens"),
-    EncryptedColumn(MCPServerOAuthToken, "client_secret_encrypted", "MCP OAuth tokens"),
+    EncryptedColumn(
+        UserMFA,
+        "totp_secret_encrypted",
+        "MFA enrolment of",
+        name=User.email,
+        join=_MFA_USER,
+    ),
+    EncryptedColumn(MCPServerOAuthToken, "access_token_encrypted", **_MCP),
+    EncryptedColumn(MCPServerOAuthToken, "refresh_token_encrypted", **_MCP),
+    EncryptedColumn(MCPServerOAuthToken, "client_secret_encrypted", **_MCP),
     EncryptedColumn(OrgEmailSettings, "password_encrypted", "email settings"),
     EncryptedColumn(OrgVoiceSettings, "auth_token_encrypted", "voice settings"),
 )
@@ -109,15 +153,18 @@ def _open(fernet: Fernet, token: str) -> bytes | None:
         return None
 
 
-def _judge(token: str, current: Fernet, old: Fernet | None) -> tuple[str, str | None]:
-    """The outcome for one Fernet token, and its replacement when the old
-    key alone opens it."""
-    if _open(current, token) is not None:
-        return CURRENT, None
+def _judge(
+    token: str, current: Fernet, old: Fernet | None
+) -> tuple[str, str | None, bytes | None]:
+    """The outcome for one Fernet token, its replacement when the old key
+    alone opens it, and what the current key opened."""
+    plaintext = _open(current, token)
+    if plaintext is not None:
+        return CURRENT, None, plaintext
     plaintext = _open(old, token) if old is not None else None
     if plaintext is None:
-        return UNREADABLE, None
-    return REWRITE, current.encrypt(plaintext).decode("ascii")
+        return UNREADABLE, None, None
+    return REWRITE, current.encrypt(plaintext).decode("ascii"), None
 
 
 async def _scan(
@@ -126,15 +173,20 @@ async def _scan(
     current: Fernet,
     old: Fernet | None,
     *,
-    lock: bool,
+    lock: bool = False,
+    checking: bool = False,
 ) -> AsyncIterator[tuple[list[Found], object]]:
     """For each row: what was found in the column, and its new stored value
-    when something in it must be rewritten (``None`` otherwise)."""
+    when something in it must be rewritten (``None`` otherwise). The
+    doctor's scan (*checking*) also names each row and reads each value
+    the current key opens as the product reads it."""
     model = entry.model
     key = _primary_key(model)
-    name = getattr(model, "name", None)
-    stmt = select(key, getattr(model, entry.column), *([name] if name else []))
-    stmt = stmt.order_by(key)
+    named = checking and entry.name is not None
+    stmt = select(key, getattr(model, entry.column), *([entry.name] if named else []))
+    stmt = stmt.select_from(model).order_by(key)
+    if named and entry.join:
+        stmt = stmt.outerjoin(*entry.join)
     if lock:
         # On PostgreSQL a server still running waits for this transaction
         # before it writes these rows, so its write is not lost to the
@@ -142,13 +194,18 @@ async def _scan(
         stmt = stmt.with_for_update()
     for row in (await db.execute(stmt)).all():
         row_id, value = row[0], row[1]
-        found = partial(Found, entry, row_id, row[2] if name else None)
+        found = partial(Found, entry, row_id, row[2] if named else None)
 
         if not entry.sealed:
             if not value:
                 yield [found(None, SKIPPED)], None
                 continue
-            outcome, new = _judge(value, current, old)
+            outcome, new, plaintext = _judge(value, current, old)
+            if checking and outcome == CURRENT and entry.reader is not None:
+                try:
+                    entry.reader(plaintext)
+                except (ValueError, TypeError):
+                    outcome = UNREADABLE
             yield [found(None, outcome)], new
             continue
 
@@ -167,7 +224,7 @@ async def _scan(
                 # not touched, and not sealed here either.
                 results.append(found(field, SKIPPED))
                 continue
-            outcome, new = _judge(item[len(ENCRYPTED_PREFIX) :], current, old)
+            outcome, new, _ = _judge(item[len(ENCRYPTED_PREFIX) :], current, old)
             results.append(found(field, outcome))
             if new is not None:
                 rewritten[field] = ENCRYPTED_PREFIX + new
@@ -218,21 +275,22 @@ async def rotate(
 
 async def unreadable_rows(factory) -> tuple[int, list[str]]:
     """How many stored values this server's key was asked to open, and the
-    rows holding one it cannot open (for example ``connector Jenkins`` or
-    ``MFA enrolment of user <id>``), in inventory order."""
+    rows holding one it cannot open, named as an operator finds them (for
+    example ``connector Jenkins``, ``MFA enrolment of ops@example.test`` or
+    ``SSO settings``), in inventory order."""
     current = Fernet(current_key()[0])
     checked = 0
     named: dict[tuple[str, object], str] = {}
     async with factory() as db:
         for entry in ENCRYPTED_COLUMNS:
-            async for results, _ in _scan(db, entry, current, None, lock=False):
+            async for results, _ in _scan(db, entry, current, None, checking=True):
                 for item in results:
                     if item.outcome == SKIPPED:
                         continue
                     checked += 1
                     if item.outcome == UNREADABLE:
-                        named.setdefault(
-                            (entry.table, item.row_id),
-                            f"{entry.label} {item.name or item.row_id}",
-                        )
+                        label = entry.label
+                        if entry.name is not None:
+                            label += f" {item.name or item.row_id}"
+                        named.setdefault((entry.table, item.row_id), label)
     return checked, list(named.values())

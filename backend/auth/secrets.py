@@ -17,6 +17,13 @@ import os
 from cryptography.fernet import Fernet, InvalidToken
 
 
+# Where the key comes from when no secret is set anywhere.
+BUILT_IN_SOURCE = (
+    "the built-in development JWT secret (no OPSMENDER_SECRET_KEY or "
+    "OPSMENDER_JWT_SECRET is set)"
+)
+
+
 def key_for_seed(seed: str) -> bytes:
     """The Fernet key derived from *seed*, the text of
     ``OPSMENDER_SECRET_KEY`` (or of the JWT secret when it is not set)."""
@@ -32,9 +39,13 @@ def current_key() -> tuple[bytes, str]:
             return key_for_seed(seed), name
     # Fall back to the loaded AppConfig (which reads .env via python-dotenv).
     try:
-        from backend.config_loader import AppConfig
+        from backend.config_loader import AppConfig, _read_env
 
-        seed = AppConfig.load().auth.jwt_secret
+        config = AppConfig.load()
+        seed = config.auth.jwt_secret
+        # Not in the environment (checked above), so in the env file, or
+        # not set at all and the config's built-in default.
+        in_file = bool(_read_env()[1].get("OPSMENDER_JWT_SECRET"))
     except Exception:
         seed = None
     if not seed:
@@ -42,7 +53,9 @@ def current_key() -> tuple[bytes, str]:
             "Neither OPSMENDER_SECRET_KEY nor OPSMENDER_JWT_SECRET is set. "
             "Set OPSMENDER_SECRET_KEY (preferred) to enable encrypted secret storage."
         )
-    return key_for_seed(seed), "the configured JWT secret (OPSMENDER_JWT_SECRET)"
+    if in_file:
+        return key_for_seed(seed), f"OPSMENDER_JWT_SECRET in {config.env_file}"
+    return key_for_seed(seed), BUILT_IN_SOURCE
 
 
 def _derive_key() -> bytes:

@@ -528,6 +528,8 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="json_output",
         help="Output the counts as JSON",
     )
+    # Its own errors (a missing --old-key-env, "--dry-run=x") quote nothing.
+    rotate_parser.error = _refuse_rotate_arguments
 
     # -- mcp ----------------------------------------------------------------
     mcp_parser = sub.add_parser(
@@ -597,8 +599,27 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _refuse_rotate_arguments(_message: str = "") -> None:
+    """argparse's error for ``rotate-secrets``, without argparse's message:
+    it quotes what it could not read, which may be the old key."""
+    sys.stderr.write(
+        "usage: opsmender rotate-secrets --old-key-env NAME [--dry-run] [--json]\n"
+        "opsmender rotate-secrets: error: the arguments could not be read; "
+        "they are not repeated here, as one may be a key. --old-key-env takes "
+        "the name of a variable that holds the old key, never the key.\n"
+    )
+    sys.exit(2)
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    return _build_parser().parse_args(argv)
+    # parse_args, except that rotate-secrets does not echo what it rejects.
+    parser = _build_parser()
+    args, extras = parser.parse_known_args(argv)
+    if extras:
+        if args.command == "rotate-secrets":
+            _refuse_rotate_arguments()
+        parser.error(f"unrecognized arguments: {' '.join(extras)}")
+    return args
 
 
 # -- check subcommand --------------------------------------------------------
@@ -2252,19 +2273,34 @@ async def _run_doctor(
     return rc
 
 
-def _plural(n: int, noun: str) -> str:
-    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+@contextlib.contextmanager
+def _config_env_file(path: str | None):
+    """While a command runs, ``AppConfig.load()`` without a path, which the
+    secret key falls back to, reads the env file ``--config`` names, as
+    ``serve --config`` makes the server do. Restored afterwards for callers
+    that run several commands in one process."""
+    from backend import config_loader
+
+    previous = config_loader._ENV_PATH_OVERRIDE
+    if path:
+        config_loader.set_env_path(path)
+    try:
+        yield
+    finally:
+        config_loader.set_env_path(previous)
 
 
 async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
     """``opsmender rotate-secrets``: every stored secret the old key opens is
     re-encrypted with the current key in one transaction (M1-197). The old
     key is read from the variable ``--old-key-env`` names; no key and no
-    stored value is ever printed. Not recorded in the audit log: no CLI
-    command that changes the database is today."""
+    stored value is ever printed. Not recorded in the audit log, like every
+    administrative CLI change (``approvals approve``, ``config model set``,
+    ``mcp reload --apply``)."""
     from backend.auth.secrets import current_key, key_for_seed
     from backend.auth.stored_secrets import UnreadableSecret, rotate
-    from backend.doctor import describe_error
+    from backend.config_loader import _DEFAULT_JWT_SECRETS
+    from backend.doctor import _count, describe_error
 
     old_seed = os.environ.get(args.old_key_env) or ""
     if not old_seed:
@@ -2279,11 +2315,40 @@ async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
         )
         return 1
     try:
+        old_key = key_for_seed(old_seed)
+    except UnicodeError:
+        print(
+            f"Refused: {args.old_key_env} does not hold valid UTF-8 text, so "
+            "it cannot be the old key. Nothing was read.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
         key, source = current_key()
     except RuntimeError as exc:
         print(f"Refused: {exc} Nothing was read.", file=sys.stderr)
         return 1
-    old_key = key_for_seed(old_seed)
+    except UnicodeError:
+        print(
+            "Refused: the current key's variable does not hold valid UTF-8 "
+            "text. Nothing was read.",
+            file=sys.stderr,
+        )
+        return 1
+    placeholders = {key_for_seed(seed) for seed in _DEFAULT_JWT_SECRETS}
+    if (
+        source != "OPSMENDER_SECRET_KEY"
+        and key in placeholders
+        and cfg.deployment.environment == "production"
+    ):
+        print(
+            f"Refused: the current key comes from {source}, a placeholder that "
+            "a production server refuses to start with. Set "
+            "OPSMENDER_SECRET_KEY (or a real OPSMENDER_JWT_SECRET) first. "
+            "Nothing was read.",
+            file=sys.stderr,
+        )
+        return 1
     if old_key == key:
         print(
             f"Refused: {args.old_key_env} holds the current key (from "
@@ -2352,7 +2417,7 @@ async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
             f"  {table}: {c.rewritten} rewritten, {c.already_current} already "
             f"current, {c.skipped} skipped"
         )
-    rewritten = _plural(totals["rewritten"], "value")
+    rewritten = _count(totals["rewritten"], "value")
     rest = (
         f"({totals['already_current']} already current, {totals['skipped']} "
         "skipped: empty, or not encrypted)"
@@ -2561,12 +2626,17 @@ def main(argv: list[str] | None = None) -> None:
         rc = asyncio.run(_run_approvals(cfg, args))
         sys.exit(rc)
 
+    # Both read stored secrets: the key comes from the env file --config
+    # names, as the database address does.
     if args.command == "doctor":
-        rc = asyncio.run(_run_doctor(cfg, args))
+        with _config_env_file(args.config):
+            rc = asyncio.run(_run_doctor(cfg, args))
         sys.exit(rc)
 
     if args.command == "rotate-secrets":
-        sys.exit(asyncio.run(_run_rotate_secrets(cfg, args)))
+        with _config_env_file(args.config):
+            rc = asyncio.run(_run_rotate_secrets(cfg, args))
+        sys.exit(rc)
 
     if args.command == "mcp":
         rc = asyncio.run(_run_mcp(cfg, args))

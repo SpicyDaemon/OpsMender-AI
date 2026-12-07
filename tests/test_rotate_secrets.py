@@ -58,6 +58,17 @@ COLUMNS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _no_env_file_override(monkeypatch):
+    """Each test starts, and leaves, with no ``--config`` env file set."""
+    monkeypatch.setattr("backend.config_loader._ENV_PATH_OVERRIDE", None)
+
+
+# Next to the Slack channel's sealed values: an empty one and a plain one,
+# which the rotation must keep as they are.
+SLACK_OTHERS = {"app_token_env": "", "team_id": "T0FAKETEAM"}
+
+
 @pytest.fixture
 def keys(monkeypatch):
     """Start under the old key; ``use_new`` switches to the new key and puts
@@ -164,13 +175,16 @@ async def _write_every_secret(factory) -> dict:
                 org_id=org_id,
                 name="Slack",
                 platform="slack",
-                credentials=seal_credentials(
-                    "slack",
-                    {
-                        "bot_token": PLAINTEXTS["bot_token"],
-                        "signing_secret": PLAINTEXTS["signing_secret"],
-                    },
-                ),
+                credentials={
+                    **seal_credentials(
+                        "slack",
+                        {
+                            "bot_token": PLAINTEXTS["bot_token"],
+                            "signing_secret": PLAINTEXTS["signing_secret"],
+                        },
+                    ),
+                    **SLACK_OTHERS,
+                },
                 allowed_capabilities=[],
             )
         )
@@ -289,6 +303,8 @@ async def _read_every_secret(factory, ids: dict) -> dict:
             "bot_token": plain(channels["Slack"]["bot_token"]),
             "signing_secret": plain(channels["Slack"]["signing_secret"]),
             "telegram": channels["Telegram"]["bot_token"],
+            "slack_fields": sorted(channels["Slack"]),
+            "slack_others": {key: channels["Slack"][key] for key in SLACK_OTHERS},
             "sso": sso.client_secret,
             "access": access,
             "refresh": refresh,
@@ -323,7 +339,7 @@ def _no_secret_in(output: str) -> None:
 
 EXPECTED_LINES = [
     "  integration_connectors: 1 rewritten, 0 already current, 0 skipped",
-    "  bot_connectors: 2 rewritten, 0 already current, 1 skipped",
+    "  bot_connectors: 2 rewritten, 0 already current, 3 skipped",
     "  org_sso_configs: 1 rewritten, 0 already current, 0 skipped",
     "  user_mfa: 1 rewritten, 0 already current, 0 skipped",
     "  mcp_server_oauth_tokens: 3 rewritten, 0 already current, 0 skipped",
@@ -367,6 +383,12 @@ class TestRotation:
 
         read = _run(db_url, lambda f: _read_every_secret(f, ids))
         assert read.pop("totp") is True
+        # Every field of the Slack channel survives: the sealed ones read
+        # back to the same text, the empty and the plain one are unchanged.
+        assert read.pop("slack_fields") == sorted(
+            ["bot_token", "signing_secret", *SLACK_OTHERS]
+        )
+        assert read.pop("slack_others") == SLACK_OTHERS
         assert read == PLAINTEXTS
 
         (result,) = _run(db_url, doctor.check_stored_credentials)
@@ -499,7 +521,7 @@ class TestRotation:
         assert report["dry_run"] is False
         assert report["rewritten"] == 10
         assert report["already_current"] == 0
-        assert report["skipped"] == 1
+        assert report["skipped"] == 3
         assert report["tables"]["mcp_server_oauth_tokens"] == {
             "rewritten": 3,
             "already_current": 0,
@@ -652,36 +674,228 @@ class TestRefusals:
         assert "--old-key-env" in err
         assert OLD_SEED not in err
 
+    @pytest.mark.parametrize(
+        "extra",
+        [["--old-key", OLD_SEED], [OLD_SEED], [f"--dry-run={OLD_SEED}"]],
+        ids=["unknown option", "stray argument", "value on a flag"],
+    )
+    def test_arguments_it_cannot_read_are_not_echoed(self, extra, capsys):
+        with pytest.raises(SystemExit) as exc:
+            main(["rotate-secrets", "--old-key-env", OLD_VAR, *extra])
+        assert exc.value.code == 2
+        _, err = capsys.readouterr()
+        assert "--old-key-env takes the name of a variable" in err
+        assert OLD_SEED not in err
+
+    def test_other_commands_still_name_what_they_cannot_read(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            main(["doctor", "--no-such-flag"])
+        assert exc.value.code == 2
+        _, err = capsys.readouterr()
+        assert "unrecognized arguments: --no-such-flag" in err
+
+    def test_an_old_key_that_is_not_utf8_is_refused(
+        self, keys, nowhere, capsys, monkeypatch
+    ):
+        keys.use(NEW_SEED)
+        # An environment value that is not UTF-8 arrives with a surrogate.
+        monkeypatch.setenv(OLD_VAR, "fake-bytes-\udcff-key")
+        assert _rotate(nowhere) == 1
+        _, err = capsys.readouterr()
+        assert f"{OLD_VAR} does not hold valid UTF-8 text" in err
+        assert "fake-bytes" not in err
+        assert "Traceback" not in err
+
+
+class TestTheKeyFollowsTheEnvFile:
+    """``--config FILE``: the key comes from FILE, as the database address
+    does and as for a server started with ``serve --config FILE``."""
+
+    @pytest.fixture
+    def server_env(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)  # no .env in the working directory
+        for name in (
+            "OPSMENDER_SECRET_KEY",
+            "OPSMENDER_JWT_SECRET",
+            "OPSMENDER_DATABASE_URL",
+            OLD_VAR,
+        ):
+            monkeypatch.delenv(name, raising=False)
+        url = f"sqlite+aiosqlite:///{tmp_path / 'server.db'}"
+        path = tmp_path / "server.env"
+
+        def write(jwt_secret: str | None, environment: str = "development"):
+            lines = [
+                f"OPSMENDER_DATABASE_URL={url}",
+                f"OPSMENDER_AUDIT_LOG={tmp_path / 'audit.jsonl'}",
+                f"OPSMENDER_ENVIRONMENT={environment}",
+            ]
+            if jwt_secret is not None:
+                lines.append(f"OPSMENDER_JWT_SECRET={jwt_secret}")
+            path.write_text("\n".join(lines) + "\n")
+
+        async def create():
+            engine = create_async_engine(url)
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            await engine.dispose()
+
+        asyncio.run(create())
+        return url, path, write
+
+    @staticmethod
+    def _as_server(path, monkeypatch):
+        from backend.config_loader import set_env_path
+
+        monkeypatch.setattr("backend.config_loader._ENV_PATH_OVERRIDE", None)
+        set_env_path(path)
+
+    async def _connector(self, factory):
+        from backend.db.models import Organization
+        from backend.db.repos import IntegrationConnectorRepo
+
+        async with factory() as db:
+            org = Organization(name="Server", slug="server")
+            db.add(org)
+            await db.flush()
+            await IntegrationConnectorRepo.create(
+                db,
+                org.id,
+                kind="jenkins",
+                name="Jenkins",
+                base_url="https://jenkins.example.test",
+                auth_type="pat",
+                auth={"api_token": PLAINTEXTS["connector"]},
+                config={},
+                is_enabled=True,
+            )
+            await db.commit()
+
+    async def _read(self, factory):
+        from sqlalchemy import select
+
+        from backend.db.models import IntegrationConnector
+        from backend.db.repos import IntegrationConnectorRepo
+
+        async with factory() as db:
+            row = (await db.execute(select(IntegrationConnector))).scalar_one()
+            return IntegrationConnectorRepo.decrypt_auth(row)
+
+    def test_a_rotation_uses_the_files_key(self, server_env, monkeypatch, capsys):
+        url, path, write = server_env
+        write(OLD_SEED)
+        self._as_server(path, monkeypatch)
+        _run(url, self._connector)
+        monkeypatch.setattr("backend.config_loader._ENV_PATH_OVERRIDE", None)
+
+        write(NEW_SEED)  # the operator changes the JWT secret in the file
+        monkeypatch.setenv(OLD_VAR, OLD_SEED)
+        assert _rotate(str(path)) == 0
+        out, _ = capsys.readouterr()
+        assert f"the current key from OPSMENDER_JWT_SECRET in {path}" in out
+
+        self._as_server(path, monkeypatch)
+        assert _run(url, self._read) == {"api_token": PLAINTEXTS["connector"]}
+
+    def test_the_doctor_judges_by_the_files_key(self, server_env, monkeypatch, capsys):
+        url, path, write = server_env
+        write(NEW_SEED)
+        self._as_server(path, monkeypatch)
+        _run(url, self._connector)
+        monkeypatch.setattr("backend.config_loader._ENV_PATH_OVERRIDE", None)
+
+        with pytest.raises(SystemExit):
+            main(["--config", str(path), "doctor"])
+        out, _ = capsys.readouterr()
+        assert "Stored credentials: 1 stored secret checked; all can be read." in out
+
+    def test_the_built_in_secret_is_named_as_such(
+        self, server_env, monkeypatch, capsys
+    ):
+        url, path, write = server_env
+        write(None)
+        monkeypatch.setenv(OLD_VAR, OLD_SEED)
+        assert _rotate(str(path), "--dry-run") == 0
+        out, _ = capsys.readouterr()
+        assert (
+            "the current key from the built-in development JWT secret (no "
+            "OPSMENDER_SECRET_KEY or OPSMENDER_JWT_SECRET is set)"
+        ) in out
+
+    @pytest.mark.parametrize("jwt_secret", [None, "change-me-in-production"])
+    def test_a_placeholder_key_is_refused_in_production(
+        self, server_env, monkeypatch, capsys, jwt_secret
+    ):
+        url, path, write = server_env
+        write(jwt_secret, environment="production")
+        monkeypatch.setenv("OPSMENDER_ENVIRONMENT", "production")
+        monkeypatch.setenv(OLD_VAR, OLD_SEED)
+        assert _rotate(str(path)) == 1
+        out, err = capsys.readouterr()
+        assert "a placeholder that a production server refuses to start with" in err
+        assert out == ""
+
 
 class TestDoctorCoversEveryStoredSecret:
     """The doctor's Stored credentials check reads the same inventory as the
     command, so every table the rotation rewrites is checked too."""
 
     def test_every_unreadable_row_is_named(self, keys, db_url, capsys):
+        """Each row by what an operator finds on a page: the connector's,
+        channel's and MCP server's names, the user's email; the workspace's
+        settings by their kind alone (one workspace per instance)."""
         from backend import doctor
 
-        ids = _run(db_url, _write_every_secret)
-        before = _run(db_url, _snapshot)
-        sso_id, mcp_id, email_id, voice_id = (
-            [key[1] for key in before if key[0] == table][0]
-            for table in (
-                "org_sso_configs",
-                "mcp_server_oauth_tokens",
-                "org_email_settings",
-                "org_voice_settings",
-            )
-        )
+        _run(db_url, _write_every_secret)
         keys.use_new()
         (result,) = _run(db_url, doctor.check_stored_credentials)
         assert result.status == "warn"
         assert result.detail.startswith(
             "7 rows cannot be read with this server's secret key: connector "
-            f"Jenkins, chat channel Slack, SSO settings {sso_id}, MFA enrolment "
-            f"of user {ids['user_id']}, MCP OAuth tokens {mcp_id}, email "
-            f"settings {email_id}, voice settings {voice_id}."
+            "Jenkins, chat channel Slack, SSO settings, MFA enrolment of "
+            "rotation@example.test, OAuth tokens of MCP server remote, email "
+            "settings, voice settings."
         )
         assert "opsmender rotate-secrets" in result.detail
         _no_secret_in(result.detail)
+
+    def test_a_connector_whose_credentials_are_not_json_is_named(self, keys, db_url):
+        """As the connector page calls it unreadable (``decrypt_auth`` raises
+        on text that is not JSON); JSON that is not an object it shows as no
+        credentials, so it is not named."""
+        from backend import doctor
+        from backend.auth.secrets import encrypt_secret
+        from backend.db.models import IntegrationConnector, Organization
+
+        async def write(factory):
+            async with factory() as db:
+                org = Organization(name="Doctor", slug="doctor")
+                db.add(org)
+                await db.flush()
+                for name, stored in (
+                    ("Not JSON", "fake-not-json"),
+                    ("A list", "[]"),
+                    ("Good", '{"api_token": "fake-token"}'),
+                ):
+                    db.add(
+                        IntegrationConnector(
+                            org_id=org.id,
+                            kind="jenkins",
+                            name=name,
+                            auth_encrypted=encrypt_secret(stored),
+                            config={},
+                        )
+                    )
+                await db.commit()
+
+        _run(db_url, write)
+        (result,) = _run(db_url, doctor.check_stored_credentials)
+        assert result.status == "warn"
+        assert result.detail.startswith(
+            "1 row cannot be read with this server's secret key: connector Not JSON."
+        )
+        _no_secret_in(result.detail)
+        assert "fake-not-json" not in result.detail
 
     def test_an_mfa_secret_alone_is_named(self, keys, db_url):
         from backend import doctor
@@ -708,7 +922,7 @@ class TestDoctorCoversEveryStoredSecret:
         assert result.status == "warn"
         assert result.detail.startswith(
             "1 row cannot be read with this server's secret key: MFA "
-            f"enrolment of user {user_id}."
+            "enrolment of mfa@example.test."
         )
 
 

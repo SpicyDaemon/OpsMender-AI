@@ -160,7 +160,7 @@ flowchart LR
 
 - **Backend** (`backend/`): FastAPI + async SQLAlchemy, the LangGraph workflow, the MCP client/pool, the tier gate, paging engine, SLA poller, and audit log. Alembic migrations run on startup.
 - **Frontend** (`frontend/`): Next.js (React 19 + Tailwind 4) built as a **static export** and served by the backend on the same origin.
-- **CLI** (`cli/`): `opsmender serve | check | run | config | approvals | audit | doctor`.
+- **CLI** (`cli/`): `opsmender serve | check | run | config | approvals | audit | doctor | rotate-secrets`.
 - **Database**: SQLite for local dev (zero-config), PostgreSQL 16+ for production.
 
 ## How it works: incident lifecycle

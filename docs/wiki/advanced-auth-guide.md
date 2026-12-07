@@ -70,9 +70,107 @@ Client secrets are encrypted at rest with Fernet. Set a dedicated
 stored SSO secrets. The same key protects connector credentials, OAuth tokens,
 MFA seeds and other stored secret material. If no dedicated key is set, OpsMender
 derives it from `OPSMENDER_JWT_SECRET`. Keep the encryption key stable and backed
-up. Before changing a key already in use, ensure you can re-enter or rotate
-every credential, and plan to re-enroll MFA. Changing the key alone cannot
-re-encrypt existing ciphertext.
+up. Changing the key alone cannot re-encrypt existing ciphertext: change it with
+`opsmender rotate-secrets`, as [Rotating the secret key](#rotating-the-secret-key)
+describes.
+
+---
+
+## Rotating the secret key
+
+One key encrypts every secret OpsMender stores: connector credentials, sealed
+chat channel values (Slack, Teams Workflows, Google Chat, EventBridge), the OIDC
+client secret, MFA secrets, MCP OAuth tokens and client secrets, the SMTP
+password and the voice provider's auth token. It is derived from
+`OPSMENDER_SECRET_KEY`, or from `OPSMENDER_JWT_SECRET` when
+`OPSMENDER_SECRET_KEY` is not set. So a deployment without
+`OPSMENDER_SECRET_KEY` changes its encryption key whenever it changes its JWT
+secret. Outside Docker, `OPSMENDER_SECRET_KEY` is read from the process
+environment only, not from the env file; under Docker Compose the services load
+the env file into their environment. `OPSMENDER_JWT_SECRET` is read from the
+environment, then from the env file: `.env`, or the file `--config` names. Like
+the server started with `opsmender serve --config FILE`, `rotate-secrets` and
+`doctor` with `--config FILE` read the key from that file, as they read the
+database address, so run them with the env file the server uses.
+
+`opsmender rotate-secrets --old-key-env NAME` re-encrypts every stored secret
+from the old key to the current one. `NAME` is the name of an environment
+variable that holds the old key's text: the earlier value of
+`OPSMENDER_SECRET_KEY`, or the earlier `OPSMENDER_JWT_SECRET` where
+`OPSMENDER_SECRET_KEY` was not set. The key is never an argument and is never
+printed.
+
+1. Back up the database.
+2. Stop the app: every process of it, every role of a distributed deployment.
+3. Set the new key where the app reads it. To move from the JWT secret to a
+   dedicated key, set `OPSMENDER_SECRET_KEY` and keep the JWT secret: the old
+   key is then the JWT secret.
+4. Put the old key in a variable of the shell that runs the command, without
+   writing it into the shell's history:
+   `read -rs OLD_OPSMENDER_SECRET_KEY && export OLD_OPSMENDER_SECRET_KEY`.
+5. Run the command where the app's settings are read, first with `--dry-run`:
+   - From source: `uv run opsmender rotate-secrets --old-key-env OLD_OPSMENDER_SECRET_KEY --dry-run`
+   - Docker Compose, app stopped and database running:
+     `docker compose -f docker/docker-compose.yml run --rm --no-deps -e OLD_OPSMENDER_SECRET_KEY app python -m cli.opsmender rotate-secrets --old-key-env OLD_OPSMENDER_SECRET_KEY --dry-run`
+   - Distributed Compose: stop `api`, `worker`, `scheduler` and `dispatcher`
+     (`db` and `redis` keep running), then run the same command against
+     `docker/docker-compose.distributed.yml` with the `api` service in place
+     of `app`; every role reads the same `.env`.
+   - Helm: the chart has no job for this. After the pods have restarted on the
+     new key, run it in one of the release's pods, which carries the
+     Deployment's environment: `kubectl exec -it deploy/<release>-opsmender -- bash`
+     (the Deployment is named after the release alone when the release name
+     contains `opsmender`), then steps 4 and 5 in that shell with
+     `python -m cli.opsmender`. The app keeps running meanwhile, as the last
+     paragraph of this section describes.
+
+   The first line names where the current key came from:
+   `OPSMENDER_SECRET_KEY`, `OPSMENDER_JWT_SECRET`, `OPSMENDER_JWT_SECRET in
+   <env file>`, or, with no secret set anywhere, "the built-in development JWT
+   secret (no OPSMENDER_SECRET_KEY or OPSMENDER_JWT_SECRET is set)". When you
+   set `OPSMENDER_SECRET_KEY`, it must name it. When the env file sets
+   `OPSMENDER_SECRET_KEY` but the environment does not, the command refuses
+   before reading anything: the key is read from the environment only, so
+   neither a server started from that file nor the command would use it.
+   Export it in the environment of the server and of the command, or remove
+   it from the file. Under Docker Compose the env file becomes the
+   environment, so this does not apply there. In production the command
+   refuses to rotate onto the built-in secret or the `.env.example`
+   placeholder (spaces around it included), as the server refuses to start
+   with them. Then come the counts
+   per table: rewritten (the old key opens it), already current (the current
+   key opens it) and skipped (empty, or a chat channel value that is not
+   encrypted).
+6. Run it again without `--dry-run`. Everything is rewritten in one
+   transaction.
+7. Start the app and run `opsmender doctor`: its **Stored credentials** check
+   says every stored secret can be read. Unset the old key's variable.
+
+The command is safe to run twice, and after some credentials were entered again
+by hand: a value the current key already opens is left as it is. A chat channel
+value that is not encrypted (a platform whose values are not sealed) is left as
+it is, not encrypted. A value neither key opens, written under a third key or
+damaged, fails the whole run before anything is written, naming the table, the
+row and the column, never the value: enter that credential again with the app on
+the new key, or find the key that wrote it, then run the command again. It is
+refused before anything is read when the variable is not set, is empty, is not
+valid UTF-8 text or holds the current key, and an argument it cannot read is
+refused without being repeated, in case it is the key. `--dry-run` reads,
+counts and fails the same way and writes nothing; `--json` prints the counts as
+JSON, while a refusal or a failure is still plain text on standard error; the
+exit status is 1 on a refusal or a failure. Like every administrative
+command-line change (`approvals approve`, `config model set`,
+`mcp reload --apply`), the run is not recorded in the audit log.
+
+An app still running on the old key cannot read what the command rewrote, and
+anything it saves meanwhile is encrypted with the old key. On PostgreSQL the
+command locks the rows it reads until it commits, so the app's write waits
+instead of being overwritten, but it is still written with the app's key; a row
+added after the command read its table is not in the run. In either case,
+restart every process on the new key and run the command again: it rewrites only
+what the old key still opens. An app already on the new key, as with Helm,
+cannot read the old values until the run commits, and what it saves is already
+current. SQLite has no row locks, so stop the app there.
 
 ---
 
@@ -136,7 +234,7 @@ Local email/password login remains available for break-glass admins.
 | Login page does not show the provider button | Host is not registered or provider is inactive | Add the host under Custom domains, then verify `GET /tenant/resolve`. |
 | SSO callback returns 403 | Email domain is rejected | Check the provider's allowed email domains. |
 | SAML validation fails | Clock skew or wrong SP cert | Verify host time and the IdP's configured certificate. |
-| Rotating JWT secret broke stored-secret decrypt | Secrets used the old derived key | Restore the old key or a backup, ensure credentials can be re-entered or rotated, then set a dedicated `OPSMENDER_SECRET_KEY` and re-enter them. Re-enroll MFA. |
+| Rotating JWT secret broke stored-secret decrypt | Secrets used the old derived key | Run `opsmender rotate-secrets` with the old JWT secret in the variable it names ([Rotating the secret key](#rotating-the-secret-key)); setting a dedicated `OPSMENDER_SECRET_KEY` at the same time keeps the next JWT change from doing this. Without the old key, enter the credentials again and re-enroll MFA. |
 
 ---
 

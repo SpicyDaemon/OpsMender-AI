@@ -544,53 +544,20 @@ def _socks_proxy_results(name: str) -> list[CheckResult]:
 async def check_stored_credentials(
     factory: async_sessionmaker | None,
 ) -> list[CheckResult]:
-    """Connectors and chat channels whose stored credentials this server's
-    secret key cannot decrypt (M1-193): the key changed, or another server
-    saved them. Names the row only; nothing stored is printed."""
+    """Rows holding a stored secret this server's secret key cannot decrypt
+    (M1-193): the key changed, or another server saved them. Every table in
+    the rotation command's inventory is checked (M1-197): connectors, chat
+    channels, SSO, MFA, MCP OAuth tokens, email and voice settings. Names
+    the row only; nothing stored is printed."""
     name = "Stored credentials"
     if factory is None:
         return [
             CheckResult(name, "warn", "No DB connection; credentials check skipped.")
         ]
     try:
-        from backend.bots.connectors.credentials import plain
-        from backend.db.models import BotConnector, IntegrationConnector
-        from backend.db.repos import IntegrationConnectorRepo
+        from backend.auth.stored_secrets import unreadable_rows
 
-        async with factory() as db:
-            connectors = (
-                (
-                    await db.execute(
-                        select(IntegrationConnector)
-                        .where(IntegrationConnector.auth_encrypted.is_not(None))
-                        .order_by(IntegrationConnector.name)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            channels = (
-                (await db.execute(select(BotConnector).order_by(BotConnector.name)))
-                .scalars()
-                .all()
-            )
-        unreadable: list[str] = []
-        for row in connectors:
-            try:
-                IntegrationConnectorRepo.decrypt_auth(row)
-            except ValueError:
-                unreadable.append(f"connector {row.name}")
-        for channel in channels:
-            credentials = channel.credentials or {}
-            try:
-                if not isinstance(credentials, dict):
-                    # Not the object every platform stores: nothing in it
-                    # can be read as a credential.
-                    raise ValueError
-                for value in credentials.values():
-                    plain(value)
-            except ValueError:
-                unreadable.append(f"chat channel {channel.name}")
+        checked, unreadable = await unreadable_rows(factory)
     except Exception as exc:  # noqa: BLE001 - advisory check never fails the run
         return [
             CheckResult(
@@ -598,12 +565,13 @@ async def check_stored_credentials(
             )
         ]
     if not unreadable:
-        checked = (
-            _count(len(connectors), "connector")
-            + " and "
-            + _count(len(channels), "chat channel")
-        )
-        return [CheckResult(name, "ok", f"{checked} checked; all can be read.")]
+        return [
+            CheckResult(
+                name,
+                "ok",
+                f"{_count(checked, 'stored secret')} checked; all can be read.",
+            )
+        ]
     return [
         CheckResult(
             name,
@@ -613,7 +581,8 @@ async def check_stored_credentials(
             "(OPSMENDER_SECRET_KEY, or OPSMENDER_JWT_SECRET when it is not "
             "set) changed, or another server saved them (or, for a chat "
             "channel, they are not stored as an object): restore the key, "
-            "or enter their credentials again.",
+            "run `opsmender rotate-secrets` with the old key, or enter "
+            "their credentials again.",
         )
     ]
 

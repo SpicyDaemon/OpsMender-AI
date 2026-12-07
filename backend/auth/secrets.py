@@ -17,24 +17,49 @@ import os
 from cryptography.fernet import Fernet, InvalidToken
 
 
-def _derive_key() -> bytes:
-    seed = os.environ.get("OPSMENDER_SECRET_KEY") or os.environ.get(
-        "OPSMENDER_JWT_SECRET"
-    )
-    if not seed:
-        # Fall back to the loaded AppConfig (which reads .env via python-dotenv).
-        try:
-            from backend.config_loader import AppConfig
+# Where the key comes from when no secret is set anywhere.
+BUILT_IN_SOURCE = (
+    "the built-in development JWT secret (no OPSMENDER_SECRET_KEY or "
+    "OPSMENDER_JWT_SECRET is set)"
+)
 
-            seed = AppConfig.load().auth.jwt_secret
-        except Exception:
-            seed = None
+
+def key_for_seed(seed: str) -> bytes:
+    """The Fernet key derived from *seed*, the text of
+    ``OPSMENDER_SECRET_KEY`` (or of the JWT secret when it is not set)."""
+    return base64.urlsafe_b64encode(hashlib.sha256(seed.encode("utf-8")).digest())
+
+
+def current_key() -> tuple[bytes, str]:
+    """This process's key and where its seed came from: the variable's name,
+    never its value. Raises ``RuntimeError`` when no seed is configured."""
+    for name in ("OPSMENDER_SECRET_KEY", "OPSMENDER_JWT_SECRET"):
+        seed = os.environ.get(name)
+        if seed:
+            return key_for_seed(seed), name
+    # Fall back to the loaded AppConfig (which reads .env via python-dotenv).
+    try:
+        from backend.config_loader import AppConfig, _read_env
+
+        config = AppConfig.load()
+        seed = config.auth.jwt_secret
+        # Not in the environment (checked above), so in the env file, or
+        # not set at all and the config's built-in default.
+        in_file = bool(_read_env()[1].get("OPSMENDER_JWT_SECRET"))
+    except Exception:
+        seed = None
     if not seed:
         raise RuntimeError(
             "Neither OPSMENDER_SECRET_KEY nor OPSMENDER_JWT_SECRET is set. "
             "Set OPSMENDER_SECRET_KEY (preferred) to enable encrypted secret storage."
         )
-    return base64.urlsafe_b64encode(hashlib.sha256(seed.encode("utf-8")).digest())
+    if in_file:
+        return key_for_seed(seed), f"OPSMENDER_JWT_SECRET in {config.env_file}"
+    return key_for_seed(seed), BUILT_IN_SOURCE
+
+
+def _derive_key() -> bytes:
+    return current_key()[0]
 
 
 def _fernet() -> Fernet:

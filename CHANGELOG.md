@@ -83,6 +83,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token, which cannot start runs. A Statuspage update is at most 20,000
   characters, a Jira public comment 32,767 UTF-16 code units (an emoji
   counts twice) and a Terraform run message 2,000 characters.
+- `opsmender rotate-secrets --old-key-env NAME [--dry-run] [--json]`
+  re-encrypts every secret the database stores from the old secret key to
+  the current one, in one transaction: connector credentials, sealed chat
+  channel values, the OIDC client secret, MFA secrets, MCP OAuth tokens
+  and client secrets, the SMTP password and the voice auth token. `NAME`
+  is a variable holding the old key's text (the earlier
+  `OPSMENDER_SECRET_KEY`, or the earlier `OPSMENDER_JWT_SECRET` where none
+  was set); no key or stored value is ever printed. It counts per table
+  the values rewritten, already current (left as they are, so a second
+  run or a run after credentials were entered again by hand is safe) and
+  skipped (empty, or a chat channel value that is not encrypted, which it
+  does not encrypt). A value neither key opens fails the run before
+  anything is written, naming its table, row and column. It is refused
+  when the variable is not set, is empty, is not UTF-8 text or holds the
+  current key, when the env file sets `OPSMENDER_SECRET_KEY` but the
+  process environment does not (that variable is read from the
+  environment only, so neither the server nor the command would use it),
+  and in production when the current key comes from a placeholder JWT
+  secret; an argument it cannot read is refused without being repeated.
+  Its first line names where the current key came from.
+  `--dry-run` reads and fails the same way and writes nothing. With
+  `--config FILE`, it and `opsmender doctor` now read the key from FILE,
+  as the database address and `serve --config` do; the doctor read it
+  from `.env` or the built-in development secret. The doctor's "Stored
+  credentials" check reads the same list of stored secrets, so it also
+  names the SSO, email and voice settings, an MFA enrolment by the user's
+  email and MCP OAuth tokens by the server's name when the key cannot
+  open them, and its summary counts stored secrets instead of connectors
+  and chat channels. The Advanced Auth Guide gives the steps, and what a
+  server still running on the old key does meanwhile.
 
 ### Changed
 

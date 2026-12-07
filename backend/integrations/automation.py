@@ -34,6 +34,7 @@ from backend.integrations.registry import (
 
 class TerraformCloudAdapter(IntegrationAdapter):
     kind = "terraform_cloud"
+    shown_pins = frozenset({"run_workspace_name"})
     capabilities = (
         IntegrationCapability("test_connection", "Validate Terraform Cloud access."),
         IntegrationCapability("list_workspaces", "List organization workspaces."),
@@ -225,6 +226,9 @@ class TerraformCloudAdapter(IntegrationAdapter):
         run_id: str,
         comment: str | None = None,
         run_workspace_id: str | None = None,
+        # Shown on the approval beside the opaque id; the id is what is
+        # checked, so a workspace renamed since does not stop the apply.
+        run_workspace_name: str | None = None,
     ):
         if not run_workspace_id:
             return unpinned("terraform_cloud.apply", "run's workspace")
@@ -271,7 +275,8 @@ class TerraformCloudAdapter(IntegrationAdapter):
         )
         if failure:
             return failure
-        relationships = (response.json().get("data") or {}).get("relationships") or {}
+        data = response.json().get("data") or {}
+        relationships = data.get("relationships") or {}
         organization = (
             (relationships.get("organization") or {}).get("data") or {}
         ).get("id")
@@ -287,7 +292,13 @@ class TerraformCloudAdapter(IntegrationAdapter):
                 f"Run {run_id} is {run['status'] or 'in another state'} and "
                 "cannot be applied."
             )
-        return IntegrationResult.success(run_workspace_id=run["workspace_id"])
+        # The workspace's name, so the approver reads more than a ws- id
+        # (M1-192); none when Terraform gives none, whatever the call said.
+        name = (data.get("attributes") or {}).get("name")
+        return IntegrationResult.success(
+            run_workspace_id=run["workspace_id"],
+            run_workspace_name=str(name) if name else None,
+        )
 
     async def _run(self, connector, auth, run_id):
         response, failure = await self._request(

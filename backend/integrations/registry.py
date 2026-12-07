@@ -751,9 +751,10 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
             helper=(
                 "Comma-separated owner kinds, besides ReplicaSet, StatefulSet, "
                 "DaemonSet and ReplicationController, whose pods the AI may "
-                "delete because the owner creates a new one."
+                "delete because the owner creates a new one. Write Kind for "
+                "that kind in any API group, or group/Kind for one group only."
             ),
-            placeholder="Cluster,StrimziPodSet",
+            placeholder="postgresql.cnpg.io/Cluster,StrimziPodSet",
         ),
     ),
     "zendesk": (_updatable_fields(),),

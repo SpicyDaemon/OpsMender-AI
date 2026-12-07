@@ -50,8 +50,11 @@ async def test_bitbucket_cloud_repositories_issues_and_pull_requests():
         if path == "/2.0/user":
             return httpx.Response(200, json={"uuid": "{u1}", "display_name": "Admin"})
         if path.endswith("/repositories/acme/api"):
-            return httpx.Response(200, json={"full_name": "acme/api"})
-        if path.endswith("/src/main/README.md"):
+            # The file read takes the default branch from here (M1-192).
+            return httpx.Response(
+                200, json={"full_name": "acme/api", "mainbranch": {"name": "trunk"}}
+            )
+        if path.endswith("/src/trunk/README.md"):
             return httpx.Response(200, text="hello")
         if path.endswith("/issues") and request.method == "GET":
             return httpx.Response(200, json={"values": [{"id": 1}]})
@@ -63,7 +66,13 @@ async def test_bitbucket_cloud_repositories_issues_and_pull_requests():
             return httpx.Response(200, json={"state": "MERGED"})
         if path.endswith("/pullrequests/3"):
             # The merge reads the source commit again first (M1-152).
-            return httpx.Response(200, json={"source": {"commit": {"hash": "abc123"}}})
+            return httpx.Response(
+                200,
+                json={
+                    "source": {"commit": {"hash": "abc123"}},
+                    "destination": {"branch": {"name": "main"}},
+                },
+            )
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
     adapter = BitbucketAdapter(
@@ -85,6 +94,7 @@ async def test_bitbucket_cloud_repositories_issues_and_pull_requests():
         "get_file", connector, auth, {"path": "README.md"}
     )
     assert document.data["file"]["content"] == "hello"
+    assert document.data["file"]["ref"] == "trunk"
     assert (await adapter.safe_invoke("list_issues", connector, auth)).ok
     assert (
         await adapter.safe_invoke(
@@ -111,16 +121,17 @@ async def test_bitbucket_cloud_repositories_issues_and_pull_requests():
             "merge_pull_request",
             connector,
             auth,
-            {"pull_request_id": 3, "source_commit": "abc123"},
+            {"pull_request_id": 3, "source_commit": "abc123", "base_branch": "main"},
         )
     ).ok
     merge = next(
         item for item in adapter.capabilities if item.action == "merge_pull_request"
     )
     assert merge.always_requires_approval is True
-    # The test reads the account, then the repository (M1-151); the merge
-    # reads the source commit again first (M1-152).
-    assert len(seen) == 9
+    # The test reads the account, then the repository (M1-151); the file
+    # read reads the default branch first (M1-192); the merge reads the
+    # source commit again first (M1-152).
+    assert len(seen) == 10
 
 
 async def test_jira_and_confluence_cloud_contracts_use_adf_and_storage():
@@ -290,7 +301,12 @@ async def test_azure_devops_repos_boards_and_approval_only_merge():
         if path.endswith("/pullrequests/7") and request.method == "GET":
             # The merge reads the source commit again first (M1-152).
             return httpx.Response(
-                200, json={"lastMergeSourceCommit": {"commitId": "c0ffee"}}
+                200,
+                json={
+                    "status": "active",
+                    "lastMergeSourceCommit": {"commitId": "c0ffee"},
+                    "targetRefName": "refs/heads/main",
+                },
             )
         if path.endswith("/pullrequests/7"):
             return httpx.Response(200, json={"status": "completed"})
@@ -345,6 +361,7 @@ async def test_azure_devops_repos_boards_and_approval_only_merge():
                 "pull_request_id": 7,
                 "squash": True,
                 "last_merge_source_commit": "c0ffee",
+                "base_branch": "main",
             },
         )
     ).ok

@@ -127,7 +127,9 @@ async def test_kubernetes_context_and_remediation_contracts_are_tier_governed():
         if path.endswith("/deployments") and request.method == "GET":
             return httpx.Response(200, json={"items": [{"metadata": {"name": "api"}}]})
         if path.endswith("/deployments/api") and request.method == "GET":
-            return httpx.Response(200, json={"metadata": {"name": "api"}})
+            return httpx.Response(
+                200, json={"metadata": {"name": "api", "uid": "uid-d"}}
+            )
         if path.endswith("/deployments/api") and request.method == "PATCH":
             assert (
                 request.headers["content-type"]
@@ -162,12 +164,19 @@ async def test_kubernetes_context_and_remediation_contracts_are_tier_governed():
     ).ok
     assert (
         await adapter.safe_invoke(
-            "restart_deployment", connector, auth, {"deployment": "api"}
+            "restart_deployment",
+            connector,
+            auth,
+            # The UID read when the approval was asked (M1-192).
+            {"deployment": "api", "uid": "uid-d"},
         )
     ).ok
     assert (
         await adapter.safe_invoke(
-            "delete_pod", connector, auth, {"pod": "api-1", "uid": "uid-1"}
+            "delete_pod",
+            connector,
+            auth,
+            {"pod": "api-1", "uid": "uid-1", "grace_period_seconds": 30},
         )
     ).ok
 
@@ -190,7 +199,8 @@ async def test_kubernetes_context_and_remediation_contracts_are_tier_governed():
         assert tier_one.permitted is True
         assert tier_one.requires_approval is True
         assert check(descriptor.name, 2, skill).permitted is False
-    assert len(requests) == 8
+    # The restart reads the deployment again before patching (M1-192).
+    assert len(requests) == 9
 
 
 async def test_discord_returns_durable_receipts_and_edits_track_messages():

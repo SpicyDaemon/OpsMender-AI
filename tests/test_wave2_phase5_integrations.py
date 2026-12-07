@@ -99,7 +99,14 @@ async def test_gitea_repository_issue_and_pull_request_shape():
             )
         if path.endswith("/pulls/5") and request.method == "GET":
             return httpx.Response(
-                200, json={"number": 5, "title": "Fix", "html_url": "https://g/pr/5"}
+                200,
+                json={
+                    "number": 5,
+                    "title": "Fix",
+                    "html_url": "https://g/pr/5",
+                    "head": {"sha": "abc"},
+                    "base": {"ref": "main"},
+                },
             )
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
@@ -149,7 +156,12 @@ async def test_gitea_repository_issue_and_pull_request_shape():
             "merge_pull_request",
             connector,
             auth,
-            {"pull_number": 5, "merge_style": "squash", "head_commit_id": "abc"},
+            {
+                "pull_number": 5,
+                "merge_style": "squash",
+                "head_commit_id": "abc",
+                "base_branch": "main",
+            },
         )
     ).ok
     assert json.loads(seen[-1].content) == {"Do": "squash", "head_commit_id": "abc"}

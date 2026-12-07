@@ -63,8 +63,28 @@ _ZENDESK_FIELDS = frozenset(
 )
 
 
+def _reaches_requester(fields: Any, closing: frozenset[str]) -> IntegrationResult:
+    """The mark on an update_ticket approval that sets a status the
+    requester may be emailed about (M1-192). The action's flags are fixed
+    for every update, so the stored request says it: ``customer_facing``
+    among the parameters the approver sees. It changes no tier decision,
+    and the call sends only ``fields``."""
+    status = fields.get("status") if isinstance(fields, dict) else None
+    closes = str(status).strip().lower() in closing
+    return IntegrationResult.success(customer_facing=True if closes else None)
+
+
+# Statuses whose change the provider's default notifications may email to
+# the requester: Zendesk's solved and closed; Freshservice's Resolved (4)
+# and Closed (5).
+_ZENDESK_CLOSING = frozenset({"solved", "closed"})
+_FRESHSERVICE_CLOSING = frozenset({"4", "5", "resolved", "closed"})
+
+
 class ZendeskAdapter(IntegrationAdapter):
     kind = "zendesk"
+    # The mark is the reader's alone; a value the call gives is replaced.
+    shown_pins = frozenset({"customer_facing"})
     capabilities = (
         IntegrationCapability("test_connection", "Validate Zendesk credentials."),
         IntegrationCapability(
@@ -215,7 +235,12 @@ class ZendeskAdapter(IntegrationAdapter):
         return IntegrationResult.success(ticket=r.json().get("ticket"))
 
     async def update_ticket(
-        self, connector, auth, ticket_id: int | str, fields: dict[str, Any]
+        self,
+        connector,
+        auth,
+        ticket_id: int | str,
+        fields: dict[str, Any],
+        customer_facing: bool | None = None,
     ):
         base = _zendesk_base(connector)
         tid = numeric_id(ticket_id, "ticket_id")
@@ -234,6 +259,10 @@ class ZendeskAdapter(IntegrationAdapter):
         if r.status_code >= 400:
             return response_error("Zendesk", r)
         return IntegrationResult.success(ticket=r.json().get("ticket"))
+
+    async def pin_update_ticket(self, connector, auth, fields: Any = None, **_: Any):
+        """Marks an update to solved or closed as customer facing."""
+        return _reaches_requester(fields, _ZENDESK_CLOSING)
 
     async def comment_ticket(self, connector, auth, ticket_id: int | str, body: str):
         return await self._comment(connector, auth, ticket_id, body, public=False)
@@ -318,6 +347,8 @@ _FRESHSERVICE_FIELDS = frozenset(
 
 class FreshserviceAdapter(IntegrationAdapter):
     kind = "freshservice"
+    # The mark is the reader's alone; a value the call gives is replaced.
+    shown_pins = frozenset({"customer_facing"})
     capabilities = (
         IntegrationCapability("test_connection", "Validate Freshservice credentials."),
         IntegrationCapability(
@@ -459,7 +490,12 @@ class FreshserviceAdapter(IntegrationAdapter):
         return IntegrationResult.success(ticket=r.json().get("ticket"))
 
     async def update_ticket(
-        self, connector, auth, ticket_id: int | str, fields: dict[str, Any]
+        self,
+        connector,
+        auth,
+        ticket_id: int | str,
+        fields: dict[str, Any],
+        customer_facing: bool | None = None,
     ):
         base = _freshservice_base(connector)
         tid = numeric_id(ticket_id, "ticket_id")
@@ -478,6 +514,10 @@ class FreshserviceAdapter(IntegrationAdapter):
         if r.status_code >= 400:
             return response_error("Freshservice", r)
         return IntegrationResult.success(ticket=r.json().get("ticket"))
+
+    async def pin_update_ticket(self, connector, auth, fields: Any = None, **_: Any):
+        """Marks an update to Resolved or Closed as customer facing."""
+        return _reaches_requester(fields, _FRESHSERVICE_CLOSING)
 
     async def comment_ticket(self, connector, auth, ticket_id: int | str, body: str):
         return await self._note(connector, auth, ticket_id, body, private=True)

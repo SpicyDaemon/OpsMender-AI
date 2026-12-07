@@ -24,6 +24,8 @@ IDENTIFIERS = {
     "parent_id": ("321", "322"),
     "ticket_id": ("321", "322"),
     "task_id": ("321", "322"),
+    # One of Azure DevOps' merge strategies (M1-192).
+    "merge_strategy": ("squash", "rebase"),
 }
 TRAVERSAL = (
     ".",
@@ -94,12 +96,22 @@ ACTIONS = [
 # Arguments an action runs only with (M1-152): the target read when the
 # approval was asked, and a fields object of keys the action may change.
 PINNED = {
-    ("github", "merge_pull_request"): {"sha": "abc123"},
-    ("gitlab", "merge_merge_request"): {"sha": "abc123"},
-    ("gitea", "merge_pull_request"): {"head_commit_id": "abc123"},
-    ("bitbucket", "merge_pull_request"): {"source_commit": "abc123"},
-    ("azure_devops", "merge_pull_request"): {"last_merge_source_commit": "abc123"},
-    ("kubernetes", "delete_pod"): {"uid": "uid-1"},
+    ("github", "merge_pull_request"): {"sha": "abc123", "base_branch": "main"},
+    ("gitlab", "merge_merge_request"): {"sha": "abc123", "base_branch": "main"},
+    ("gitea", "merge_pull_request"): {
+        "head_commit_id": "abc123",
+        "base_branch": "main",
+    },
+    ("bitbucket", "merge_pull_request"): {
+        "source_commit": "abc123",
+        "base_branch": "main",
+    },
+    ("azure_devops", "merge_pull_request"): {
+        "last_merge_source_commit": "abc123",
+        "base_branch": "main",
+    },
+    ("kubernetes", "delete_pod"): {"uid": "uid-1", "grace_period_seconds": 30},
+    ("kubernetes", "restart_deployment"): {"uid": "uid-1"},
     ("terraform_cloud", "apply"): {"run_workspace_id": "ws-1"},
     ("zendesk", "update_ticket"): {"fields": {"status": "open"}},
     ("freshservice", "update_ticket"): {"fields": {"status": 2}},
@@ -126,6 +138,10 @@ async def test_action_path_arguments_are_confined(kind, action):
         baseline["parent_page_id"] = "123"
     if kind == "notion" and action == "append_doc":
         baseline["markdown"] = "Fixture text"
+    # Without a ref the file read first reads the default branch (M1-192),
+    # which would hide the file path from this sweep.
+    if kind == "bitbucket" and action == "get_file":
+        baseline["ref"] = "main"
     result, original = await _invoke(kind, action, baseline, config=config)
     assert original, result.error
     for arg in contract:
@@ -253,7 +269,12 @@ async def test_unsafe_identifiers_are_refused_without_http(
         (
             "kubernetes",
             "delete_pod",
-            {"pod": "worker.prod", "namespace": "prod", "uid": "uid-1"},
+            {
+                "pod": "worker.prod",
+                "namespace": "prod",
+                "uid": "uid-1",
+                "grace_period_seconds": 30,
+            },
             {},
             "DELETE",
             b"/api/v1/namespaces/prod/pods/worker.prod",

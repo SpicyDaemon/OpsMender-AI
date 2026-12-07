@@ -825,6 +825,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Management requests loses that, and there is no public alternative
   yet (an instance's own automation rules can still notify customers
   from internal comments).
+- More of what an approval shows is what runs. A merge's request now also
+  carries the repository and the branch the pull request merges into, and
+  a pull request moved to another base branch after the approval is not
+  merged (every connector reads the base again just before merging, since
+  no provider's merge call takes it). `delete_pod` refuses a grace period
+  of 0 or less, a force delete that removes the pod object without
+  waiting for its containers to stop, and the approval shows the grace
+  period the delete sends: the one given or the pod's own.
+  `restart_deployment` reads the deployment before anyone is asked and
+  carries its UID: a paused deployment, which takes the restart and rolls
+  nothing out, is refused, and the deployment is read again before the
+  restart, whose patch also carries the UID (Kubernetes is expected to
+  refuse it for another deployment under the name, with 409 or 422; not
+  confirmed). If Kubernetes answers the patch with 409, the deployment is
+  read and checked once more and the patch sent once more; a second 409
+  fails the call, saying the restart was not made. A pause made in the
+  moment between that read and the patch is not caught. An Azure DevOps
+  completion now reports what
+  Azure did: `merged: true` only when the pull request reads completed,
+  otherwise `merged: false` with the status and merge status Azure gave,
+  `completion_queued: true` only when its merge status is queued (a
+  succeeded merge status is the merge preview's, and a required reviewer
+  or a policy can still hold the completion), and a failure with Azure's
+  reason for conflicts or a policy refusal. It sends a merge strategy
+  only when the call names one (the new `merge_strategy`, or `squash`),
+  and the approval shows it; without one Azure makes its default
+  no-fast-forward merge. Bitbucket `get_file` without a ref reads the
+  repository's default branch instead of a branch named `main`; on a Data
+  Center or Server release without the `default-branch` resource it reads
+  the older `branches/default`, and if neither answers it fails asking for
+  the ref, with the cause. A Terraform apply's request also names the
+  workspace, not only its `ws-` id. The chat `/approvals` list shows what
+  was read for each request (repository, pull request, short commit and
+  base branch; namespace and pod or deployment; the Terraform run and
+  workspace) as named values, masked like other tool text and shown in a
+  code span, with invisible characters (direction overrides, isolates,
+  joiners, controls) dropped and backticks, `<`, `>` and `@` replaced, so
+  a value cannot mention a channel, form a link, read as something else
+  or change the formatting on any chat platform (the tool name likewise).
+  The list stays under 1,900 UTF-16 code units, as Discord and Telegram
+  count: facts are shortened first, then the last requests are counted as
+  "and N more". A Zendesk or Freshservice `update_ticket` that
+  sets solved, closed or resolved, which the requester may be emailed
+  about, carries `customer_facing: true` on its request; its safety class
+  and when it is asked do not change. That mark and the workspace name are
+  set from what was read only: a value the model sends for them is
+  replaced, or dropped when nothing was read. The Kubernetes **Owners that
+  replace their pods** setting takes `group/Kind`
+  (`postgresql.cnpg.io/Cluster`) to match one API group; a bare `Kind`
+  matches that kind in any group, as before.
+
+  Breaking: `delete_pod` with a grace period of 0 (or less) is refused,
+  and so is one of a pod whose own `terminationGracePeriodSeconds` is 0
+  (or that reports none) unless a grace period of 1 or more is given. A
+  restart of a paused deployment is refused; resume the rollout first. An
+  Azure DevOps merge may now return `merged: false` where it reported a
+  merge, and without `merge_strategy` or `squash` it no longer sends
+  `noFastForward` itself. A merge, restart or `delete_pod` request still
+  pending at upgrade carries no base branch, deployment UID or grace
+  period and fails after approval with "Ask for the action again".
+  Bitbucket `get_file` without a ref makes one more request (two on a
+  Data Center release without `default-branch`), and fails where no
+  default branch can be read, where it used to try `main`.
 - A connector's encrypted credentials no longer follow it to another
   address. Changing a connector's scheme, host or port, its kind, its
   sign-in method or a Google service account's token URI now needs the

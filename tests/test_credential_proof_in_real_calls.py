@@ -44,6 +44,7 @@ AZURE_CALLS = {
         "merge_pull_request": {
             "pull_request_id": 7,
             "last_merge_source_commit": "abc123",
+            "base_branch": "main",
         },
         "get_work_item": {"work_item_id": 5},
         "create_work_item": {"title": "Investigate"},
@@ -108,6 +109,9 @@ def _working(request: httpx.Request) -> httpx.Response:
             "content": "file",
             "visibility": "private",
             "lastMergeSourceCommit": {"commitId": "abc123"},
+            # The merge pins the target branch and reads its result (M1-192).
+            "targetRefName": "refs/heads/main",
+            "status": "completed",
         },
     )
 

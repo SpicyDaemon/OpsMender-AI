@@ -98,8 +98,8 @@ class TerraformCloudAdapter(IntegrationAdapter):
             "Discard a Terraform run that waits for confirmation, so it is "
             "never applied. Only a run Terraform reports as discardable is "
             "discarded: a run still waiting for its turn in the queue may be "
-            "refused (discard it in Terraform then), and a run that is "
-            "planning or applying is refused.",
+            "refused, and a run that is planning or applying is refused; "
+            "such a run is handled in Terraform itself, as Terraform allows.",
             classification="destructive",
             mutating=True,
             always_requires_approval=True,

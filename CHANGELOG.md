@@ -121,11 +121,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   approval showed. Whether a run can be discarded is Terraform's own
   `is-discardable` flag, read both times: a run Terraform does not report
   as discardable is refused, naming its status. A run still waiting for
-  its turn may be refused this way; it is then discarded in Terraform. The
-  comment is text of at most 2,000 characters. The result says the
-  discard was queued; a refusal (HTTP 401, 403, 404 or 409) says the run
-  was not discarded, and a server error, a timeout or a lost connection
-  says whether it was is not known, to be read with `get_run`.
+  its turn may be refused this way; such a run is handled in Terraform
+  itself, as Terraform allows. The comment is text of at most 2,000
+  characters. The result says the discard was queued; a refusal (HTTP
+  401, 403, 404 or 409) says the run was not discarded, and a server
+  error, a timeout or a lost connection says whether it was is not known,
+  to be read with `get_run`.
 
 ### Changed
 

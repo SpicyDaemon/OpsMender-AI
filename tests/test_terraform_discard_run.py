@@ -385,6 +385,35 @@ async def test_a_discard_that_may_have_been_queued_is_not_called_undone(answer, 
     assert len(run.discards()) == 1
 
 
+@pytest.mark.parametrize("status", [500, 502])
+async def test_a_server_error_whose_text_names_a_refusal_is_still_not_known(status):
+    """The status Terraform answered decides, not a refusal's status that
+    the error's own text happens to name."""
+    run = _Run()
+    answered = run.handler
+
+    def handler(request):
+        if request.method == "POST" and request.url.path.endswith("/discard"):
+            run.seen.append(request)
+            return httpx.Response(
+                status, json={"errors": [{"title": "Terraform Cloud HTTP 404"}]}
+            )
+        return answered(request)
+
+    adapter = _mocked("terraform_cloud", handler)
+    connector = _connector("terraform_cloud", TERRAFORM)
+    pinned = await adapter.pin("discard_run", connector, AUTH, {"run_id": "run-q"})
+    result = await adapter.safe_invoke(
+        "discard_run", connector, AUTH, {"run_id": "run-q", **pinned.data}
+    )
+    assert not result.ok
+    assert result.error.startswith(f"Terraform Cloud HTTP {status}: ")
+    assert "Terraform Cloud HTTP 404" in result.error
+    assert "whether run run-q was discarded is not known" in result.error
+    assert "it was not discarded" not in result.error
+    assert len(run.discards()) == 1
+
+
 @pytest.mark.parametrize(
     ("comment", "said"),
     [(5, "comment must be text"), ("x" * 2_001, "2,000")],

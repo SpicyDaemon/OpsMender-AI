@@ -151,15 +151,16 @@ infrastructure connectors at **Admin → Integrations**.
   "scope does not match" say nothing certain about the credential: they
   neither count nor start the count again. A successful
   call after that error sets it back to configured (saved, not tested); an
-  error a **Test** wrote stays until the next Test.
+  error a **Test** wrote stays until the next Test. Real calls are the
+  tool calls of AI sessions, the tickets ticket sync opens and the statuses
+  it pushes, and the reads of an action's target made before an approval
+  is asked; they all count toward the same three.
 - What real calls cannot tell: a provider that answers a wrong credential
   with something other than 401 never raises the count (Linear, a failed
   Google token request, a redirect to a sign-in page), and a provider that
   serves a wrong credential as an anonymous caller (Jira on a public
   project, Argo CD with anonymous access) can start the count again with a
-  successful call. Ticket sync and the reads made before an approval is
-  asked do not change health. **Test** remains the check that proves a
-  connector.
+  successful call. **Test** remains the check that proves a connector.
 - Saving another scheme, host or port, kind, sign-in method or other
   credentials (cleared ones included), or enabling a disabled connector
   again, makes the connector read configured, as a new connector does, with

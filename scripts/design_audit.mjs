@@ -5,14 +5,25 @@
 // (WCAG 2.1 AA) on each page, records console errors and horizontal
 // overflow, and writes screenshots + a machine-readable results file.
 //
+// After the administrator's pages, an Operator pass and a Viewer pass sign
+// in as those roles and open the same dashboard pages at one desktop
+// viewport (no screenshots, no axe). Each answer of 401 or 403 the app gives
+// while a role's page loads is a refused request: the summary lists it by
+// role, page, method, path (no query string) and status, and it fails the
+// gate. A page the role guard keeps from the role is listed as access
+// denied, and must not make a refused request either. 404 and 5xx answers
+// are not judged by the role passes.
+//
 // This is the harness behind docs/DESIGN_AUDIT_2026-07-03.md. Re-run it after
 // remediation work; the exit code is the pass/fail gate:
 //   exit 0  →  at least one page captured; 0 axe-critical violations, 0
 //              axe-serious violations, no unexpected console errors, no
-//              accessibility-checker failures and no capture failures
+//              accessibility-checker failures, no capture failures and no
+//              refused requests in the role passes
 //   exit 1  →  anything above found (details in .design-audit/results.json)
 // A page that needs a record the environment doesn't have is listed as NOT
-// RUN; it doesn't fail the gate, but it isn't counted as checked either.
+// RUN; it doesn't fail the gate, but it isn't counted as checked either. A
+// role that cannot sign in is NOT RUN in the same sense.
 //
 // Setup (one-time):   cd frontend && npm install    (playwright + axe-core are frontend devDeps)
 // Run (full):         node scripts/design_audit.mjs
@@ -21,6 +32,10 @@
 //   OPSMENDER_BASE_URL  default http://localhost:8000
 //   OPSMENDER_EMAIL     default admin            (seeded demo admin)
 //   OPSMENDER_PASSWORD  default admin123
+//   OPSMENDER_OPERATOR_EMAIL, OPSMENDER_OPERATOR_PASSWORD
+//                       default john@example.com (seeded demo operator)
+//   OPSMENDER_VIEWER_EMAIL, OPSMENDER_VIEWER_PASSWORD
+//                       default sam@example.com  (seeded demo viewer)
 //
 // Output: .design-audit/shots/<viewport-theme>/<page>.png
 //         .design-audit/results.json
@@ -61,6 +76,20 @@ const PASSWORD =
   process.env.OPSMENDER_PASSWORD ||
   DOTENV.OPSMENDER_BOOTSTRAP_ADMIN_PASSWORD ||
   "admin123";
+// The lower roles of the role passes; the defaults are the demo seed's users
+// (scripts/seed_demo.py).
+const ROLE_USERS = [
+  {
+    role: "operator",
+    email: process.env.OPSMENDER_OPERATOR_EMAIL || "john@example.com",
+    password: process.env.OPSMENDER_OPERATOR_PASSWORD || "john123",
+  },
+  {
+    role: "viewer",
+    email: process.env.OPSMENDER_VIEWER_EMAIL || "sam@example.com",
+    password: process.env.OPSMENDER_VIEWER_PASSWORD || "sam123",
+  },
+];
 const SMOKE = process.argv.includes("--smoke");
 
 const OUT = path.resolve(".design-audit");
@@ -152,14 +181,73 @@ function wireConsole(page, buf) {
   page.on("pageerror", (e) => buf.push("pageerror: " + String(e).slice(0, 300)));
 }
 
-async function login(page) {
+async function login(page, email = EMAIL, password = PASSWORD) {
   await page.goto(`${BASE}/login`);
   await settle(page, 400);
-  await page.fill('input[type="email"], input[name="email"], input[autocomplete*="username"]', EMAIL);
-  await page.fill('input[type="password"]', PASSWORD);
+  await page.fill('input[type="email"], input[name="email"], input[autocomplete*="username"]', email);
+  await page.fill('input[type="password"]', password);
   await page.click('button[type="submit"]');
   await page.waitForURL("**/dashboard**", { timeout: 15000 });
   await settle(page);
+}
+
+// ---------------------------------------------------------------- role passes
+// A request the app refused to the signed-in role: an answer of 401 or 403
+// from the app's own origin while one of the role's pages loads. Only the
+// page, method, path (no query string) and status are kept. Any other answer
+// (404, 5xx) is not a refused request; the role passes do not judge it.
+function refusedRequest(pageName, response) {
+  const status = response.status();
+  if (!pageName || (status !== 401 && status !== 403)) return null;
+  const url = new URL(response.url());
+  if (url.origin !== new URL(BASE).origin) return null;
+  return { page: pageName, method: response.request().method(), path: url.pathname, status };
+}
+
+// One role signs in and opens every page of the administrator's list, at
+// one desktop viewport, without screenshots or axe. The page's own role
+// guard decides what the role sees; a page it keeps from the role is listed
+// as access denied, and must not make a refused request on the way either.
+// Requests made while signing in are not recorded; a role that cannot sign
+// in is listed as NOT RUN.
+async function rolePass(browser, { role, email, password }, pageList) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
+  const page = await context.newPage();
+  let current = null;
+  const refused = [];
+  page.on("response", (response) => {
+    const request = refusedRequest(current, response);
+    if (request) refused.push(request);
+  });
+  console.log(`${role} pass (desktop dark):`);
+  try {
+    await login(page, email, password);
+  } catch {
+    await context.close();
+    results.push({ role, name: "sign-in", shot: null, url: null, notRun: "role sign-in not available" });
+    console.log(`  - ${role}: NOT RUN (role sign-in not available)`);
+    return;
+  }
+  for (const [name, url] of pageList) {
+    if (!url) {
+      results.push({ role, name, shot: null, url: null, notRun: "missing record id" });
+      console.log(`  - ${name}: NOT RUN (missing record id)`);
+      continue;
+    }
+    const pagePath = url.split(/[?#]/)[0];
+    current = name;
+    try {
+      await page.goto(`${BASE}${url}`);
+      await settle(page);
+      const accessDenied = (await page.getByRole("heading", { name: "Access denied" }).count()) > 0;
+      results.push({ role, name, shot: null, url: pagePath, accessDenied, refused: refused.splice(0) });
+      console.log(`  ✓ ${name}${accessDenied ? " (access denied)" : ""}`);
+    } catch (e) {
+      results.push({ role, name, shot: null, url: pagePath, error: String(e).slice(0, 200), refused: refused.splice(0) });
+      console.log(`  ✗ ${name}: ${e}`);
+    }
+  }
+  await context.close();
 }
 
 const browser = await chromium.launch();
@@ -398,6 +486,8 @@ for (const [name, url] of [
   await capture(tpage, dTab, name, { runAxe: true });
 }
 await tctx.close();
+
+for (const user of ROLE_USERS) await rolePass(browser, user, pages);
 await browser.close();
 
 // ------------------------------------------------------------------- results
@@ -411,17 +501,28 @@ let checkerFailures = 0;
 let captureFailures = 0;
 let captured = 0;
 let notRunPages = 0;
+let rolePages = 0;
+const rolesNotRun = [];
+const refused = [];
 const lines = [];
 for (const p of results) {
-  const label = (p.shot || (p.viewport ? `${p.viewport}/${p.name}` : p.name) || "?").padEnd(52);
+  const where = p.role || p.viewport;
+  const label = (p.shot || (where ? `${where}/${p.name}` : p.name) || "?").padEnd(52);
+  for (const r of p.refused || []) refused.push(`${p.role.padEnd(9)} ${r.page.padEnd(32)} ${r.method} ${r.path} ${r.status}`);
   if (p.notRun) {
-    notRunPages += 1;
+    if (p.notRun === "role sign-in not available") rolesNotRun.push(p.role);
+    else notRunPages += 1;
     lines.push(`${label} NOT RUN (${p.notRun})`);
     continue;
   }
   if (p.error) {
     captureFailures += 1;
     lines.push(`${label} CAPTURE FAILED: ${p.error}`);
+    continue;
+  }
+  if (p.role) {
+    rolePages += 1;
+    lines.push(`${label} ${p.accessDenied ? "access denied" : "opened"} refused=${(p.refused || []).length}`);
     continue;
   }
   captured += 1;
@@ -445,10 +546,12 @@ const passed =
   serious === 0 &&
   unexpectedErrors === 0 &&
   checkerFailures === 0 &&
-  captureFailures === 0;
+  captureFailures === 0 &&
+  refused.length === 0;
 const summary = [
   ...lines,
   "",
+  ...(refused.length ? ["REFUSED REQUESTS (role, page, method, path, status):", ...refused, ""] : []),
   `TOTAL pages captured:       ${captured}`,
   `TOTAL axe critical nodes:   ${criticals}`,
   `TOTAL axe serious nodes:    ${serious}`,
@@ -456,6 +559,9 @@ const summary = [
   `TOTAL checker failures:     ${checkerFailures}`,
   `TOTAL capture failures:     ${captureFailures}`,
   `NOT RUN (missing record id): ${notRunPages}`,
+  `TOTAL role pages checked:   ${rolePages}`,
+  `TOTAL refused requests:     ${refused.length}`,
+  `NOT RUN (role sign-in not available): ${rolesNotRun.join(", ") || "none"}`,
   "",
   `GATE: ${passed ? "PASS" : "FAIL"}`,
 ].join("\n");

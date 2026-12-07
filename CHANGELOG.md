@@ -111,6 +111,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open them, and its summary counts stored secrets instead of connectors
   and chat channels. The Advanced Auth Guide gives the steps, and what a
   server still running on the old key does meanwhile.
+- The design audit (`scripts/design_audit.mjs`) now also signs in as an
+  Operator and a Viewer and opens the administrator's dashboard pages as
+  each, at one desktop viewport. Every request the app answers with 401 or
+  403 while a role's page loads is listed by role, page, method, path
+  (without its query string) and status, and fails the audit; a page the
+  role guard keeps from the role is listed as access denied. The demo
+  seed's operator and viewer sign in by default;
+  `OPSMENDER_OPERATOR_EMAIL`, `OPSMENDER_OPERATOR_PASSWORD`,
+  `OPSMENDER_VIEWER_EMAIL` and `OPSMENDER_VIEWER_PASSWORD` name others. A
+  role that cannot sign in is listed as NOT RUN and does not fail the
+  audit. The administrator's pass is unchanged.
 
 ### Changed
 

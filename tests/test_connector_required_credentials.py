@@ -12,10 +12,14 @@ connector saved before this can still be renamed, enabled and disabled.
 
 from __future__ import annotations
 
+import uuid
+
+import httpx
 import pytest
 
 import backend.integrations  # noqa: F401  (registers every adapter)
 from backend.db.repos import IntegrationConnectorRepo
+from backend.integrations.atlassian import _CLOUD_EMAIL_NEEDED, ConfluenceAdapter
 from tests.test_api import TEST_ORG_ID, app, auth_headers, client  # noqa: F401
 
 TOKEN = "fixture-token"
@@ -38,6 +42,13 @@ async def _count(client, auth_headers) -> int:
     response = await client.get("/integrations", headers=auth_headers)
     assert response.status_code == 200, response.text
     return response.json()["total"]
+
+
+async def _row(app, connector_id: str):
+    async with app.state.session_factory() as db:
+        return await IntegrationConnectorRepo.get_by_id(
+            db, TEST_ORG_ID, uuid.UUID(connector_id)
+        )
 
 
 async def _legacy(app, **row) -> str:
@@ -146,10 +157,10 @@ async def test_an_older_row_without_its_credential_can_be_renamed_and_disabled(
         "config": {},
         "is_enabled": True,
     }
-    for change in (
-        {"name": "Old GitHub renamed"},
-        {"is_enabled": False},
-        {"is_enabled": True},
+    for change, expected in (
+        ({"name": "Old GitHub renamed"}, ("Old GitHub renamed", True)),
+        ({"is_enabled": False}, ("Old GitHub", False)),
+        ({"is_enabled": True}, ("Old GitHub", True)),
     ):
         response = await client.put(
             f"/integrations/{connector_id}",
@@ -157,15 +168,19 @@ async def test_an_older_row_without_its_credential_can_be_renamed_and_disabled(
             json={**body, **change},
         )
         assert response.status_code == 200, (change, response.text)
-    renamed = await client.get("/integrations", headers=auth_headers)
-    assert [item["name"] for item in renamed.json()["items"]] == ["Old GitHub"]
-    assert renamed.json()["items"][0]["has_auth"] is False
+        row = await _row(app, connector_id)
+        assert (row.name, row.is_enabled) == expected, change
+        assert row.auth_encrypted is None
 
 
 @pytest.mark.parametrize(
     "change, missing",
     [
         ({"auth_type": "app"}, "GitHub needs these credentials: App ID, "),
+        (
+            {"kind": "gitea", "base_url": "https://gitea.example.test"},
+            "Gitea needs these credentials: Token.",
+        ),
         (
             {
                 "kind": "jenkins",
@@ -175,7 +190,7 @@ async def test_an_older_row_without_its_credential_can_be_renamed_and_disabled(
             "Jenkins needs these credentials: Username, Password.",
         ),
     ],
-    ids=["sign-in-method", "kind"],
+    ids=["sign-in-method", "kind", "kind-and-sign-in-method"],
 )
 async def test_a_new_sign_in_method_needs_its_credentials(
     app, client, auth_headers, change, missing
@@ -227,3 +242,55 @@ async def test_a_new_sign_in_method_cannot_clear_its_credentials(
     )
     assert switched.status_code == 200, switched.text
     assert switched.json()["has_auth"] is False
+
+
+def _confluence(base_url: str, edition: str) -> dict:
+    return {
+        "kind": "confluence",
+        "name": f"Wiki {edition}",
+        "base_url": base_url,
+        "auth_type": "pat",
+        "auth": {"api_token": TOKEN},
+        "config": {"edition": edition},
+    }
+
+
+async def test_a_confluence_data_center_token_needs_no_email(client, auth_headers):
+    """A Server or Data Center token is sent alone as a bearer token, as
+    Jira's is, so the email is not a required credential."""
+    response = await client.post(
+        "/integrations",
+        headers=auth_headers,
+        json=_confluence("https://wiki.example.test", "data_center"),
+    )
+    assert response.status_code == 201, response.text
+
+
+async def test_a_confluence_cloud_token_without_email_is_refused_at_its_first_call(
+    app, client, auth_headers
+):
+    """Saved, as Jira's is; Test and every call then refuse it with the
+    reason before anything is sent (M1-140)."""
+    response = await client.post(
+        "/integrations",
+        headers=auth_headers,
+        json=_confluence("https://opsmender.atlassian.net/wiki", "cloud"),
+    )
+    assert response.status_code == 201, response.text
+    row = await _row(app, response.json()["id"])
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"accountId": "1"})
+
+    adapter = ConfluenceAdapter(
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+    )
+    result = await adapter.safe_invoke(
+        "test_connection", row, IntegrationConnectorRepo.decrypt_auth(row)
+    )
+    assert (result.ok, result.error) == (False, _CLOUD_EMAIL_NEEDED)
+    assert sent == []

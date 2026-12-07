@@ -125,7 +125,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credentials the connector will hold after it. Renaming, enabling or
   disabling a connector saved without one still works. An update that
   keeps the sign-in method is not checked, so clearing a required
-  credential there is still saved.
+  credential there is still saved. Only the names the sign-in method lists
+  count: a credential sent under another name an adapter also reads (an
+  `access_token` for a token, a `token` for an API key, a Kubernetes token
+  under the Custom headers method, a GitHub App's cached installation
+  token alone) is refused; send it under the listed name or choose the
+  sign-in method that lists it. Confluence's account email is no longer
+  required for a token, as Jira's is not: a Server or Data Center token
+  needs none, and the form no longer asks for it on Cloud, where Test and
+  every call still refuse a token without it, with the reason.
 - The example plan the plan prompt shows names no tool. It was one action
   of a cluster's tools, `get_pods` with a `namespace`, whatever tools the
   session had, so a session whose tools come from a compute, storage or

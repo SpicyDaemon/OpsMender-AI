@@ -100,8 +100,10 @@ infrastructure connectors at **Admin → Integrations**.
   sign-in method) is refused the same way when it is empty, an empty JSON
   object included: on a new connector, and on an update that changes the
   kind or the sign-in method, judged on the credentials the connector will
-  hold. The message names the credentials, never a value. A connector
-  saved without one can still be renamed, enabled or disabled.
+  hold. The message names the credentials, never a value. Only the names
+  the sign-in method lists count, so an API client sends a token under
+  the method's own name. A connector saved without one can still be
+  renamed, enabled or disabled.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
   status, timestamp, and the last error. The probe is a read that needs the
   credential, and it passes only on the provider's own JSON answer: a

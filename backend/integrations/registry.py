@@ -319,7 +319,22 @@ _AUTH_FIELDS: dict[str, dict[str, tuple[IntegrationFieldSpec, ...]]] = {
         ),
     },
     "confluence": {
-        "pat": (EMAIL, API_TOKEN),
+        "pat": (
+            # A Server or Data Center token is sent alone, as for Jira; the
+            # adapter refuses a Cloud site's token without it (M1-198).
+            _credential(
+                "email",
+                "Email",
+                kind="text",
+                required=False,
+                helper=(
+                    "Required for Confluence Cloud: the account the API token "
+                    "belongs to. Leave blank only for a Server or Data Center "
+                    "personal access token."
+                ),
+            ),
+            API_TOKEN,
+        ),
         "oauth": (ACCESS_TOKEN,),
         "basic": (USERNAME, PASSWORD),
     },

@@ -1264,7 +1264,16 @@ def _cluster(owners, uid="uid-1", config=None):
     return adapter, connector, state, deletes
 
 
-REPLICA = [{"kind": "ReplicaSet", "name": "ratings-7d9", "controller": True}]
+# As the API server writes it: a built-in owner matches in its own API
+# group only (M1-202).
+REPLICA = [
+    {
+        "apiVersion": "apps/v1",
+        "kind": "ReplicaSet",
+        "name": "ratings-7d9",
+        "controller": True,
+    }
+]
 
 
 @pytest.mark.parametrize("recreated", [False, True])

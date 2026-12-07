@@ -148,9 +148,9 @@ async def test_action_path_arguments_are_confined(kind, action):
         baseline["parent_page_id"] = "123"
     if kind == "notion" and action == "append_doc":
         baseline["markdown"] = "Fixture text"
-    # Without a ref the file read first reads the default branch (M1-192),
-    # which would hide the file path from this sweep.
-    if kind == "bitbucket" and action == "get_file":
+    # Without a ref the file read first reads the default branch (M1-192,
+    # M1-202), which would hide the file path from this sweep.
+    if kind in {"bitbucket", "azure_devops"} and action == "get_file":
         baseline["ref"] = "main"
     result, original = await _invoke(kind, action, baseline, config=config)
     assert original, result.error

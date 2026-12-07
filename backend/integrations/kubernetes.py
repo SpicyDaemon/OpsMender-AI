@@ -57,9 +57,19 @@ def _object_name(value: Any, name: str) -> str:
 
 # Controllers that create a new pod when one of theirs is deleted. A Job's
 # pod (a finished Job makes no new one), a bare pod or a pod of another kind
-# of owner is not replaced (M1-152).
+# of owner is not replaced (M1-152). Each in its own API group, so an
+# operator's kind of the same name in another group is not taken for it
+# (M1-202): ``apps``, and ``extensions`` where ReplicaSet and DaemonSet were
+# served before; a leading ``/`` names the core group (``apiVersion: v1``).
 _REPLACING_CONTROLLERS = frozenset(
-    {"ReplicaSet", "StatefulSet", "DaemonSet", "ReplicationController"}
+    {
+        "apps/ReplicaSet",
+        "apps/StatefulSet",
+        "apps/DaemonSet",
+        "extensions/ReplicaSet",
+        "extensions/DaemonSet",
+        "/ReplicationController",
+    }
 )
 
 
@@ -548,7 +558,7 @@ class KubernetesAdapter(IntegrationAdapter):
             return IntegrationResult.failure(
                 f"The pod '{pod}' is owned by the {kind} "
                 f"'{controller.get('name')}', and OpsMender does not know "
-                f"whether a {kind} replaces a deleted pod. If it does, an admin "
+                f"whether a {named} replaces a deleted pod. If it does, an admin "
                 f"can add {named} to the connector's Owners that replace their "
                 "pods."
             )

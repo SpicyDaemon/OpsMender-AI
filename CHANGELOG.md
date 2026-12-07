@@ -146,6 +146,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Azure DevOps `get_file` without a ref now reads the repository's
+  default branch, as Bitbucket's does, instead of a branch named `main`:
+  it reads the repository first and takes the branch its `defaultBranch`
+  names. An empty repository names none, so the read fails asking for the
+  ref; a ref given is read as before, with no other request. The
+  Kubernetes `delete_pod` now takes a pod's owner for Kubernetes' own
+  ReplicaSet, StatefulSet, DaemonSet or ReplicationController only when
+  the owner's `apiVersion` names that kind's own API group (`apps`, or
+  `extensions` where ReplicaSet and DaemonSet were served before it; the
+  core group `v1` for a ReplicationController), so an operator's kind of
+  the same name in another group, such as `apps.kruise.io/StatefulSet`, is
+  refused like any other owner kind OpsMender does not know, and the
+  refusal names it with its group.
+
+  Breaking: Azure DevOps `get_file` without a ref makes one more request
+  and fails where no default branch can be read, where it used to try
+  `main`. A pod owned by a kind named like a built-in one in another API
+  group is refused until an admin lists it under **Owners that replace
+  their pods** (`apps.kruise.io/StatefulSet`, or the bare kind for any
+  group).
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,

@@ -325,10 +325,18 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         path: str,
         project: str | None = None,
         repository: str | None = None,
-        ref: str = "main",
+        ref: str | None = None,
     ):
         project = self._project(connector, project)
         repository = self._repo(connector, repository)
+        if ref is None or not str(ref).strip():
+            # Without a ref, the repository's own default branch, not a
+            # guessed "main", as for Bitbucket (M1-192, M1-202).
+            ref, failure = await self._default_branch(
+                connector, auth, project, repository
+            )
+            if failure:
+                return failure
         response, failure = await self._request(
             connector,
             auth,
@@ -351,6 +359,23 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         return IntegrationResult.success(
             file={"path": path, "ref": ref, "content": content}
         )
+
+    async def _default_branch(self, connector, auth, project, repository):
+        """The repository's default branch, as the branch name the items
+        read takes: the repository's ``defaultBranch`` is a full ref name
+        (``refs/heads/trunk``). An empty repository names none."""
+        found = await self.get_repository(connector, auth, project, repository)
+        if not found.ok:
+            return None, found
+        body = found.data.get("repository")
+        branch = body.get("defaultBranch") if isinstance(body, dict) else None
+        name = str(branch or "").strip().removeprefix("refs/heads/")
+        if not name:
+            return None, IntegrationResult.failure(
+                f"Azure DevOps did not name a default branch for "
+                f"{project}/{repository}; give the ref to read."
+            )
+        return name, None
 
     async def list_pull_requests(
         self,

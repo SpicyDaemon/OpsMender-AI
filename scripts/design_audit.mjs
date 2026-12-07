@@ -32,12 +32,15 @@
 //   exit 1  →  anything above found (details in .design-audit/results.json)
 // A page that needs a record the environment doesn't have is listed as NOT
 // RUN; it doesn't fail the gate, but it isn't counted as checked either. A
-// role whose sign-in is refused (no such user, wrong password) is NOT RUN in
-// the same sense. A role failure fails the gate: a role that signed in but
-// is not the expected role, must change its password or set up MFA, or is
-// asked for an MFA code; and a role page that ends anywhere but its own path
-// (or where the administrator's desktop pass ended for that page), for
-// example on /login after the session ended half way.
+// role whose sign-in is answered 401 (no such user, wrong password) is NOT
+// RUN in the same sense. A role failure fails the gate: any other sign-in
+// that does not reach the dashboard (a 5xx, a 429, no answer, a timeout); a
+// role that signed in but is not the expected role, must change its
+// password or set up MFA, or is asked for an MFA code; a read of the
+// signed-in user that fails or takes over 10 s; and a role page that ends
+// anywhere but its own path (or where the administrator's desktop pass
+// ended for that page, unless that is a sign-in page), for example on
+// /login after the session ended half way.
 //
 // Setup (one-time):   cd frontend && npm install    (playwright + axe-core are frontend devDeps)
 // Run (full):         node scripts/design_audit.mjs
@@ -104,6 +107,8 @@ const ROLE_USERS = [
     password: process.env.OPSMENDER_VIEWER_PASSWORD || "sam123",
   },
 ];
+// How long a role pass waits for its read of the signed-in user.
+const ME_TIMEOUT_MS = 10000;
 // Pages only the role passes open, after the administrator's list: a page
 // the route table in frontend/components/Sidebar.tsx gates that the list
 // misses, and the Paging Notifications sub-tabs, opened by their button.
@@ -259,15 +264,18 @@ function adminLandings(list) {
 // viewport, without screenshots or axe. The page's own role guard decides
 // what the role sees; a page it keeps from the role is listed as access
 // denied, and must not make a refused request on the way either. Requests
-// made while signing in are not recorded. A role whose sign-in is refused is
-// NOT RUN; a role that signs in as anything but itself, ready to use the
-// dashboard, is a role failure, and so is a page that ends elsewhere than
-// its own path or where the administrator's pass ended for it.
+// made while signing in are not recorded. A role whose sign-in is answered
+// 401 (credentials this environment does not have) is NOT RUN; any other
+// sign-in that does not reach the dashboard (an error, a 429, no answer) is
+// a role failure, as is a role that signs in as anything but itself, ready
+// to use the dashboard, and a page that ends elsewhere than its own path or
+// where the administrator's pass ended for it (never a sign-in page).
 async function rolePass(browser, { role, email, password }, pageList, landings = new Map()) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
   const page = await context.newPage();
   let current = null;
   let apiBase = BASE;
+  let signInStatus = null;
   const appKeys = new Set([appKey(BASE)]);
   const refused = [];
   const record = (answer) => {
@@ -282,6 +290,7 @@ async function rolePass(browser, { role, email, password }, pageList, landings =
     if (!current && answer.method === "POST" && sent.pathname.endsWith("/auth/login")) {
       apiBase = sent.origin + sent.pathname.slice(0, -"/auth/login".length);
       appKeys.add(appKey(apiBase));
+      signInStatus = answer.status;
     }
     record(answer);
   });
@@ -299,25 +308,36 @@ async function rolePass(browser, { role, email, password }, pageList, landings =
   console.log(`${role} pass (desktop dark):`);
   try {
     await login(page, email, password);
-  } catch {
+  } catch (e) {
     const state = SIGN_IN_STATES[new URL(page.url()).pathname];
     if (state && state !== SIGN_IN_STATES["/login"]) return roleFailure(state);
+    if (signInStatus !== 401) {
+      const cause = String(e).split("\n")[0].slice(0, 120);
+      return roleFailure(
+        signInStatus === null
+          ? `no answer to the sign-in: ${cause}`
+          : `sign-in answered ${signInStatus} and did not reach the dashboard: ${cause}`,
+      );
+    }
     await context.close();
     results.push({ role, name: "sign-in", shot: null, url: null, notRun: "role sign-in not available" });
     console.log(`  - ${role}: NOT RUN (role sign-in not available)`);
     return;
   }
-  const me = await page.evaluate(async (url) => {
-    try {
-      const headers = { Authorization: `Bearer ${localStorage.getItem("opsmender_token")}` };
-      const res = await fetch(url, { headers });
-      return { status: res.status, user: res.ok ? await res.json() : null };
-    } catch {
-      return { status: 0, user: null };
-    }
-  }, `${apiBase}/auth/me`);
+  const me = await page.evaluate(
+    async ({ url, ms }) => {
+      try {
+        const headers = { Authorization: `Bearer ${localStorage.getItem("opsmender_token")}` };
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(ms) });
+        return { status: res.status, user: res.ok ? await res.json() : null };
+      } catch (e) {
+        return { status: 0, error: String(e).slice(0, 120), user: null };
+      }
+    },
+    { url: `${apiBase}/auth/me`, ms: ME_TIMEOUT_MS },
+  );
   const user = me.user;
-  if (!user) return roleFailure(`could not read the signed-in user, status ${me.status}`);
+  if (!user) return roleFailure(`could not read the signed-in user, ${me.error || `status ${me.status}`}`);
   if (user.role !== role) return roleFailure(`signed in as ${user.role}`);
   if (user.must_change_password) return roleFailure(SIGN_IN_STATES["/password-change-required"]);
   if (user.mfa_enrollment_required) return roleFailure(SIGN_IN_STATES["/mfa-setup"]);
@@ -333,7 +353,8 @@ async function rolePass(browser, { role, email, password }, pageList, landings =
       await page.goto(`${BASE}${url}`);
       await settle(page);
       const at = new URL(page.url()).pathname;
-      if (at !== pagePath && at !== landings.get(name)) {
+      const landedLikeAdmin = at === landings.get(name) && !SIGN_IN_STATES[at];
+      if (at !== pagePath && !landedLikeAdmin) {
         const notReached = `ended on ${at}${SIGN_IN_STATES[at] ? `: ${SIGN_IN_STATES[at]}` : ""}`;
         results.push({ role, name, shot: null, url: pagePath, notReached, refused: refused.splice(0) });
         console.log(`  ✗ ${name}: NOT REACHED (${notReached})`);

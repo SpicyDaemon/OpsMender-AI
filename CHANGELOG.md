@@ -123,15 +123,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and 5xx answers, a WebSocket closed after it opened, or an answer that
   comes after the page has settled (about 9 s). A page the role guard
   keeps from the role is listed as access denied. The audit fails when a
-  role signs in as another role, must change its password, must set up
-  MFA or is asked for an MFA code, and when a role's page ends anywhere
-  but its own address (for example on the sign-in page after the session
-  ended), unless the administrator's pass ended there too. The demo seed's
-  operator and viewer sign in by default; `OPSMENDER_OPERATOR_EMAIL`,
-  `OPSMENDER_OPERATOR_PASSWORD`, `OPSMENDER_VIEWER_EMAIL` and
-  `OPSMENDER_VIEWER_PASSWORD` name others. A role whose sign-in is refused
-  is listed as NOT RUN and does not fail the audit. The administrator's
-  pass is unchanged.
+  role's sign-in errors, is throttled or gets no answer, when a role signs
+  in as another role, must change its password, must set up MFA or is
+  asked for an MFA code, when reading the signed-in user fails or takes
+  over 10 s, and when a role's page ends anywhere but its own address (for
+  example on the sign-in page after the session ended), unless the
+  administrator's pass ended there too and it is not a sign-in page. The
+  demo seed's operator and viewer sign in by default;
+  `OPSMENDER_OPERATOR_EMAIL`, `OPSMENDER_OPERATOR_PASSWORD`,
+  `OPSMENDER_VIEWER_EMAIL` and `OPSMENDER_VIEWER_PASSWORD` name others. A
+  role whose sign-in is answered 401 (no such user, wrong password) is
+  listed as NOT RUN and does not fail the audit. The administrator's pass
+  is unchanged.
 
 ### Changed
 

@@ -109,6 +109,8 @@ test("a page without its record is listed as NOT RUN and does not fail a clean r
 // `answers` maps a page path (or "path#Tab" for a tab's button) to the
 // [method, address, status] answers its load gets; a relative address goes
 // to the API, and the method WEBSOCKET is a handshake answered with status.
+// `signIn` is "ok", the sign-in POST's status when it does not reach the
+// dashboard (401, 429, 500), "silent" for no answer, or the page it ends on.
 const roleCode =
   source.slice(source.indexOf("async function settle("), source.indexOf("async function capture(")) +
   source.slice(source.indexOf("async function login("), source.indexOf("const browser = await chromium.launch();"));
@@ -120,6 +122,8 @@ function standIn({
   signIn = "ok",
   me = { role: "operator" },
   meStatus = 200,
+  meHangs = false,
+  missingTabs = false,
   answers = {},
   redirects = {},
   denied = [],
@@ -163,23 +167,28 @@ function standIn({
     },
     async fill() {},
     async click() {
-      emit("POST", "/auth/login", signIn === "refused" ? 401 : 200);
-      at = signIn === "ok" ? "/dashboard" : signIn === "refused" ? "/login" : signIn;
+      if (typeof signIn === "number") emit("POST", "/auth/login", signIn);
+      else if (signIn !== "silent") emit("POST", "/auth/login", 200);
+      at = signIn === "ok" ? "/dashboard" : typeof signIn === "string" && signIn.startsWith("/") ? signIn : "/login";
     },
     async waitForURL() {
       if (signIn !== "ok") throw new Error("TimeoutError: page.waitForURL");
     },
     async waitForLoadState() {},
     async waitForTimeout() {},
-    async evaluate(_fn, url) {
+    // The audit's own function runs, on a stand-in fetch.
+    evaluate: (fn, arg) => fn(arg),
+    fetch: async (url, { signal }) => {
       seen.meUrl = url;
-      return { status: meStatus, user: meStatus === 200 ? me : null };
+      if (meHangs) return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+      return { status: meStatus, ok: meStatus === 200, json: async () => me };
     },
     getByRole(role, { name }) {
       const found = {
         count: async () => (role === "heading" && name === "Access denied" && denied.includes(at) ? 1 : 0),
         first: () => found,
         click: async () => {
+          if (missingTabs) throw new Error(`TimeoutError: locator.click: no button ${name}`);
           seen.clicks.push(`${at}#${name}`);
           answer(`${at}#${name}`);
         },
@@ -192,16 +201,20 @@ function standIn({
       return { newPage: async () => page, close: async () => {} };
     },
   };
-  return { browser, seen, base };
+  return { browser, seen, base, page };
 }
 
 async function rolePassResults(options, pages, { role = "operator", landings = [] } = {}) {
-  const { browser, seen, base } = standIn(options);
+  const { browser, seen, base, page } = standIn(options);
   const context = vm.createContext({
     BASE: base,
     EMAIL: "admin",
     PASSWORD: "controlled",
+    ME_TIMEOUT_MS: 20,
     URL,
+    AbortSignal,
+    fetch: page.fetch,
+    localStorage: { getItem: () => "controlled-token" },
     Map,
     Set,
     results: [],
@@ -272,6 +285,7 @@ test("400, 402, 404, 5xx, other origins and the signed-out sign-in are not refus
           ["GET", "/sla-summary", 500],
           ["WEBSOCKET", "/notifications/stream", 404],
           ["GET", "https://elsewhere.example.test/avatar.png", 403],
+          ["GET", "http://elsewhere.example.test/same-scheme-and-port", 403],
           ["GET", "http://audit.example.test:9999/other-app", 403],
         ],
       },
@@ -309,6 +323,25 @@ test("the app is the base URL on any loopback name and the API the sign-in went 
   );
 });
 
+test("a sign-in sent elsewhere after the role signed in does not make that address the app", async () => {
+  const { results } = await rolePassResults(
+    {
+      answers: {
+        "/dashboard": [["POST", "http://elsewhere.example.test/auth/login", 200]],
+        "/dashboard/incidents": [["GET", "http://elsewhere.example.test/data", 403]],
+      },
+    },
+    [
+      ["01-dashboard", "/dashboard"],
+      ["02-incidents", "/dashboard/incidents"],
+    ],
+  );
+  assert.deepEqual(
+    results.map((r) => r.refused),
+    [[], []],
+  );
+});
+
 test("a page the guard keeps from the role is listed as access denied and passes without a refused request", async () => {
   const { results } = await rolePassResults({ denied: ["/dashboard/config"] }, [
     ["35-config", "/dashboard/config"],
@@ -340,8 +373,18 @@ test("a tab page opens its tab and records what the tab is refused; a denied pag
   assert.equal(deniedRun.results[0].accessDenied, true);
 });
 
-test("a role whose sign-in is refused is NOT RUN, its 401 is not a refused request, and a clean run passes", async () => {
-  const { results, seen } = await rolePassResults({ signIn: "refused" }, [["01-dashboard", "/dashboard"]]);
+test("a tab page whose tab button is missing fails the gate", async () => {
+  const { results } = await rolePassResults({ missingTabs: true }, [
+    ["39-paging-routing-summary", "/dashboard/paging/notifications", "Routing Summary"],
+  ]);
+  assert.match(results[0].error, /no button Routing Summary/);
+  const { exitCode, summary } = await gateWith(results);
+  assert.equal(exitCode, 1);
+  assert.match(summary, /operator\/39-paging-routing-summary +CAPTURE FAILED/);
+});
+
+test("a role whose sign-in is answered 401 is NOT RUN, its 401 is not a refused request, and a clean run passes", async () => {
+  const { results, seen } = await rolePassResults({ signIn: 401 }, [["01-dashboard", "/dashboard"]]);
   assert.deepEqual(results, [
     { role: "operator", name: "sign-in", shot: null, url: null, notRun: "role sign-in not available" },
   ]);
@@ -360,6 +403,22 @@ for (const [state, options, expected] of [
   ["must set up MFA", { me: { role: "operator", mfa_enrollment_required: true } }, "must set up MFA"],
   ["signs in as another role", { me: { role: "admin" } }, "signed in as admin"],
   ["cannot read its signed-in user", { meStatus: 401 }, "could not read the signed-in user, status 401"],
+  [
+    "gets no answer when it reads its signed-in user",
+    { meHangs: true },
+    "could not read the signed-in user, TimeoutError: The operation was aborted due to timeout",
+  ],
+  [
+    "gets a server error at sign-in",
+    { signIn: 500 },
+    "sign-in answered 500 and did not reach the dashboard: Error: TimeoutError: page.waitForURL",
+  ],
+  [
+    "is throttled at sign-in",
+    { signIn: 429 },
+    "sign-in answered 429 and did not reach the dashboard: Error: TimeoutError: page.waitForURL",
+  ],
+  ["gets no answer at sign-in", { signIn: "silent" }, "no answer to the sign-in: Error: TimeoutError: page.waitForURL"],
 ]) {
   test(`a role that ${state} is a role failure that fails the gate, with no page counted as checked`, async () => {
     const { results, seen } = await rolePassResults(options, [["01-dashboard", "/dashboard"]]);
@@ -419,6 +478,18 @@ test("a redirect is a role failure unless the administrator's pass ended there t
   const likeAdmin = await rolePassResults(options, pages, { landings: [["20-paging", "/dashboard/paging/services"]] });
   assert.equal(likeAdmin.results[0].notReached, undefined);
   assert.equal((await gateWith(likeAdmin.results)).exitCode, 0);
+  const elsewhere = await rolePassResults(options, pages, { landings: [["20-paging", "/dashboard/paging/teams"]] });
+  assert.equal(elsewhere.results[0].notReached, "ended on /dashboard/paging/services");
+});
+
+test("a sign-in page is never accepted as where a page landed, even if the administrator ended there", async () => {
+  const { results } = await rolePassResults(
+    { redirects: { "/dashboard/incidents": "/login" } },
+    [["02-incidents", "/dashboard/incidents"]],
+    { landings: [["02-incidents", "/login"]] },
+  );
+  assert.equal(results[0].notReached, "ended on /login: signed out");
+  assert.equal((await gateWith(results)).exitCode, 1);
 });
 
 test("a role page that cannot be opened fails the gate and keeps what it was refused", async () => {
@@ -456,7 +527,10 @@ test("both roles run over the administrator's pages and the role-only pages", as
     Map,
     browser: {},
     pages: [["01-dashboard", "/dashboard"]],
-    results: [{ name: "01-dashboard", shot: "shots/desktop-dark/01-dashboard.png", url: "http://audit.example.test/dashboard" }],
+    results: [
+      { name: "01-dashboard", shot: "shots/desktop-dark/01-dashboard.png", url: "http://audit.example.test/dashboard" },
+      { name: "01-dashboard", shot: "shots/mobile-dark/01-dashboard.png", url: "http://audit.example.test/elsewhere" },
+    ],
     rolePass: async (_browser, user, pageList, landed) => calls.push({ role: user.role, pageList, landed }),
   });
   await vm.runInContext(`(async () => {\n${code}\n})()`, context);
@@ -491,11 +565,23 @@ test("every route the dashboard's role table gates has a role page", () => {
     return sidebar.slice(start, end);
   };
   const lookup = part("export function requiredRolesForPath(", "export function buildNavGroups(");
-  assert.match(lookup, /\.\.\.buildNavGroups\(\)\.flatMap\(\(g\) => g\.items\),\s*\.\.\.ROUTES_OUTSIDE_NAV,/);
+  const sources = lookup.slice(lookup.indexOf("= ["), lookup.indexOf("];"));
+  assert.deepEqual(
+    [...sources.matchAll(/\.\.\.\s*([\w.]+)/g)].map((m) => m[1]),
+    ["buildNavGroups", "ROUTES_OUTSIDE_NAV"],
+    "requiredRolesForPath reads another table",
+  );
   const table =
     part("export function buildNavGroups(", "export function applyApprovalsBadge(") +
     part("const ROUTES_OUTSIDE_NAV", "export function requiredRolesForPath(");
-  const routes = [...table.matchAll(/href: "([^"]+)"/g)].map((m) => m[1]);
+  // Only string literal hrefs and written-out items can be read here.
+  const hrefs = [...table.matchAll(/\bhref\s*:\s*(\S)/g)].map((m) => m[1]);
+  assert.ok(
+    hrefs.every((q) => q === '"' || q === "'" || q === "`"),
+    "an href that is not a string literal",
+  );
+  assert.doesNotMatch(table.slice(table.indexOf("return [")), /\.\.\./, "nav items built by a spread");
+  const routes = [...table.matchAll(/\bhref\s*:\s*(["'`])([^"'`]+)\1/g)].map((m) => m[2]);
   assert.ok(routes.length >= 15 && routes.every((r) => r.startsWith("/dashboard")), "route table not read");
 
   const lists =

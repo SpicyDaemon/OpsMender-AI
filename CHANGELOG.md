@@ -190,7 +190,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   since no code was checked; wrong codes still count toward the sign-in
   lockout as before. Recovery codes, which the key does not protect,
   still work. Confirming a setup whose pending secret cannot be read
-  answers 409 and asks to start the setup again. The server log names
+  answers 409 and asks to start the setup again, and the MFA settings
+  panel then offers a new setup instead of the old QR code. Turning MFA
+  off and enrolling again takes two unused recovery codes; a user with
+  fewer needs the old key back or a rotation. The server log names
   the user, the cause and the way out (`opsmender doctor`, then
   `opsmender rotate-secrets`), never the secret.
 - A connector's health now follows its real calls, not only its **Test**. A

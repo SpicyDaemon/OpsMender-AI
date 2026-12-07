@@ -196,3 +196,28 @@ async def test_confirm_asks_to_start_setup_again(
     # Starting again stores the secret under the key in force.
     _, recovery_codes = await _enable_mfa(client, auth_headers)
     assert len(recovery_codes) == 8
+
+
+async def test_a_missing_key_is_not_taken_for_an_unreadable_secret(
+    app, client, auth_headers, key_a, monkeypatch
+):
+    """Only a value the key does not open gets the refusal. A server with
+    no key configured at all is a different fault, and still fails."""
+    import backend.auth.secrets as secrets
+
+    setup, _ = await _enable_mfa(client, auth_headers)
+
+    def no_key():
+        raise RuntimeError("Neither OPSMENDER_SECRET_KEY nor OPSMENDER_JWT_SECRET")
+
+    monkeypatch.setattr(secrets, "secret_keys", no_key)
+    verify = await client.post(
+        "/auth/mfa/verify",
+        json={
+            "mfa_token": await _challenge(client),
+            "totp_code": pyotp.TOTP(setup["secret"]).now(),
+        },
+    )
+    assert verify.status_code == 500
+    assert UNREADABLE not in verify.text
+    assert "access_token" not in verify.text

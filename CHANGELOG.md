@@ -83,6 +83,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token, which cannot start runs. A Statuspage update is at most 20,000
   characters, a Jira public comment 32,767 UTF-16 code units (an emoji
   counts twice) and a Terraform run message 2,000 characters.
+- `opsmender rotate-secrets --old-key-env NAME [--dry-run] [--json]`
+  re-encrypts every secret the database stores from the old secret key to
+  the current one, in one transaction: connector credentials, sealed chat
+  channel values, the OIDC client secret, MFA secrets, MCP OAuth tokens
+  and client secrets, the SMTP password and the voice auth token. `NAME`
+  is a variable holding the old key's text (the earlier
+  `OPSMENDER_SECRET_KEY`, or the earlier `OPSMENDER_JWT_SECRET` where none
+  was set); no key or stored value is ever printed. It counts per table
+  the values rewritten, already current (left as they are, so a second
+  run or a run after credentials were entered again by hand is safe) and
+  skipped (empty, or a chat channel value that is not encrypted, which it
+  does not encrypt). A value neither key opens fails the run before
+  anything is written, naming its table, row and column. It is refused
+  when the variable is not set or is empty, or holds the current key.
+  `--dry-run` reads and fails the same way and writes nothing. The
+  doctor's "Stored credentials" check now reads the same list of stored
+  secrets, so it also names SSO, MFA, MCP OAuth, email and voice rows the
+  key cannot open, and its summary counts stored secrets instead of
+  connectors and chat channels. The Advanced Auth Guide gives the steps,
+  and what a server still running on the old key does meanwhile.
 
 ### Changed
 

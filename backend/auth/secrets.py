@@ -17,24 +17,36 @@ import os
 from cryptography.fernet import Fernet, InvalidToken
 
 
-def _derive_key() -> bytes:
-    seed = os.environ.get("OPSMENDER_SECRET_KEY") or os.environ.get(
-        "OPSMENDER_JWT_SECRET"
-    )
-    if not seed:
-        # Fall back to the loaded AppConfig (which reads .env via python-dotenv).
-        try:
-            from backend.config_loader import AppConfig
+def key_for_seed(seed: str) -> bytes:
+    """The Fernet key derived from *seed*, the text of
+    ``OPSMENDER_SECRET_KEY`` (or of the JWT secret when it is not set)."""
+    return base64.urlsafe_b64encode(hashlib.sha256(seed.encode("utf-8")).digest())
 
-            seed = AppConfig.load().auth.jwt_secret
-        except Exception:
-            seed = None
+
+def current_key() -> tuple[bytes, str]:
+    """This process's key and where its seed came from: the variable's name,
+    never its value. Raises ``RuntimeError`` when no seed is configured."""
+    for name in ("OPSMENDER_SECRET_KEY", "OPSMENDER_JWT_SECRET"):
+        seed = os.environ.get(name)
+        if seed:
+            return key_for_seed(seed), name
+    # Fall back to the loaded AppConfig (which reads .env via python-dotenv).
+    try:
+        from backend.config_loader import AppConfig
+
+        seed = AppConfig.load().auth.jwt_secret
+    except Exception:
+        seed = None
     if not seed:
         raise RuntimeError(
             "Neither OPSMENDER_SECRET_KEY nor OPSMENDER_JWT_SECRET is set. "
             "Set OPSMENDER_SECRET_KEY (preferred) to enable encrypted secret storage."
         )
-    return base64.urlsafe_b64encode(hashlib.sha256(seed.encode("utf-8")).digest())
+    return key_for_seed(seed), "the configured JWT secret (OPSMENDER_JWT_SECRET)"
+
+
+def _derive_key() -> bytes:
+    return current_key()[0]
 
 
 def _fernet() -> Fernet:

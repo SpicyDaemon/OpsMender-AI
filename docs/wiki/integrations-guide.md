@@ -73,9 +73,11 @@ infrastructure connectors at **Admin → Integrations**.
   cannot decrypt is marked on the page: "Stored credentials cannot be
   read: enter them again". This happens when the key changed or another
   server saved the row. `opsmender doctor`'s "Stored credentials" check
-  names such connectors and chat channels. There is no key rotation
-  command yet: keep the key, or enter the credentials again after
-  changing it.
+  names such connectors and chat channels, and every other row holding a
+  stored secret. With the old key, `opsmender rotate-secrets` re-encrypts
+  them with the current one (see
+  [Rotating the secret key](advanced-auth-guide.md#rotating-the-secret-key));
+  without it, enter the credentials again.
 - Every kind with a base URL has an optional **CA certificate** field for a
   server whose certificate comes from a private certificate authority:
   paste the authority's PEM certificate, or the server's own certificate

@@ -713,9 +713,9 @@ class TestStoredCredentialsCheck:
 
         (readable,) = await doctor.check_stored_credentials(factory)
         assert readable.status == "ok"
-        assert readable.detail == (
-            "1 connector and 1 chat channel checked; all can be read."
-        )
+        # One connector credential and one sealed chat channel value (M1-197
+        # counts every stored secret of the rotation's inventory).
+        assert readable.detail == "2 stored secrets checked; all can be read."
 
         monkeypatch.setenv("OPSMENDER_SECRET_KEY", "doctor-key-after")
         async with factory() as db:

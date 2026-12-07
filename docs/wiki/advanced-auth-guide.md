@@ -80,8 +80,9 @@ describes.
 
 One key encrypts every secret OpsMender stores: connector credentials, sealed
 chat channel values (Slack, Teams Workflows, Google Chat, EventBridge), the OIDC
-client secret, MFA secrets, MCP OAuth tokens and client secrets, the SMTP
-password and the voice provider's auth token. It is derived from
+client secret, MFA secrets, MCP server tokens and environment values, MCP OAuth
+tokens and client secrets, the SMTP password and the voice provider's auth
+token. It is derived from
 `OPSMENDER_SECRET_KEY`, or from `OPSMENDER_JWT_SECRET` when
 `OPSMENDER_SECRET_KEY` is not set. So a deployment without
 `OPSMENDER_SECRET_KEY` changes its encryption key whenever it changes its JWT
@@ -134,9 +135,10 @@ argument and is never printed.
    refuses to rotate onto the built-in secret or the `.env.example`
    placeholder (spaces around it included), as the server refuses to start
    with them. Then come the counts
-   per table: rewritten (the old key opens it), already current (the current
-   key opens it) and skipped (empty, or a chat channel value that is not
-   encrypted).
+   per table: rewritten (the old key opens it, or an MCP server value still
+   stored as entered, which is encrypted with the current key), already
+   current (the current key opens it) and skipped (empty, or a chat channel
+   value that is not encrypted).
 6. Run it again without `--dry-run`. Everything is rewritten in one
    transaction.
 7. Start the app and run `opsmender doctor`: its **Stored credentials** check
@@ -213,6 +215,36 @@ file's key is in force. Nothing stored becomes unreadable:
 - The second try with the JWT secret's key stays for as long as
   `OPSMENDER_SECRET_KEY` comes from the env file. After the rotation nothing
   stored is under that key, but a value under it would still be read.
+
+### MCP server tokens and environment values
+
+Earlier releases stored an MCP server's token and environment values as
+entered. They are now encrypted with the same key as every other stored
+secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
+(migration `5a2e9c1d7b40`). The upgrade needs no key and changes no value:
+
+- The migration only adds the two columns. A value saved before it stays in
+  `token` or `env_vars` and is read as it is, so every MCP server keeps
+  connecting. Which column a value is in says whether it is encrypted, so a
+  token that happens to begin like an encrypted value is never mistaken for
+  one.
+- When the server starts it encrypts those values with the key it reads
+  with and empties the old columns, in one transaction. Where it cannot (no
+  key can be read, or the database refuses), it says so in its log and the
+  values keep working as they are. A rotation that meets such a value
+  encrypts it with the current key and counts it as rewritten.
+- `opsmender doctor`'s **Stored credentials** check counts values still
+  stored as entered, and names an MCP server whose values the key cannot
+  open. Such a server is left out of AI sessions, its **Test** says why, and
+  saving it asks for its token again.
+- `alembic downgrade` to the release before opens every encrypted value with
+  the key in force where it runs, as the server reads it, and puts it back
+  as entered, where an older server reads it. If that key cannot open one,
+  the downgrade stops before changing anything and names the MCP server: run
+  it with the server's configuration, or enter that value again first. A
+  value cannot be put back without its key. An older server started on the
+  upgraded database without the downgrade finds no token or environment for
+  a server saved since, and connects without them.
 
 ---
 

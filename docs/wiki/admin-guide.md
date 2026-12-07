@@ -123,8 +123,15 @@ OpsMender uses the Model Context Protocol (MCP) to interact with your infrastruc
    An MCP server's command, arguments, URL and environment values often hold
    credentials, so only admins see them. Everyone else, including an admin's
    Operator or Viewer API token, sees the server's name, transport, state and
-   the environment variable names. A local (stdio) server receives PATH, the
-   OS basics and the variables you list for it, nothing else, so name
+   the environment variable names. The token is never shown again once
+   saved. The token and the environment values are stored encrypted with
+   the server's secret key, which `opsmender rotate-secrets` rotates
+   ([Rotating the secret key](advanced-auth-guide.md#rotating-the-secret-key));
+   values saved by an earlier release are encrypted when the server starts.
+   If the key cannot open them, the server is left out of AI sessions, its
+   test says why and `opsmender doctor` names it: enter them again. A local
+   (stdio) server receives PATH, the OS basics and the variables you list
+   for it, nothing else, so name
    `KUBECONFIG`, `AWS_PROFILE` or any other variable the server needs. A
    server saved before v1.2 still receives every variable of the app until
    you save it again; the page says so next to it. A remote (SSE or HTTP)

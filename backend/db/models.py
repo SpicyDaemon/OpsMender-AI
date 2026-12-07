@@ -19,6 +19,7 @@ Maps the data model from PROMPT_CONTEXT.md to Postgres tables:
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timezone
 
@@ -41,6 +42,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from backend.auth.secrets import decrypt_secret, encrypt_secret
 
 
 def _utcnow() -> datetime:
@@ -773,8 +776,19 @@ class MCPServer(Base):
     command: Mapped[str | None] = mapped_column(String(500), nullable=True)
     args: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    token: Mapped[str | None] = mapped_column(Text, nullable=True)
-    env_vars: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # The token and the environment values (one JSON object) are encrypted
+    # with the server's secret key in the ``*_encrypted`` columns (M1-205),
+    # read and written through ``token`` and ``env_vars`` below. ``token``
+    # and ``env_vars`` in the table hold them as entered, from rows saved
+    # before that (or by an older server since): a value there is read as it
+    # is and wins, being the newer, until the server's start or a key
+    # rotation encrypts it (backend/auth/stored_secrets.py).
+    token_as_entered: Mapped[str | None] = mapped_column("token", Text, nullable=True)
+    env_vars_as_entered: Mapped[dict | None] = mapped_column(
+        "env_vars", JSON(none_as_null=True), nullable=True
+    )
+    token_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    env_vars_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     # True only for servers saved before v1.2 and not edited since: they still
     # receive the whole process environment (M1-64).
     inherit_env: Mapped[bool] = mapped_column(
@@ -790,6 +804,81 @@ class MCPServer(Base):
     )
 
     __table_args__ = (UniqueConstraint("org_id", "name", name="uq_mcp_server_name"),)
+
+    @property
+    def token(self) -> str | None:
+        """The bearer token in plain text. Raises :class:`UnreadableMCPSecret`
+        when this server's key cannot open it."""
+        if self.token_as_entered is not None:
+            return self.token_as_entered
+        return self._open(self.token_encrypted, "token") or None
+
+    @token.setter
+    def token(self, value: str | None) -> None:
+        self.token_encrypted = MCPServer.encrypt_token(value)
+        self.token_as_entered = None
+
+    @property
+    def env_vars(self) -> dict | None:
+        """The environment values in plain text, as :attr:`token` is."""
+        if self.env_vars_as_entered is not None:
+            return self.env_vars_as_entered
+        opened = self._open(self.env_vars_encrypted, "environment values")
+        return json.loads(opened) if opened else None
+
+    @env_vars.setter
+    def env_vars(self, value: dict | None) -> None:
+        self.env_vars_encrypted = MCPServer.encrypt_env(value)
+        self.env_vars_as_entered = None
+
+    @property
+    def has_token(self) -> bool:
+        """Whether a token is stored, without opening it."""
+        return bool(self.token_as_entered or self.token_encrypted)
+
+    def stored_values(self, *, token: str | None, env_vars: dict | None) -> dict:
+        """The columns to write for saving *token* and *env_vars* over this
+        row: encrypted, leaving out a value that is unchanged (encrypting it
+        again would differ, and the admin audit would record a change), and
+        clearing a column stored as entered."""
+        values: dict = {}
+        for name, value, as_entered, encrypt in (
+            ("token", token or None, self.token_as_entered, self.encrypt_token),
+            ("env_vars", env_vars, self.env_vars_as_entered, self.encrypt_env),
+        ):
+            try:
+                same = as_entered is None and getattr(self, name) == value
+            except UnreadableMCPSecret:
+                same = False
+            if same:
+                continue
+            values[f"{name}_encrypted"] = encrypt(value)
+            if as_entered is not None:
+                values[f"{name}_as_entered"] = None
+        return values
+
+    @staticmethod
+    def encrypt_token(value: str | None) -> str | None:
+        return encrypt_secret(value) if value else None
+
+    @staticmethod
+    def encrypt_env(value: dict | None) -> str | None:
+        return None if value is None else encrypt_secret(json.dumps(value))
+
+    def _open(self, stored: str | None, what: str) -> str:
+        try:
+            return decrypt_secret(stored or "")
+        except ValueError as exc:
+            them = "them" if what.endswith("s") else "it"
+            raise UnreadableMCPSecret(
+                f"The stored {what} of MCP server {self.name} cannot be read "
+                f"with this server's secret key; enter {them} again."
+            ) from exc
+
+
+class UnreadableMCPSecret(ValueError):
+    """An MCP server's stored token or environment values that this server's
+    secret key cannot open. The message names the server, never a value."""
 
 
 class MCPServerOAuthToken(Base):

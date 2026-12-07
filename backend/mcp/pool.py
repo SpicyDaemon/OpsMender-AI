@@ -21,6 +21,7 @@ Usage::
 
 from __future__ import annotations
 
+import logging
 import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Sequence
@@ -29,10 +30,13 @@ from mcp import ClientSession
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.config_loader import MCPServerConfig
-from backend.db.models import MCPServer
+from backend.db.models import MCPServer, UnreadableMCPSecret
 from backend.db.repos import MCPServerOAuthTokenRepo, MCPServerRepo
 from backend.mcp.client import connect as mcp_connect, resolve_oauth_access_token
 from backend.mcp.oauth import MCPAuthorizationRequiredError
+
+
+logger = logging.getLogger(__name__)
 
 
 class MCPPoolError(Exception):
@@ -85,7 +89,14 @@ class MCPServerPool:
         try:
             async with self._session_factory() as db:
                 rows = await MCPServerRepo.list_all(db, org_id, active_only=active_only)
-                return [_db_to_runtime(row) for row in rows]
+                servers = []
+                for row in rows:
+                    try:
+                        servers.append(_db_to_runtime(row))
+                    except UnreadableMCPSecret as exc:
+                        # Left out alone; the doctor names it too (M1-205).
+                        logger.warning("mcp: %s", exc)
+                return servers
         except Exception:
             return list(self._env_fallback)
 
@@ -192,7 +203,7 @@ class MCPServerPool:
                                 row.id,
                             )
                     return cfg, row.id
-            except MCPAuthorizationRequiredError:
+            except (MCPAuthorizationRequiredError, UnreadableMCPSecret):
                 raise
             except Exception:
                 pass  # DB unreachable - fall through to env fallback

@@ -9,11 +9,19 @@ added without being listed here.
 
 Nothing here prints, logs or raises with a stored value or a key in it: a
 row is named by its table, id, column and, in a JSON object, its field.
+
+An entry with a ``legacy`` column (an MCP server's token and environment
+values, M1-205) also has values stored as entered, saved before they were
+encrypted. They are told apart by their column, never by their text: the
+rotation encrypts them with the current key and counts them as rewritten,
+the doctor counts them, and :func:`encrypt_as_entered` encrypts them when
+the server starts.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from functools import partial
@@ -37,10 +45,21 @@ from backend.db.models import (
 )
 
 
+log = logging.getLogger(__name__)
+
+
 def _connector_auth(plaintext: bytes) -> object:
     """Read as ``IntegrationConnectorRepo.decrypt_auth`` reads it: text that
     is not JSON makes the connector page call the credentials unreadable."""
     return json.loads(plaintext.decode("utf-8"))
+
+
+def _mcp_env(plaintext: bytes) -> object:
+    """Read as ``MCPServer.env_vars`` reads it: a JSON object."""
+    env = json.loads(plaintext.decode("utf-8"))
+    if not isinstance(env, dict):
+        raise TypeError("not a JSON object")
+    return env
 
 
 # Not compared: the model attributes below build SQL on ``==``.
@@ -61,6 +80,11 @@ class EncryptedColumn:
     # TypeError means its page calls it unreadable. The rotation re-encrypts
     # the bytes as they are and does not read them.
     reader: Callable[[bytes], object] | None = None
+    # The column holding values stored as entered, before they were
+    # encrypted, and how one is encrypted (with the key in force). A value
+    # there is the newer one: it replaces what ``column`` holds.
+    legacy: str | None = None
+    encrypt: Callable[[object], str | None] | None = None
 
     @property
     def table(self) -> str:
@@ -69,6 +93,7 @@ class EncryptedColumn:
 
 _MFA_USER = (User, User.id == UserMFA.user_id)
 _MCP_SERVER = (MCPServer, MCPServer.id == MCPServerOAuthToken.mcp_server_id)
+_MCP_SETTINGS = {"label": "MCP server", "name": MCPServer.name}
 _MCP = {
     "label": "OAuth tokens of MCP server",
     "name": MCPServer.name,
@@ -98,6 +123,21 @@ ENCRYPTED_COLUMNS: tuple[EncryptedColumn, ...] = (
         name=User.email,
         join=_MFA_USER,
     ),
+    EncryptedColumn(
+        MCPServer,
+        "token_encrypted",
+        **_MCP_SETTINGS,
+        legacy="token_as_entered",
+        encrypt=MCPServer.encrypt_token,
+    ),
+    EncryptedColumn(
+        MCPServer,
+        "env_vars_encrypted",
+        **_MCP_SETTINGS,
+        reader=_mcp_env,
+        legacy="env_vars_as_entered",
+        encrypt=MCPServer.encrypt_env,
+    ),
     EncryptedColumn(MCPServerOAuthToken, "access_token_encrypted", **_MCP),
     EncryptedColumn(MCPServerOAuthToken, "refresh_token_encrypted", **_MCP),
     EncryptedColumn(MCPServerOAuthToken, "client_secret_encrypted", **_MCP),
@@ -109,6 +149,9 @@ CURRENT = "already_current"
 REWRITE = "rewritten"
 SKIPPED = "skipped"
 UNREADABLE = "unreadable"
+# Stored as entered (``EncryptedColumn.legacy``): encrypted on a rotation and
+# counted as rewritten there.
+AS_ENTERED = "as_entered"
 
 
 @dataclass(frozen=True)
@@ -175,16 +218,20 @@ async def _scan(
     *,
     lock: bool = False,
     checking: bool = False,
-) -> AsyncIterator[tuple[list[Found], object]]:
-    """For each row: what was found in the column, and its new stored value
-    when something in it must be rewritten (``None`` otherwise). The
-    doctor's scan (*checking*) also names each row and reads each value
-    a key opens as the product reads it."""
+) -> AsyncIterator[tuple[list[Found], dict[str, object] | None]]:
+    """For each row: what was found in the column, and the row's new stored
+    values by attribute when something in it must be rewritten (``None``
+    otherwise). The doctor's scan (*checking*) also names each row and
+    reads each value a key opens as the product reads it."""
     model = entry.model
     key = _primary_key(model)
     named = checking and entry.name is not None
-    stmt = select(key, getattr(model, entry.column), *([entry.name] if named else []))
-    stmt = stmt.select_from(model).order_by(key)
+    columns = [key.label("row_id"), getattr(model, entry.column).label("value")]
+    if entry.legacy is not None:
+        columns.append(getattr(model, entry.legacy).label("as_entered"))
+    if named:
+        columns.append(entry.name.label("name"))
+    stmt = select(*columns).select_from(model).order_by(key)
     if named and entry.join:
         stmt = stmt.outerjoin(*entry.join)
     if lock:
@@ -193,10 +240,17 @@ async def _scan(
         # rewrite. SQLite has no row locks: stop the server there.
         stmt = stmt.with_for_update()
     for row in (await db.execute(stmt)).all():
-        row_id, value = row[0], row[1]
-        found = partial(Found, entry, row_id, row[2] if named else None)
+        row_id, value = row.row_id, row.value
+        found = partial(Found, entry, row_id, row.name if named else None)
 
         if not entry.sealed:
+            as_entered = getattr(row, "as_entered", None)
+            if as_entered is not None:
+                # Told apart by its column, not its text. It is the newer
+                # value, so it replaces what the encrypted column holds.
+                new = {entry.column: entry.encrypt(as_entered), entry.legacy: None}
+                yield [found(None, AS_ENTERED)], new
+                continue
             if not value:
                 yield [found(None, SKIPPED)], None
                 continue
@@ -206,7 +260,7 @@ async def _scan(
                     entry.reader(plaintext)
                 except (ValueError, TypeError):
                     outcome = UNREADABLE
-            yield [found(None, outcome)], new
+            yield [found(None, outcome)], None if new is None else {entry.column: new}
             continue
 
         if value is None:
@@ -229,7 +283,7 @@ async def _scan(
             if new is not None:
                 rewritten[field] = ENCRYPTED_PREFIX + new
         changed = any(item.outcome == REWRITE for item in results)
-        yield results, rewritten if changed else None
+        yield results, {entry.column: rewritten} if changed else None
 
 
 async def rotate(
@@ -239,7 +293,8 @@ async def rotate(
     in one transaction over every table. A value the current key opens is
     left as it is; empty values and plain chat channel values are skipped. A
     value the earlier key opens (the server reads it through that key) is
-    rewritten too. A value no key opens raises :class:`UnreadableSecret`
+    rewritten too, and so is a value stored as entered (encrypted with the
+    current key). A value no key opens raises :class:`UnreadableSecret`
     before anything is written, and the transaction is rolled back. A dry
     run reads and counts the same way and writes nothing."""
     keys = secret_keys()
@@ -259,10 +314,10 @@ async def rotate(
                     if item.outcome == UNREADABLE:
                         raise UnreadableSecret(item)
                     tally = counts[entry.table]
-                    setattr(tally, item.outcome, getattr(tally, item.outcome) + 1)
+                    field = REWRITE if item.outcome == AS_ENTERED else item.outcome
+                    setattr(tally, field, getattr(tally, field) + 1)
                 if new is not None:
-                    row = writes.setdefault((entry.model, results[0].row_id), {})
-                    row[entry.column] = new
+                    writes.setdefault((entry.model, results[0].row_id), {}).update(new)
         if dry_run:
             return counts
         for (model, row_id), values in writes.items():
@@ -284,13 +339,16 @@ class Checked:
     key was asked to open; the rows holding one no key it reads with
     opens, named as an operator finds them (for example ``connector
     Jenkins``, ``MFA enrolment of ops@example.test`` or ``SSO settings``),
-    in inventory order; and how many values open only with the earlier key
+    in inventory order; how many values open only with the earlier key
     (:class:`backend.auth.secrets.SecretKeys`), which the server reads and
-    a rotation moves to the key in force."""
+    a rotation moves to the key in force; and how many are still stored as
+    entered, which the server reads as they are and encrypts when it
+    starts."""
 
     checked: int
     unreadable: list[str]
     earlier: int
+    as_entered: int = 0
 
 
 async def unreadable_rows(factory) -> Checked:
@@ -299,7 +357,7 @@ async def unreadable_rows(factory) -> Checked:
     keys = secret_keys()
     current = Fernet(keys.key)
     earlier = Fernet(keys.earlier) if keys.earlier is not None else None
-    checked = under_earlier = 0
+    checked = under_earlier = as_entered = 0
     named: dict[tuple[str, object], str] = {}
     async with factory() as db:
         for entry in ENCRYPTED_COLUMNS:
@@ -310,9 +368,43 @@ async def unreadable_rows(factory) -> Checked:
                     checked += 1
                     if item.outcome == REWRITE:
                         under_earlier += 1
+                    if item.outcome == AS_ENTERED:
+                        as_entered += 1
                     if item.outcome == UNREADABLE:
                         label = entry.label
                         if entry.name is not None:
                             label += f" {item.name or item.row_id}"
                         named.setdefault((entry.table, item.row_id), label)
-    return Checked(checked, list(named.values()), under_earlier)
+    return Checked(checked, list(named.values()), under_earlier, as_entered)
+
+
+async def encrypt_as_entered(factory) -> int:
+    """Encrypt with the key in force every value still stored as entered
+    (M1-205), in one transaction, and return how many. Runs when the server
+    starts, so the values are encrypted with the key that server reads
+    with. Without a key nothing is written and one warning says so; the
+    values keep working, read as they are. No value is logged."""
+    try:
+        keys = secret_keys()
+    except RuntimeError as exc:
+        log.warning("stored secrets: values stored as entered are kept: %s", exc)
+        return 0
+    current = Fernet(keys.key)
+    moved = 0
+    async with factory() as db, db.begin():
+        for entry in ENCRYPTED_COLUMNS:
+            if entry.legacy is None:
+                continue
+            async for results, new in _scan(db, entry, current, None, lock=True):
+                if results[0].outcome != AS_ENTERED:
+                    continue
+                await db.execute(
+                    update(entry.model)
+                    .where(_primary_key(entry.model) == results[0].row_id)
+                    .values(**new)
+                    .execution_options(synchronize_session=False)
+                )
+                moved += 1
+    if moved:
+        log.info("stored secrets: encrypted %d value(s) stored as entered", moved)
+    return moved

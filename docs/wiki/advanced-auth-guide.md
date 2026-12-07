@@ -85,20 +85,21 @@ password and the voice provider's auth token. It is derived from
 `OPSMENDER_SECRET_KEY`, or from `OPSMENDER_JWT_SECRET` when
 `OPSMENDER_SECRET_KEY` is not set. So a deployment without
 `OPSMENDER_SECRET_KEY` changes its encryption key whenever it changes its JWT
-secret. Outside Docker, `OPSMENDER_SECRET_KEY` is read from the process
-environment only, not from the env file; under Docker Compose the services load
-the env file into their environment. `OPSMENDER_JWT_SECRET` is read from the
-environment, then from the env file: `.env`, or the file `--config` names. Like
-the server started with `opsmender serve --config FILE`, `rotate-secrets` and
-`doctor` with `--config FILE` read the key from that file, as they read the
-database address, so run them with the env file the server uses.
+secret. Both are read like every setting: from the process environment, then
+from the env file, `.env` in the working directory or the file `--config`
+names; a variable in the environment wins over the file. Under Docker Compose
+the services load the env file into their environment. `--config FILE` applies
+to every command, so the server started with `opsmender serve --config FILE`
+and `check`, `run`, `doctor` and `rotate-secrets` with `--config FILE` all read
+the key from that file, as they read the database address: run them with the
+env file the server uses.
 
 `opsmender rotate-secrets --old-key-env NAME` re-encrypts every stored secret
-from the old key to the current one. `NAME` is the name of an environment
-variable that holds the old key's text: the earlier value of
-`OPSMENDER_SECRET_KEY`, or the earlier `OPSMENDER_JWT_SECRET` where
-`OPSMENDER_SECRET_KEY` was not set. The key is never an argument and is never
-printed.
+from the old key to the current one. `NAME` is the name of a variable that
+holds the old key's text: the earlier value of `OPSMENDER_SECRET_KEY`, or the
+earlier `OPSMENDER_JWT_SECRET` where `OPSMENDER_SECRET_KEY` was not in force.
+It is looked up in the environment, then in the env file. The key is never an
+argument and is never printed.
 
 1. Back up the database.
 2. Stop the app: every process of it, every role of a distributed deployment.
@@ -124,17 +125,12 @@ printed.
      `python -m cli.opsmender`. The app keeps running meanwhile, as the last
      paragraph of this section describes.
 
-   The first line names where the current key came from:
-   `OPSMENDER_SECRET_KEY`, `OPSMENDER_JWT_SECRET`, `OPSMENDER_JWT_SECRET in
-   <env file>`, or, with no secret set anywhere, "the built-in development JWT
-   secret (no OPSMENDER_SECRET_KEY or OPSMENDER_JWT_SECRET is set)". When you
-   set `OPSMENDER_SECRET_KEY`, it must name it. When the env file sets
-   `OPSMENDER_SECRET_KEY` but the environment does not, the command refuses
-   before reading anything: the key is read from the environment only, so
-   neither a server started from that file nor the command would use it.
-   Export it in the environment of the server and of the command, or remove
-   it from the file. Under Docker Compose the env file becomes the
-   environment, so this does not apply there. In production the command
+   The first line names where the current key and the old one came from:
+   `OPSMENDER_SECRET_KEY`, `OPSMENDER_SECRET_KEY in <env file>`,
+   `OPSMENDER_JWT_SECRET`, `OPSMENDER_JWT_SECRET in <env file>`, or, with no
+   secret set anywhere, "the built-in development JWT secret (no
+   OPSMENDER_SECRET_KEY or OPSMENDER_JWT_SECRET is set)". When you set
+   `OPSMENDER_SECRET_KEY`, it must name it. In production the command
    refuses to rotate onto the built-in secret or the `.env.example`
    placeholder (spaces around it included), as the server refuses to start
    with them. Then come the counts
@@ -171,6 +167,34 @@ restart every process on the new key and run the command again: it rewrites only
 what the old key still opens. An app already on the new key, as with Helm,
 cannot read the old values until the run commits, and what it saves is already
 current. SQLite has no row locks, so stop the app there.
+
+### Upgrading with `OPSMENDER_SECRET_KEY` only in the env file
+
+Earlier releases read `OPSMENDER_SECRET_KEY` from the process environment only.
+An install outside Docker (from source or the binary) that wrote it only in its
+env file therefore stored its secrets under the key derived from the JWT secret
+(or from the built-in development secret where no JWT secret was set). Now the
+file's key is in force. Nothing stored becomes unreadable:
+
+- When the key in force is `OPSMENDER_SECRET_KEY` from the env file and a
+  stored value does not open with it, the server and every command try the key
+  derived from the JWT secret, the one in force before. New values are always
+  written with `OPSMENDER_SECRET_KEY`. There is no such second try when
+  `OPSMENDER_SECRET_KEY` is in the process environment (as under Docker
+  Compose): that key was already in force there.
+- `opsmender doctor`'s **Stored credentials** check counts the values that open
+  only with that earlier key, as a warning separate from rows that cannot be
+  read, and names the command that moves them.
+- Run it with the same configuration as the server, first with `--dry-run`:
+  `opsmender rotate-secrets --old-key-env OPSMENDER_JWT_SECRET`. The command
+  finds `OPSMENDER_JWT_SECRET` in the env file when the environment does not
+  set it. The values under the earlier key count as rewritten. Where no JWT
+  secret was set, put the built-in development secret, the default of
+  `OPSMENDER_JWT_SECRET` in `backend/config_loader.py`, in a variable and give
+  its name instead.
+- Afterwards the doctor says every stored secret can be read, and the JWT
+  secret's key opens nothing. Until then a value under that key is exactly as
+  exposed as before the upgrade: anyone with the JWT secret can open it.
 
 ---
 

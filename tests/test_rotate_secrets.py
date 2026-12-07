@@ -857,28 +857,22 @@ class TestTheKeyFollowsTheEnvFile:
     @pytest.mark.parametrize(
         "jwt_secret", [None, NEW_SEED], ids=["key only", "key and JWT secret"]
     )
-    def test_a_secret_key_only_in_the_env_file_is_refused(
+    def test_a_secret_key_only_in_the_env_file_is_in_force(
         self, server_env, monkeypatch, capsys, jwt_secret
     ):
-        """The key is read from the process environment only, so a server
-        started from this file would not use the file's
-        OPSMENDER_SECRET_KEY either; the operator believes it is in force."""
+        """M1-203: the file's OPSMENDER_SECRET_KEY is read, as by a server
+        started from this file, so the rotation is no longer refused."""
         url, path, write = server_env
         write(jwt_secret, secret_key="fake-file-secret-key")
         monkeypatch.setenv(OLD_VAR, OLD_SEED)
-        monkeypatch.setenv(
-            "OPSMENDER_DATABASE_URL", "sqlite+aiosqlite:////nowhere/x.db"
-        )
-        assert _rotate(str(path)) == 1
+        assert _rotate(str(path), "--dry-run") == 0
         out, err = capsys.readouterr()
         assert (
-            f"Refused: {path} sets OPSMENDER_SECRET_KEY, but it is read from the "
-            "process environment only"
-        ) in err
-        assert "Nothing was read." in err
-        assert out == ""
-        _no_secret_in(err)
-        assert "fake-file-secret-key" not in err
+            f"the current key from OPSMENDER_SECRET_KEY in {path}, the old key "
+            f"from {OLD_VAR}."
+        ) in out
+        _no_secret_in(out + err)
+        assert "fake-file-secret-key" not in out + err
 
     def test_the_env_file_as_the_environment_is_not_refused(
         self, server_env, monkeypatch, capsys

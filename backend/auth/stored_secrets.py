@@ -22,7 +22,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.auth.secrets import current_key
+from backend.auth.secrets import current_key, secret_keys
 from backend.bots.connectors.credentials import ENCRYPTED_PREFIX, is_sealed
 from backend.db.models import (
     BotConnector,
@@ -157,14 +157,14 @@ def _judge(
     token: str, current: Fernet, old: Fernet | None
 ) -> tuple[str, str | None, bytes | None]:
     """The outcome for one Fernet token, its replacement when the old key
-    alone opens it, and what the current key opened."""
+    alone opens it, and what the key that opened it opened."""
     plaintext = _open(current, token)
     if plaintext is not None:
         return CURRENT, None, plaintext
     plaintext = _open(old, token) if old is not None else None
     if plaintext is None:
         return UNREADABLE, None, None
-    return REWRITE, current.encrypt(plaintext).decode("ascii"), None
+    return REWRITE, current.encrypt(plaintext).decode("ascii"), plaintext
 
 
 async def _scan(
@@ -179,7 +179,7 @@ async def _scan(
     """For each row: what was found in the column, and its new stored value
     when something in it must be rewritten (``None`` otherwise). The
     doctor's scan (*checking*) also names each row and reads each value
-    the current key opens as the product reads it."""
+    a key opens as the product reads it."""
     model = entry.model
     key = _primary_key(model)
     named = checking and entry.name is not None
@@ -201,7 +201,7 @@ async def _scan(
                 yield [found(None, SKIPPED)], None
                 continue
             outcome, new, plaintext = _judge(value, current, old)
-            if checking and outcome == CURRENT and entry.reader is not None:
+            if checking and plaintext is not None and entry.reader is not None:
                 try:
                     entry.reader(plaintext)
                 except (ValueError, TypeError):
@@ -273,24 +273,41 @@ async def rotate(
     return counts
 
 
-async def unreadable_rows(factory) -> tuple[int, list[str]]:
-    """How many stored values this server's key was asked to open, and the
-    rows holding one it cannot open, named as an operator finds them (for
-    example ``connector Jenkins``, ``MFA enrolment of ops@example.test`` or
-    ``SSO settings``), in inventory order."""
-    current = Fernet(current_key()[0])
-    checked = 0
+@dataclass(frozen=True)
+class Checked:
+    """What the doctor's scan found: how many stored values this server's
+    key was asked to open; the rows holding one no key it reads with
+    opens, named as an operator finds them (for example ``connector
+    Jenkins``, ``MFA enrolment of ops@example.test`` or ``SSO settings``),
+    in inventory order; and how many values open only with the earlier key
+    (:class:`backend.auth.secrets.SecretKeys`), which the server reads and
+    a rotation moves to the key in force."""
+
+    checked: int
+    unreadable: list[str]
+    earlier: int
+
+
+async def unreadable_rows(factory) -> Checked:
+    """Every stored value, judged as the server reads it: with the key in
+    force, else with the earlier key when there is one."""
+    keys = secret_keys()
+    current = Fernet(keys.key)
+    earlier = Fernet(keys.earlier) if keys.earlier is not None else None
+    checked = under_earlier = 0
     named: dict[tuple[str, object], str] = {}
     async with factory() as db:
         for entry in ENCRYPTED_COLUMNS:
-            async for results, _ in _scan(db, entry, current, None, checking=True):
+            async for results, _ in _scan(db, entry, current, earlier, checking=True):
                 for item in results:
                     if item.outcome == SKIPPED:
                         continue
                     checked += 1
+                    if item.outcome == REWRITE:
+                        under_earlier += 1
                     if item.outcome == UNREADABLE:
                         label = entry.label
                         if entry.name is not None:
                             label += f" {item.name or item.row_id}"
                         named.setdefault((entry.table, item.row_id), label)
-    return checked, list(named.values())
+    return Checked(checked, list(named.values()), under_earlier)

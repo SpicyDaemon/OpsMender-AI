@@ -4,7 +4,9 @@ secrets).
 Uses Fernet (AES-128-CBC + HMAC-SHA256) from ``cryptography``. The key is
 derived deterministically from ``OPSMENDER_SECRET_KEY`` if set, otherwise from
 ``OPSMENDER_JWT_SECRET`` so existing single-tenant deployments don't need a new
-env var. If neither is set we raise - secrets must never be written to the
+env var. Each is read as every setting is: from the process environment, else
+from the env file the configuration loads. If neither is set and the
+configuration cannot be read we raise - secrets must never be written to the
 DB in plain text.
 """
 
@@ -12,15 +14,19 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import os
+from typing import NamedTuple
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 
 # Where the key comes from when no secret is set anywhere.
 BUILT_IN_SOURCE = (
     "the built-in development JWT secret (no OPSMENDER_SECRET_KEY or "
     "OPSMENDER_JWT_SECRET is set)"
+)
+_NO_KEY = (
+    "Neither OPSMENDER_SECRET_KEY nor OPSMENDER_JWT_SECRET is set. "
+    "Set OPSMENDER_SECRET_KEY (preferred) to enable encrypted secret storage."
 )
 
 
@@ -30,32 +36,49 @@ def key_for_seed(seed: str) -> bytes:
     return base64.urlsafe_b64encode(hashlib.sha256(seed.encode("utf-8")).digest())
 
 
+class SecretKeys(NamedTuple):
+    """The key in force and where its seed came from (a variable's name,
+    never its value). ``earlier`` is the key used before
+    ``OPSMENDER_SECRET_KEY`` was read from the env file, while it differs:
+    the one derived from the JWT secret. Only reads fall back to it."""
+
+    key: bytes
+    source: str
+    earlier: bytes | None = None
+    earlier_source: str | None = None
+
+
+def secret_keys() -> SecretKeys:
+    """This process's keys. Raises ``RuntimeError`` when the configuration
+    cannot be read and the environment sets neither variable."""
+    from backend.config_loader import AuthConfig, read_setting
+
+    try:
+        found = read_setting("OPSMENDER_SECRET_KEY")
+        in_environment = found is not None and found[1] == "OPSMENDER_SECRET_KEY"
+        jwt = None if in_environment else read_setting("OPSMENDER_JWT_SECRET")
+    except Exception as exc:
+        raise RuntimeError(_NO_KEY) from exc
+    if in_environment:
+        return SecretKeys(key_for_seed(found[0]), found[1])
+    # The JWT secret's key, or the configuration's built-in default's.
+    seed, source = jwt or (AuthConfig.jwt_secret, BUILT_IN_SOURCE)
+    if found is None:
+        return SecretKeys(key_for_seed(seed), source)
+    # OPSMENDER_SECRET_KEY only in the env file. Until it was read from
+    # there (outside Docker), the JWT secret's key was in force, so values
+    # stored then are still under it.
+    key, earlier = key_for_seed(found[0]), key_for_seed(seed)
+    if earlier == key:
+        return SecretKeys(key, found[1])
+    return SecretKeys(key, found[1], earlier, source)
+
+
 def current_key() -> tuple[bytes, str]:
     """This process's key and where its seed came from: the variable's name,
     never its value. Raises ``RuntimeError`` when no seed is configured."""
-    for name in ("OPSMENDER_SECRET_KEY", "OPSMENDER_JWT_SECRET"):
-        seed = os.environ.get(name)
-        if seed:
-            return key_for_seed(seed), name
-    # Fall back to the loaded AppConfig (which reads .env via python-dotenv).
-    try:
-        from backend.config_loader import AppConfig, _read_env
-
-        config = AppConfig.load()
-        seed = config.auth.jwt_secret
-        # Not in the environment (checked above), so in the env file, or
-        # not set at all and the config's built-in default.
-        in_file = bool(_read_env()[1].get("OPSMENDER_JWT_SECRET"))
-    except Exception:
-        seed = None
-    if not seed:
-        raise RuntimeError(
-            "Neither OPSMENDER_SECRET_KEY nor OPSMENDER_JWT_SECRET is set. "
-            "Set OPSMENDER_SECRET_KEY (preferred) to enable encrypted secret storage."
-        )
-    if in_file:
-        return key_for_seed(seed), f"OPSMENDER_JWT_SECRET in {config.env_file}"
-    return key_for_seed(seed), BUILT_IN_SOURCE
+    keys = secret_keys()
+    return keys.key, keys.source
 
 
 def _derive_key() -> bytes:
@@ -76,13 +99,17 @@ def encrypt_secret(plaintext: str) -> str:
 def decrypt_secret(ciphertext: str) -> str:
     """Decrypt a Fernet token written by ``encrypt_secret``.
 
-    Raises ``ValueError`` if the ciphertext was produced under a different
-    key (e.g. OPSMENDER_SECRET_KEY was rotated).
+    A value the key in force does not open is tried with the earlier key
+    (see :class:`SecretKeys`), which values stored before the upgrade are
+    under. Raises ``ValueError`` if the ciphertext was produced under a
+    different key (e.g. OPSMENDER_SECRET_KEY was rotated).
     """
     if not ciphertext:
         return ""
+    keys = secret_keys()
+    fernets = [Fernet(key) for key in (keys.key, keys.earlier) if key is not None]
     try:
-        return _fernet().decrypt(ciphertext.encode("ascii")).decode("utf-8")
+        return MultiFernet(fernets).decrypt(ciphertext.encode("ascii")).decode("utf-8")
     except InvalidToken as exc:
         raise ValueError(
             "Failed to decrypt secret. The encryption key has changed."

@@ -77,7 +77,9 @@ infrastructure connectors at **Admin → Integrations**.
   stored secret. With the old key, `opsmender rotate-secrets` re-encrypts
   them with the current one (see
   [Rotating the secret key](advanced-auth-guide.md#rotating-the-secret-key));
-  without it, enter the credentials again.
+  without it, enter the credentials again. Values still under the key in
+  force before `OPSMENDER_SECRET_KEY` was read from the env file are read,
+  and counted by the check with the rotation that moves them.
 - Every kind with a base URL has an optional **CA certificate** field for a
   server whose certificate comes from a private certificate authority:
   paste the authority's PEM certificate, or the server's own certificate

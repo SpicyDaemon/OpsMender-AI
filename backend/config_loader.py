@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import importlib.metadata
 import json
@@ -185,6 +186,35 @@ def set_env_path(path: pathlib.Path | str | None) -> None:
     """Override the env file path for subsequent ``load()`` calls."""
     global _ENV_PATH_OVERRIDE
     _ENV_PATH_OVERRIDE = None if path is None else pathlib.Path(path)
+
+
+@contextlib.contextmanager
+def using_env_file(path: pathlib.Path | str | None):
+    """While the block runs, ``load()`` without a path reads *path* (when
+    given); the earlier override is restored afterwards, also on
+    ``SystemExit``, for callers that run several commands in one process."""
+    previous = _ENV_PATH_OVERRIDE
+    if path:
+        set_env_path(path)
+    try:
+        yield
+    finally:
+        set_env_path(previous)
+
+
+def read_setting(name: str) -> tuple[str, str] | None:
+    """The value of the variable *name* as ``load()`` reads it, and where it
+    was found: *name* for the process environment, which wins as for every
+    setting, or "*name* in <env file>". ``None`` when it is not set or is
+    empty. Raises as ``load()`` does when the env file ``--config`` names
+    does not exist and the environment does not set *name*."""
+    if os.environ.get(name):
+        return os.environ[name], name
+    env_path, env = _read_env()
+    value = env.get(name)
+    if not value:
+        return None
+    return value, f"{name} in {env_path}"
 
 
 def _resolve_env_path(path: pathlib.Path | str | None) -> tuple[pathlib.Path, bool]:

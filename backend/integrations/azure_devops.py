@@ -12,6 +12,7 @@ from backend.integrations.base import (
     IntegrationCapability,
     IntegrationResult,
     allowed_fields,
+    failure_text,
     retargeted,
     unpinned,
 )
@@ -329,11 +330,17 @@ class AzureDevOpsAdapter(IntegrationAdapter):
     ):
         project = self._project(connector, project)
         repository = self._repo(connector, repository)
+        # Every argument is checked before any request (M1-202).
+        endpoint = (
+            f"/{path_segment(project, 'project')}/_apis/git/repositories/"
+            f"{path_segment(repository, 'repository')}"
+        )
+        file_path = required(path, "path")
         if ref is None or not str(ref).strip():
             # Without a ref, the repository's own default branch, not a
             # guessed "main", as for Bitbucket (M1-192, M1-202).
             ref, failure = await self._default_branch(
-                connector, auth, project, repository
+                connector, auth, endpoint, f"{project}/{repository}"
             )
             if failure:
                 return failure
@@ -341,10 +348,10 @@ class AzureDevOpsAdapter(IntegrationAdapter):
             connector,
             auth,
             "GET",
-            f"/{path_segment(project, 'project')}/_apis/git/repositories/{path_segment(repository, 'repository')}/items",
+            f"{endpoint}/items",
             params={
                 "api-version": "7.1",
-                "path": required(path, "path"),
+                "path": file_path,
                 "includeContent": "true",
                 "versionDescriptor.version": ref,
                 "versionDescriptor.versionType": "branch",
@@ -360,20 +367,46 @@ class AzureDevOpsAdapter(IntegrationAdapter):
             file={"path": path, "ref": ref, "content": content}
         )
 
-    async def _default_branch(self, connector, auth, project, repository):
+    async def _default_branch(self, connector, auth, endpoint, scope):
         """The repository's default branch, as the branch name the items
         read takes: the repository's ``defaultBranch`` is a full ref name
-        (``refs/heads/trunk``). An empty repository names none."""
-        found = await self.get_repository(connector, auth, project, repository)
-        if not found.ok:
-            return None, found
-        body = found.data.get("repository")
+        (``refs/heads/trunk``). An empty repository names none.
+
+        A rejected credential (401, or the sign-in page) is reported as
+        every action reports it; any other failure says it was this read."""
+        cause = None
+        try:
+            response, failure = await self._request(
+                connector, auth, "GET", endpoint, params={"api-version": "7.1"}
+            )
+        except Exception as exc:  # noqa: BLE001
+            # A timeout or a network error, said as safe_invoke says it.
+            response, failure = None, None
+            cause = failure_text(exc)
+        if failure:
+            if (failure.error or "").startswith(
+                ("Azure DevOps HTTP 401", "Azure DevOps rejected the credential")
+            ):
+                return None, failure
+            cause = failure.error
+        body = None
+        if response is not None:
+            try:
+                body = response.json()
+            except ValueError:
+                cause = f"it answered {response.status_code} without JSON"
+        if cause:
+            return None, IntegrationResult.failure(
+                f"Azure DevOps could not read the default branch of the "
+                f"repository {scope}: {cause}"
+            )
         branch = body.get("defaultBranch") if isinstance(body, dict) else None
         name = str(branch or "").strip().removeprefix("refs/heads/")
         if not name:
             return None, IntegrationResult.failure(
-                f"Azure DevOps did not name a default branch for "
-                f"{project}/{repository}; give the ref to read."
+                f"Azure DevOps names no default branch for the repository "
+                f"{scope}: it may have no branch yet. If it has one, give the "
+                "ref to read."
             )
         return name, None
 

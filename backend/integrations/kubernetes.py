@@ -558,9 +558,9 @@ class KubernetesAdapter(IntegrationAdapter):
             return IntegrationResult.failure(
                 f"The pod '{pod}' is owned by the {kind} "
                 f"'{controller.get('name')}', and OpsMender does not know "
-                f"whether a {named} replaces a deleted pod. If it does, an admin "
-                f"can add {named} to the connector's Owners that replace their "
-                "pods."
+                f"whether the kind {named} replaces a deleted pod. If it does, "
+                f"an admin can add {named} to the connector's Owners that "
+                "replace their pods."
             )
         pinned: dict[str, Any] = {
             "namespace": namespace,

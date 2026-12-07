@@ -471,8 +471,9 @@ fails and asks for the `ref`, with the cause.
 Capabilities cover Repos repository/file and pull-request workflows plus
 Boards work-item read/create/update. Pull-request completion always requires
 approval. A file read without a `ref` reads the repository's default branch,
-not a branch named `main`; an empty repository has none, so the read fails
-and asks for the `ref`.
+not a branch named `main`. An empty repository has none, so the read fails
+saying the repository may have no branch yet; if the repository could not be
+read, the error says it was the default branch read.
 
 ### Jira and Confluence
 

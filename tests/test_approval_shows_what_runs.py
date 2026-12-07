@@ -1322,7 +1322,7 @@ async def test_an_operators_pod_is_refused_without_a_false_claim():
     adapter, connector, _, deletes = _cluster(OPERATOR)
     pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
     assert not pinned.ok
-    assert "does not know whether a Cluster replaces" in pinned.error
+    assert "does not know whether the kind Cluster replaces" in pinned.error
     assert "for good" not in pinned.error
     assert deletes == []
 

@@ -872,7 +872,8 @@ async def test_the_approved_run_is_the_run_the_request_showed_and_its_apply_foll
     adapter = _ADAPTERS["terraform_cloud"]
     connector = _connector("terraform_cloud", TERRAFORM)
     pinned = await adapter.pin("apply", connector, AUTH, {"run_id": "run-new"})
-    assert pinned.data == {"run_workspace_id": "ws-1"}
+    # With the workspace's name shown beside its id (M1-192).
+    assert pinned.data == {"run_workspace_id": "ws-1", "run_workspace_name": "api-prod"}
     applied = await adapter.safe_invoke(
         "apply", connector, AUTH, {"run_id": "run-new", **pinned.data}
     )
@@ -1097,3 +1098,96 @@ async def test_a_speculative_plan_is_still_speculative():
     )
     assert result.ok and terraform.seen == []
     assert _body(seen[-1])["data"]["attributes"]["plan-only"] is True
+
+
+# ─── The chat approvals list names what each new action is about ───────────
+
+
+def _listed(tool, parameters):
+    return type(
+        "Request",
+        (),
+        {
+            "id": uuid.UUID(int=1),
+            "session_id": uuid.UUID(int=2),
+            "evidence": None,
+            "action": {"tool_name": tool, "tool_parameters": parameters},
+        },
+    )()
+
+
+@pytest.mark.parametrize(
+    ("tool", "parameters", "facts"),
+    [
+        (
+            "integration__statuspage__update_incident__x",
+            {
+                "incident_id": "inc-1",
+                "status": "resolved",
+                "body": "Fixed.",
+                "configured_page_id": "page-1",
+                "current_status": "investigating",
+                "incident_name": "Checkout is slow",
+                "deliver_notifications": False,
+            },
+            "page page-1 incident Checkout is slow: investigating to resolved",
+        ),
+        (
+            "integration__jira__public_comment_issue__x",
+            {
+                "issue_key": "OPS-1",
+                "body": "We are on it.",
+                "issue_id": "10042",
+                "issue_summary": "Checkout fails",
+                "issue_project": "OPS (Operations)",
+            },
+            "issue OPS-1 (10042) in OPS (Operations) public comment",
+        ),
+        (
+            "integration__terraform_cloud__create_run__x",
+            {
+                "workspace_id": "ws-1",
+                "message": "Apply the fix",
+                "workspace_name": "api-prod",
+                "workspace_organization": "acme",
+                "workspace_locked": False,
+                "current_run": "none",
+            },
+            "workspace api-prod (ws-1) in acme",
+        ),
+    ],
+)
+def test_the_chat_list_names_the_page_the_issue_and_the_workspace(
+    tool, parameters, facts
+):
+    from backend.bots.dispatcher import _format_approval_list
+
+    (line,) = _format_approval_list([_listed(tool, parameters)]).splitlines()[1:]
+    assert line.endswith(f": `{facts}`")
+    # The texts to be sent are not shown in the list.
+    assert parameters.get("body", parameters.get("message")) not in line
+
+
+def test_the_new_facts_in_the_chat_list_are_inert_masked_and_capped():
+    from backend.bots.dispatcher import _format_approval_list
+
+    secret = "ghp_" + "a" * 36
+    name = f"<!channel> @here `x` ‮{secret} " + "y" * 200
+    (line,) = _format_approval_list(
+        [
+            _listed(
+                "integration__statuspage__update_incident__x",
+                {
+                    "incident_id": "inc-1",
+                    "status": "resolved",
+                    "configured_page_id": "page-1",
+                    "current_status": "investigating",
+                    "incident_name": name,
+                },
+            )
+        ]
+    ).splitlines()[1:]
+    assert secret not in line
+    assert "<!channel>" not in line and "@here" not in line
+    assert "‮" not in line and line.count("`") == 8
+    assert "y" * 61 not in line

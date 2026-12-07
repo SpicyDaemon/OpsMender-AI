@@ -774,8 +774,11 @@ Telegram currently supports incident lookup, session status, and approval comman
 - `/approvals` lists pending approval requests, each with what was read
   for it: the repository, pull request, short commit and base branch of a
   merge; the namespace and pod or deployment (and a pod's grace period);
-  a Terraform run and its workspace's name and id; `customer-facing` for a
-  ticket update that may email the requester. Only these named values are
+  a Terraform run and its workspace's name and id; the workspace and
+  organization a Terraform run is queued in; the Statuspage page, incident
+  and status change of an incident update; the Jira issue a public comment
+  goes to; `customer-facing` for a ticket update that may email the
+  requester. Only these named values are
   shown, masked like other tool text, never a whole parameter object. They
   are shown in a code span, with invisible characters (direction
   overrides, isolates, joiners, controls) dropped and backticks, `<`, `>`

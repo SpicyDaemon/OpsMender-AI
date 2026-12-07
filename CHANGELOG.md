@@ -114,6 +114,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A connector is now refused while a credential its sign-in method
+  requires is empty, as a required setting already is. Breaking for API
+  clients: a new connector, and an update that changes its kind or
+  sign-in method, is refused with one message naming the empty
+  credentials, never a value, for example "Custom HTTP needs these
+  credentials: Request headers." for the Custom headers sign-in method
+  with no headers or an empty object; such a connector used to be saved,
+  and only the connector form asked for them. An update is judged on the
+  credentials the connector will hold after it. Renaming, enabling or
+  disabling a connector saved without one still works. An update that
+  keeps the sign-in method is not checked, so clearing a required
+  credential there is still saved.
 - The example plan the plan prompt shows names no tool. It was one action
   of a cluster's tools, `get_pods` with a `namespace`, whatever tools the
   session had, so a session whose tools come from a compute, storage or

@@ -1010,3 +1010,16 @@ def missing_required_settings(kind: str, config: dict[str, Any]) -> list[str]:
         for field in config_fields(kind)
         if field.required and not str(config.get(field.name) or "").strip()
     ]
+
+
+def missing_required_credentials(
+    kind: str, auth_type: str, auth: dict[str, Any] | None
+) -> list[str]:
+    """The labels of the credentials the kind's sign-in method requires
+    that ``auth`` leaves empty (M1-198). An empty object counts as empty."""
+    auth = auth or {}
+    return [
+        field.label
+        for field in field_schema(kind, auth_type)[0]
+        if field.required and not str(auth.get(field.name) or "").strip()
+    ]

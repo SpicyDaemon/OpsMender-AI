@@ -128,9 +128,16 @@ printed.
    `OPSMENDER_SECRET_KEY`, `OPSMENDER_JWT_SECRET`, `OPSMENDER_JWT_SECRET in
    <env file>`, or, with no secret set anywhere, "the built-in development JWT
    secret (no OPSMENDER_SECRET_KEY or OPSMENDER_JWT_SECRET is set)". When you
-   set `OPSMENDER_SECRET_KEY`, it must name it. In production the command
+   set `OPSMENDER_SECRET_KEY`, it must name it. When the env file sets
+   `OPSMENDER_SECRET_KEY` but the environment does not, the command refuses
+   before reading anything: the key is read from the environment only, so
+   neither a server started from that file nor the command would use it.
+   Export it in the environment of the server and of the command, or remove
+   it from the file. Under Docker Compose the env file becomes the
+   environment, so this does not apply there. In production the command
    refuses to rotate onto the built-in secret or the `.env.example`
-   placeholder, as the server refuses to start with them. Then come the counts
+   placeholder (spaces around it included), as the server refuses to start
+   with them. Then come the counts
    per table: rewritten (the old key opens it), already current (the current
    key opens it) and skipped (empty, or a chat channel value that is not
    encrypted).

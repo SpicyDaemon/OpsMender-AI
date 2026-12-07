@@ -97,9 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not encrypt). A value neither key opens fails the run before
   anything is written, naming its table, row and column. It is refused
   when the variable is not set, is empty, is not UTF-8 text or holds the
-  current key, and in production when the current key comes from a
-  placeholder JWT secret; an argument it cannot read is refused without
-  being repeated. Its first line names where the current key came from.
+  current key, when the env file sets `OPSMENDER_SECRET_KEY` but the
+  process environment does not (that variable is read from the
+  environment only, so neither the server nor the command would use it),
+  and in production when the current key comes from a placeholder JWT
+  secret; an argument it cannot read is refused without being repeated.
+  Its first line names where the current key came from.
   `--dry-run` reads and fails the same way and writes nothing. With
   `--config FILE`, it and `opsmender doctor` now read the key from FILE,
   as the database address and `serve --config` do; the doctor read it

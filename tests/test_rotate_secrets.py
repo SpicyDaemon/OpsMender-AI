@@ -724,7 +724,11 @@ class TestTheKeyFollowsTheEnvFile:
         url = f"sqlite+aiosqlite:///{tmp_path / 'server.db'}"
         path = tmp_path / "server.env"
 
-        def write(jwt_secret: str | None, environment: str = "development"):
+        def write(
+            jwt_secret: str | None,
+            environment: str = "development",
+            secret_key: str | None = None,
+        ):
             lines = [
                 f"OPSMENDER_DATABASE_URL={url}",
                 f"OPSMENDER_AUDIT_LOG={tmp_path / 'audit.jsonl'}",
@@ -732,6 +736,8 @@ class TestTheKeyFollowsTheEnvFile:
             ]
             if jwt_secret is not None:
                 lines.append(f"OPSMENDER_JWT_SECRET={jwt_secret}")
+            if secret_key is not None:
+                lines.append(f"OPSMENDER_SECRET_KEY={secret_key}")
             path.write_text("\n".join(lines) + "\n")
 
         async def create():
@@ -835,6 +841,84 @@ class TestTheKeyFollowsTheEnvFile:
         assert "a placeholder that a production server refuses to start with" in err
         assert out == ""
 
+    def test_a_placeholder_with_spaces_around_it_is_refused_too(
+        self, server_env, monkeypatch, capsys
+    ):
+        """As the server's startup guard reads it: stripped."""
+        url, path, write = server_env
+        write(None, environment="production")
+        monkeypatch.setenv("OPSMENDER_ENVIRONMENT", "production")
+        monkeypatch.setenv("OPSMENDER_JWT_SECRET", "change-me-in-production ")
+        monkeypatch.setenv(OLD_VAR, OLD_SEED)
+        assert _rotate(str(path)) == 1
+        _, err = capsys.readouterr()
+        assert "a placeholder that a production server refuses to start with" in err
+
+    @pytest.mark.parametrize(
+        "jwt_secret", [None, NEW_SEED], ids=["key only", "key and JWT secret"]
+    )
+    def test_a_secret_key_only_in_the_env_file_is_refused(
+        self, server_env, monkeypatch, capsys, jwt_secret
+    ):
+        """The key is read from the process environment only, so a server
+        started from this file would not use the file's
+        OPSMENDER_SECRET_KEY either; the operator believes it is in force."""
+        url, path, write = server_env
+        write(jwt_secret, secret_key="fake-file-secret-key")
+        monkeypatch.setenv(OLD_VAR, OLD_SEED)
+        monkeypatch.setenv(
+            "OPSMENDER_DATABASE_URL", "sqlite+aiosqlite:////nowhere/x.db"
+        )
+        assert _rotate(str(path)) == 1
+        out, err = capsys.readouterr()
+        assert (
+            f"Refused: {path} sets OPSMENDER_SECRET_KEY, but it is read from the "
+            "process environment only"
+        ) in err
+        assert "Nothing was read." in err
+        assert out == ""
+        _no_secret_in(err)
+        assert "fake-file-secret-key" not in err
+
+    def test_the_env_file_as_the_environment_is_not_refused(
+        self, server_env, monkeypatch, capsys
+    ):
+        """Docker Compose loads the env file into the environment."""
+        url, path, write = server_env
+        write(None, secret_key=NEW_SEED)
+        monkeypatch.setenv("OPSMENDER_SECRET_KEY", NEW_SEED)
+        monkeypatch.setenv(OLD_VAR, OLD_SEED)
+        assert _rotate(str(path), "--dry-run") == 0
+        out, _ = capsys.readouterr()
+        assert "the current key from OPSMENDER_SECRET_KEY" in out
+
+    @pytest.mark.parametrize(
+        ("command", "refused"),
+        [("rotate-secrets", False), ("rotate-secrets", True), ("doctor", False)],
+        ids=["rotation", "refused rotation", "doctor"],
+    )
+    def test_the_env_file_override_is_restored(
+        self, server_env, monkeypatch, tmp_path, command, refused
+    ):
+        """After the command, ``AppConfig.load()`` reads what it read before."""
+        from backend import config_loader
+
+        url, path, write = server_env
+        write(NEW_SEED)
+        earlier = tmp_path / "earlier.env"
+        earlier.write_text("OPSMENDER_TIER=2\n")
+        config_loader.set_env_path(earlier)
+        if not refused:
+            monkeypatch.setenv(OLD_VAR, OLD_SEED)
+        argv = ["--config", str(path), command]
+        if command == "rotate-secrets":
+            argv += ["--old-key-env", OLD_VAR, "--dry-run"]
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        if command == "rotate-secrets":
+            assert exc.value.code == (1 if refused else 0)
+        assert config_loader._ENV_PATH_OVERRIDE == earlier
+
 
 class TestDoctorCoversEveryStoredSecret:
     """The doctor's Stored credentials check reads the same inventory as the
@@ -923,6 +1007,49 @@ class TestDoctorCoversEveryStoredSecret:
         assert result.detail.startswith(
             "1 row cannot be read with this server's secret key: MFA "
             "enrolment of mfa@example.test."
+        )
+
+    def test_a_row_whose_named_row_is_gone_is_still_named(self, keys, db_url):
+        """The names come through outer joins: an MFA row without its user
+        and OAuth tokens without their MCP server are still named, by row
+        id, and counted. Both foreign keys cascade, so PostgreSQL cannot
+        hold such rows; the test database does not enforce foreign keys,
+        which lets the test write them."""
+        from backend import doctor
+        from backend.auth.secrets import encrypt_secret
+        from backend.db.models import MCPServerOAuthToken, Organization, UserMFA
+
+        user_id, token_id = uuid.uuid4(), uuid.uuid4()
+
+        async def orphans(factory):
+            async with factory() as db:
+                org = Organization(name="Doctor", slug="doctor")
+                db.add(org)
+                await db.flush()
+                db.add(
+                    UserMFA(
+                        user_id=user_id,
+                        totp_secret_encrypted=encrypt_secret("fake-totp"),
+                        recovery_codes=[],
+                    )
+                )
+                db.add(
+                    MCPServerOAuthToken(
+                        id=token_id,
+                        org_id=org.id,
+                        mcp_server_id=uuid.uuid4(),
+                        access_token_encrypted=encrypt_secret("fake-access"),
+                    )
+                )
+                await db.commit()
+
+        _run(db_url, orphans)
+        keys.use_new()
+        (result,) = _run(db_url, doctor.check_stored_credentials)
+        assert result.status == "warn"
+        assert result.detail.startswith(
+            "2 rows cannot be read with this server's secret key: MFA "
+            f"enrolment of {user_id}, OAuth tokens of MCP server {token_id}."
         )
 
 

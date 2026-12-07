@@ -2297,6 +2297,8 @@ async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
     stored value is ever printed. Not recorded in the audit log, like every
     administrative CLI change (``approvals approve``, ``config model set``,
     ``mcp reload --apply``)."""
+    from dotenv import dotenv_values
+
     from backend.auth.secrets import current_key, key_for_seed
     from backend.auth.stored_secrets import UnreadableSecret, rotate
     from backend.config_loader import _DEFAULT_JWT_SECRETS
@@ -2311,6 +2313,20 @@ async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
             "or the earlier OPSMENDER_JWT_SECRET where no OPSMENDER_SECRET_KEY "
             "was set) in a variable and give the variable's name, not the key. "
             "Nothing was read.",
+            file=sys.stderr,
+        )
+        return 1
+    env_file = pathlib.Path(cfg.env_file)
+    in_file = env_file.is_file() and dotenv_values(env_file).get("OPSMENDER_SECRET_KEY")
+    if in_file and not os.environ.get("OPSMENDER_SECRET_KEY"):
+        # The key is read from the process environment only. Under Docker
+        # Compose the env file becomes the environment, so this is not met.
+        print(
+            f"Refused: {env_file} sets OPSMENDER_SECRET_KEY, but it is read "
+            "from the process environment only, so neither a server started "
+            "from this file nor this command uses it. Export it in the "
+            "environment of the server and of this command, or remove it from "
+            "the file. Nothing was read.",
             file=sys.stderr,
         )
         return 1
@@ -2335,10 +2351,11 @@ async def _run_rotate_secrets(cfg: Config, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    placeholders = {key_for_seed(seed) for seed in _DEFAULT_JWT_SECRETS}
+    # Not OPSMENDER_SECRET_KEY, so the key comes from the JWT secret the
+    # configuration holds; judged as the server's startup guard judges it.
     if (
         source != "OPSMENDER_SECRET_KEY"
-        and key in placeholders
+        and (cfg.auth.jwt_secret or "").strip() in _DEFAULT_JWT_SECRETS
         and cfg.deployment.environment == "production"
     ):
         print(

@@ -487,77 +487,112 @@ _AUTH_FIELDS: dict[str, dict[str, tuple[IntegrationFieldSpec, ...]]] = {
     },
 }
 
-# The other names a kind's adapter reads in place of a required credential
-# (M1-213), so an API client that sends one is not refused: kind, sign-in
-# method, then the credential the method lists and, in the adapter's order,
-# what it takes instead. A tuple of names is taken only when all are set.
-# The form asks for the listed names only. Sentry, New Relic and Splunk
-# have no adapter, so none is declared for them.
-_ATLASSIAN_ALTERNATIVES = {
-    "pat": {"api_token": ("token",)},
-    "basic": {"username": ("email",), "password": ("api_token",)},
+# How a kind's adapter reads a required credential when it reads other
+# names in its place (M1-213), so an API client that sends one is not
+# refused: kind, sign-in method, then the credential the method lists and
+# every name the adapter reads for it, the listed one included, in the
+# adapter's order. The adapter takes the first that is set, a value of
+# only spaces included, so that one must hold a credential. A tuple of
+# names is taken only when all are set. The form asks for the listed names
+# only. Sentry, New Relic and Splunk have no adapter, so none is declared.
+_TOKEN_THEN_ACCESS_TOKEN = ("token", "access_token")
+_ACCESS_TOKEN_THEN_TOKEN = ("access_token", "token")
+_ACCESS_TOKEN_THEN_API_KEY = ("access_token", "api_key")
+_API_KEY_THEN_TOKEN = ("api_key", "token")
+_ATLASSIAN_READS = {
+    "pat": {"api_token": ("token", "api_token")},
+    "basic": {
+        "username": ("username", "email"),
+        "password": ("password", "api_token"),
+    },
 }
-_TOKEN_OR_ACCESS_TOKEN = {
-    "pat": {"token": ("access_token",)},
-    "oauth": {"access_token": ("token",)},
-}
-_API_KEY_OR_ACCESS_TOKEN = {
-    "api_key": {"api_key": ("access_token",)},
-    "oauth": {"access_token": ("api_key",)},
-}
-_ANSIBLE_TOKEN = ("access_token", "token")
-_CREDENTIAL_ALTERNATIVES: dict[
+_JENKINS_SECRET = ("api_token", "token", "password")
+_ARGOCD_TOKEN = ("access_token", "token", "api_key")
+_ASANA_TOKEN = ("access_token", "token", "pat")
+_KUBERNETES_CREDENTIAL = ("token", "access_token", "headers")
+_CREDENTIAL_READS: dict[
     str, dict[str, dict[str, tuple[str | tuple[str, ...], ...]]]
 ] = {
-    # A cached installation token is used as it is, without the app's keys.
+    # A cached installation token is used as it is, before the app's keys.
     "github": {
         "app": {
-            name: ("installation_token",)
+            name: ("installation_token", name)
             for name in ("app_id", "installation_id", "private_key")
         }
     },
-    "gitlab": _TOKEN_OR_ACCESS_TOKEN,
-    "gitea": {"pat": {"token": ("api_token",)}},
-    "bitbucket": {"pat": {"api_token": ("token",)}},
-    "azure_devops": _TOKEN_OR_ACCESS_TOKEN,
-    "jira": _ATLASSIAN_ALTERNATIVES,
-    "confluence": _ATLASSIAN_ALTERNATIVES,
-    "linear": _API_KEY_OR_ACCESS_TOKEN,
-    "notion": _API_KEY_OR_ACCESS_TOKEN,
-    "google_docs": {"custom": {"client_email": ("service_account_email",)}},
+    "gitlab": {
+        "pat": {"token": _TOKEN_THEN_ACCESS_TOKEN},
+        "oauth": {"access_token": _TOKEN_THEN_ACCESS_TOKEN},
+    },
+    "gitea": {"pat": {"token": ("token", "api_token")}},
+    "bitbucket": {"pat": _ATLASSIAN_READS["pat"]},
+    "azure_devops": {
+        "pat": {"token": _ACCESS_TOKEN_THEN_TOKEN},
+        "oauth": {"access_token": _ACCESS_TOKEN_THEN_TOKEN},
+    },
+    "jira": _ATLASSIAN_READS,
+    "confluence": _ATLASSIAN_READS,
+    "linear": {
+        "api_key": {"api_key": _ACCESS_TOKEN_THEN_API_KEY},
+        "oauth": {"access_token": _ACCESS_TOKEN_THEN_API_KEY},
+    },
+    "notion": {
+        "api_key": {"api_key": _ACCESS_TOKEN_THEN_API_KEY},
+        "oauth": {"access_token": _ACCESS_TOKEN_THEN_API_KEY},
+    },
+    "google_docs": {
+        "custom": {"client_email": ("client_email", "service_account_email")}
+    },
     "jenkins": {
-        "basic": {"password": ("api_token", "token")},
-        "pat": {"api_token": ("token", "password")},
+        "basic": {"password": _JENKINS_SECRET},
+        "pat": {"api_token": _JENKINS_SECRET},
     },
-    "azure_pipelines": _TOKEN_OR_ACCESS_TOKEN,
-    "terraform_cloud": {"api_key": {"api_key": ("token",)}},
+    "azure_pipelines": {
+        "pat": {"token": _ACCESS_TOKEN_THEN_TOKEN},
+        "oauth": {"access_token": _ACCESS_TOKEN_THEN_TOKEN},
+    },
+    "terraform_cloud": {"api_key": {"api_key": _API_KEY_THEN_TOKEN}},
     "argocd": {
-        "pat": {"token": ("access_token", "api_key")},
-        "oauth": {"access_token": ("token", "api_key")},
+        "pat": {"token": _ARGOCD_TOKEN},
+        "oauth": {"access_token": _ARGOCD_TOKEN},
     },
-    # The adapter sends a token when there is one, whatever the sign-in
-    # method, and a username and password otherwise.
+    # A token when one is set, whatever the sign-in method; a username and
+    # password otherwise.
     "ansible": {
-        "pat": {"token": ("access_token", ("username", "password"))},
-        "basic": {"username": _ANSIBLE_TOKEN, "password": _ANSIBLE_TOKEN},
+        "pat": {"token": ("access_token", "token", ("username", "password"))},
+        "basic": {
+            "username": ("access_token", "token", "username"),
+            "password": ("access_token", "token", "password"),
+        },
     },
-    "statuspage": {"api_key": {"api_key": ("token",)}},
-    # The adapter sends the request headers and a bearer token, whatever the
-    # sign-in method; Test needs one of them to carry a credential.
+    "statuspage": {"api_key": {"api_key": _API_KEY_THEN_TOKEN}},
+    # A token when one is set, whatever the sign-in method, sent in place of
+    # the request headers' own Authorization; the headers otherwise. Headers
+    # in a token's place must carry a credential, as Test requires.
     "kubernetes": {
-        "pat": {"token": ("access_token", "headers")},
-        "custom": {"headers": ("token", "access_token")},
+        "pat": {"token": _KUBERNETES_CREDENTIAL},
+        "custom": {"headers": _KUBERNETES_CREDENTIAL},
     },
-    "zendesk": {"basic": {"api_token": ("token",)}},
-    "freshservice": {"api_key": {"api_key": ("token",)}},
+    "zendesk": {"basic": {"api_token": ("token", "api_token")}},
+    "freshservice": {"api_key": {"api_key": _API_KEY_THEN_TOKEN}},
     "asana": {
-        "pat": {"token": ("access_token", "pat")},
-        "oauth": {"access_token": ("token", "pat")},
+        "pat": {"token": _ASANA_TOKEN},
+        "oauth": {"access_token": _ASANA_TOKEN},
     },
     "custom": {
-        "pat": {"token": ("access_token",)},
-        "api_key": {"api_key": ("token",)},
+        "pat": {"token": _TOKEN_THEN_ACCESS_TOKEN},
+        "api_key": {"api_key": _API_KEY_THEN_TOKEN},
     },
+}
+# Names an adapter also sends that do not stand for a listed credential:
+# Custom HTTP sends its request headers under every sign-in method, but a
+# method's own credential is what that method adds, and headers alone
+# belong to the Custom headers method (M1-213).
+_DECLINED_READS: dict[tuple[str, str, str], tuple[str, ...]] = {
+    ("custom", "pat", "token"): ("headers",),
+    ("custom", "api_key", "api_key"): ("headers",),
+    ("custom", "basic", "username"): ("headers",),
+    ("custom", "basic", "password"): ("headers",),
 }
 
 
@@ -1105,21 +1140,36 @@ def missing_required_credentials(
 ) -> list[str]:
     """The labels of the credentials the kind's sign-in method requires
     that ``auth`` leaves empty (M1-198). An empty object counts as empty.
-    A credential is not empty when ``auth`` holds another name the adapter
-    reads in its place (M1-213); the label is the listed one."""
+    A credential is judged as its adapter reads it, other names included
+    (M1-213); the label is the listed one."""
     auth = auth or {}
-    alternatives = _CREDENTIAL_ALTERNATIVES.get(kind, {}).get(auth_type, {})
+    reads = _CREDENTIAL_READS.get(kind, {}).get(auth_type, {})
     return [
         field.label
         for field in field_schema(kind, auth_type)[0]
         if field.required
-        and not any(
-            _filled(auth, option)
-            for option in (field.name, *alternatives.get(field.name, ()))
-        )
+        and not _readable(field.name, reads.get(field.name, (field.name,)), auth)
     ]
 
 
-def _filled(auth: dict[str, Any], option: str | tuple[str, ...]) -> bool:
-    names = (option,) if isinstance(option, str) else option
-    return all(str(auth.get(name) or "").strip() for name in names)
+def _readable(
+    listed: str, reads: tuple[str | tuple[str, ...], ...], auth: dict[str, Any]
+) -> bool:
+    """Whether the adapter finds a credential for ``listed``: it takes the
+    first of ``reads`` that is set, so that one must hold a credential."""
+    for option in reads:
+        if isinstance(option, tuple):
+            # Read only when nothing before it is set; each must hold one.
+            return all(str(auth.get(name) or "").strip() for name in option)
+        value = auth.get(option)
+        if not value:
+            continue
+        if option == "headers" and option != listed:
+            # Imported here: the Kubernetes adapter registers itself here.
+            from backend.integrations.kubernetes import _carries_a_credential
+
+            return isinstance(value, dict) and _carries_a_credential(
+                {str(name): str(item) for name, item in value.items()}
+            )
+        return bool(str(value).strip())
+    return False

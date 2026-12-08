@@ -5,11 +5,13 @@ M1-198 refused a connector while a credential its sign-in method lists as
 required was empty, counting only the listed names, so a setup main saved
 and the adapter can use (a GitLab ``access_token`` under the token method,
 a GitHub App with a cached installation token) was refused. The registry
-now declares, per kind and sign-in method, the other names each adapter
-reads in place of a required credential. The tests below prove every
-declared name through the real adapter, so the list cannot drift from the
-adapters, and that a setup with nothing the adapter reads is still refused
-under the listed field's label.
+now declares, per kind and sign-in method, every name each adapter reads
+for a required credential, in its order. The tests below prove through the
+real adapter that every declared name is read, that the check and the
+adapter take the same name when several are set (a value of only spaces
+included), and that no name an adapter sends in a credential's place is
+left undeclared; and that a setup with nothing the adapter can use is
+still refused under the listed field's label.
 """
 
 # The app, client and auth_headers fixtures come from the API tests.
@@ -19,7 +21,9 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import uuid
+from pathlib import Path
 from urllib.parse import parse_qs
 
 import httpx
@@ -32,11 +36,13 @@ import backend.integrations  # noqa: F401  (registers every adapter)
 from backend.db.models import IntegrationConnector
 from backend.db.repos import IntegrationConnectorRepo
 from backend.integrations.registry import (
-    _CREDENTIAL_ALTERNATIVES,
+    _CREDENTIAL_READS,
+    _DECLINED_READS,
     field_schema,
     get_adapter,
     get_kind,
     list_kinds,
+    missing_required_credentials,
 )
 from tests.test_api import TEST_ORG_ID, app, auth_headers, client  # noqa: F401
 
@@ -62,6 +68,11 @@ def _value(name: str):
     if name == "private_key":
         return PRIVATE_KEY
     return f"fixture-{name}"
+
+
+def _blank(name: str):
+    """A value that is set but holds no credential."""
+    return {"Accept": "application/json"} if name == "headers" else "   "
 
 
 def _shown(name: str) -> str:
@@ -147,10 +158,11 @@ _DECLARED = [
         option,
         id=f"{kind}-{auth_type}-{field}-" + "+".join(_names(option)),
     )
-    for kind, methods in _CREDENTIAL_ALTERNATIVES.items()
+    for kind, methods in _CREDENTIAL_READS.items()
     for auth_type, fields in methods.items()
-    for field, options in fields.items()
-    for option in options
+    for field, reads in fields.items()
+    for option in reads
+    if option != field
 ]
 _REQUIRED = [
     pytest.param(item.kind, auth_type, name, id=f"{item.kind}-{auth_type}-{name}")
@@ -161,15 +173,20 @@ _REQUIRED = [
 ]
 
 
-def test_each_declared_alternative_stands_for_a_required_credential():
-    for kind, methods in _CREDENTIAL_ALTERNATIVES.items():
+def test_each_declared_read_order_names_its_required_credential_once():
+    for kind, methods in _CREDENTIAL_READS.items():
         assert get_adapter(kind) is not None, kind
         for auth_type, fields in methods.items():
             required = _required(kind, auth_type)
-            for field, options in fields.items():
+            for field, reads in fields.items():
                 assert field in required, (kind, auth_type, field)
-                for option in options:
-                    assert field not in _names(option), (kind, auth_type, field)
+                names = [name for option in reads for name in _names(option)]
+                assert names.count(field) == 1, (kind, auth_type, field)
+                assert len(names) == len(set(names)), (kind, auth_type, field)
+    for (kind, auth_type, field), names in _DECLINED_READS.items():
+        assert field in _required(kind, auth_type), (kind, auth_type, field)
+        reads = _CREDENTIAL_READS.get(kind, {}).get(auth_type, {}).get(field, ())
+        assert not set(names) & set(reads), (kind, auth_type, field)
 
 
 @pytest.mark.parametrize("kind, auth_type, field, option", _DECLARED)
@@ -193,6 +210,73 @@ async def test_a_name_the_adapter_does_not_read_is_not_sent(kind, auth_type, fie
     auth["not_read_by_any_adapter"] = "fixture-unread"
     sent = await _adapter_sends(kind, auth_type, auth)
     assert "fixture-unread" not in sent
+
+
+def _read_names(kind: str, auth_type: str, field: str) -> list[str]:
+    reads = _CREDENTIAL_READS.get(kind, {}).get(auth_type, {}).get(field, (field,))
+    return [name for option in reads for name in _names(option)]
+
+
+@pytest.mark.parametrize("kind, auth_type, field, option", _DECLARED)
+@pytest.mark.parametrize("blank", ["listed", "other"])
+async def test_the_check_takes_the_name_the_adapter_takes(
+    kind, auth_type, field, option, blank
+):
+    """With the listed name and another both set, one of them blank (only
+    spaces, or request headers that carry no credential), the check accepts
+    exactly when the adapter sends a credential: both take the first name
+    in the adapter's order that is set."""
+    auth = _auth(kind, auth_type, field, _names(option))
+    auth[field] = _value(field)
+    for name in (field,) if blank == "listed" else _names(option):
+        auth[name] = _blank(name)
+    sent = await _adapter_sends(kind, auth_type, auth)
+    used = any(_shown(name) in sent for name in _read_names(kind, auth_type, field))
+    label = next(
+        item.label for item in field_schema(kind, auth_type)[0] if item.name == field
+    )
+    accepted = label not in missing_required_credentials(kind, auth_type, auth)
+    assert accepted == used, (blank, sent)
+
+
+# Every credential name an adapter reads, from the adapters' own code, and
+# every credential field: a name an adapter starts reading is tried too.
+_SOURCES = Path(backend.integrations.__file__).parent.glob("*.py")
+_UNIVERSE = sorted(
+    {
+        name
+        for path in _SOURCES
+        for name in re.findall(r"auth\.get\(\s*[\"'](\w+)[\"']", path.read_text())
+    }
+    | {
+        field.name
+        for item in list_kinds()
+        for auth_type in item.auth_types
+        for field in field_schema(item.kind, auth_type)[0]
+    }
+)
+
+
+@pytest.mark.parametrize("kind, auth_type, field", _REQUIRED)
+async def test_every_name_an_adapter_sends_in_a_credentials_place_is_declared(
+    kind, auth_type, field
+):
+    """The other direction of the drift test: each name whose value the
+    real adapter sends when the listed credential is left out is declared
+    in the credential's read order, or declined beside it with the reason."""
+    others = set(_required(kind, auth_type)) - {field}
+    allowed = set(_read_names(kind, auth_type, field))
+    allowed |= set(_DECLINED_READS.get((kind, auth_type, field), ()))
+    undeclared = []
+    for name in _UNIVERSE:
+        if name == field or name in others:
+            continue
+        sent = await _adapter_sends(
+            kind, auth_type, _auth(kind, auth_type, field, (name,))
+        )
+        if _shown(name) in sent and name not in allowed:
+            undeclared.append(name)
+    assert undeclared == []
 
 
 def _body(kind: str, auth_type: str, auth: dict, name: str = "Connector") -> dict:
@@ -276,6 +360,13 @@ _SAVED_ON_MAIN = [
         {"username": "operator", "password": "fixture-password"},
         id="jenkins-password-under-token-method",
     ),
+    # A blank name the adapter reads after the one it takes changes nothing.
+    pytest.param(
+        "gitlab",
+        "pat",
+        {"token": "fixture-token", "access_token": "  "},
+        id="gitlab-token-and-blank-access-token",
+    ),
 ]
 
 
@@ -316,9 +407,76 @@ async def test_a_setup_main_saved_and_the_adapter_uses_is_saved(
         pytest.param(
             "github",
             "app",
-            {"installation_id": "42", "installation_token": "  "},
+            {"installation_id": "42", "installation_token": ""},
             "GitHub needs these credentials: App ID, Private key.",
+            id="github-empty-installation-token",
+        ),
+        # The adapter takes a cached installation token that is set before
+        # the app's keys, so one of only spaces is sent as the token.
+        pytest.param(
+            "github",
+            "app",
+            {
+                "app_id": "1",
+                "installation_id": "42",
+                "private_key": PRIVATE_KEY,
+                "installation_token": "  ",
+            },
+            "GitHub needs these credentials: App ID, Installation ID, Private key.",
             id="github-blank-installation-token",
+        ),
+        # A blank listed credential is what the adapter takes, before the
+        # other name, so the other name cannot stand in for it.
+        pytest.param(
+            "gitlab",
+            "pat",
+            {"token": "   ", "access_token": "fixture-token"},
+            "GitLab needs these credentials: Token.",
+            id="gitlab-blank-token",
+        ),
+        pytest.param(
+            "jenkins",
+            "pat",
+            {"username": "operator", "api_token": " ", "token": "fixture-token"},
+            "Jenkins needs these credentials: API token.",
+            id="jenkins-blank-api-token",
+        ),
+        pytest.param(
+            "kubernetes",
+            "pat",
+            {"token": "  ", "headers": {"Authorization": "Bearer fixture-token"}},
+            "Kubernetes needs these credentials: Token.",
+            id="kubernetes-blank-token",
+        ),
+        pytest.param(
+            "ansible",
+            "pat",
+            {"token": "  ", "username": "operator", "password": "fixture-token"},
+            "Ansible Automation needs these credentials: Token.",
+            id="ansible-blank-token",
+        ),
+        # Request headers stand for a Kubernetes token only when one of them
+        # carries a credential, as Test requires.
+        pytest.param(
+            "kubernetes",
+            "pat",
+            {"headers": {"Accept": "application/json"}},
+            "Kubernetes needs these credentials: Token.",
+            id="kubernetes-headers-accept",
+        ),
+        pytest.param(
+            "kubernetes",
+            "pat",
+            {"headers": {"Impersonate-User": "operator"}},
+            "Kubernetes needs these credentials: Token.",
+            id="kubernetes-headers-impersonation",
+        ),
+        pytest.param(
+            "kubernetes",
+            "pat",
+            {"headers": {"Authorization": ""}},
+            "Kubernetes needs these credentials: Token.",
+            id="kubernetes-headers-empty-authorization",
         ),
         pytest.param(
             "ansible",
@@ -370,3 +528,46 @@ async def test_a_moved_connector_takes_an_alternative_entered_again(
     )
     assert saved.status_code == 200, saved.text
     assert saved.json()["auth_keys"] == ["access_token"]
+
+
+@pytest.mark.parametrize(
+    "before, after, auth",
+    [
+        pytest.param(
+            ("gitlab", "pat", {"token": "fixture-token"}),
+            ("gitea", "pat"),
+            {"api_token": "fixture-new-token"},
+            id="gitlab-to-gitea-api-token",
+        ),
+        pytest.param(
+            ("kubernetes", "pat", {"token": "fixture-token"}),
+            ("kubernetes", "custom"),
+            {"token": "fixture-new-token"},
+            id="kubernetes-token-to-custom-headers-method",
+        ),
+        pytest.param(
+            ("ansible", "basic", {"username": "operator", "password": "fixture"}),
+            ("ansible", "pat"),
+            {"username": "operator", "password": "fixture-new-token"},
+            id="ansible-basic-to-token-method",
+        ),
+    ],
+)
+async def test_a_new_kind_or_sign_in_method_takes_an_alternative_entered_again(
+    client, auth_headers, before, after, auth
+):
+    """A change of kind or sign-in method keeps no stored credential either
+    (M1-157); one entered again under a name the new adapter reads is taken,
+    and only what the request entered is stored."""
+    kind, auth_type, stored = before
+    created = await client.post(
+        "/integrations", headers=auth_headers, json=_body(kind, auth_type, stored)
+    )
+    assert created.status_code == 201, created.text
+    url = f"/integrations/{created.json()['id']}"
+    changed = _body(*after, None)
+    refused = await client.put(url, headers=auth_headers, json=changed)
+    assert refused.status_code == 400, refused.text
+    saved = await client.put(url, headers=auth_headers, json={**changed, "auth": auth})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["auth_keys"] == sorted(auth)

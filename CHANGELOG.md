@@ -140,12 +140,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused: for example an `access_token` for a GitLab token, a `token`
   for an API key or a Jenkins password, Google's `service_account_email`,
   a Kubernetes token under the Custom headers sign-in method or request
-  headers under the token method, a GitHub App's cached installation
-  token alone, and an Ansible username and password under the token
-  method. A connector with nothing its adapter reads is still refused,
-  and the message still names the credentials the form asks for. Moving
-  a connector to another address takes these names too when its
-  credentials are entered again.
+  headers that carry a credential under the token method, a GitHub App's
+  cached installation token alone, and an Ansible username and password
+  under the token method. A credential is judged as the adapter reads it:
+  of the names set, the first in the adapter's order is the one it uses,
+  so that one must hold a credential, and a listed token of only spaces
+  is refused even with an `access_token` beside it. A connector with
+  nothing its adapter can use is still refused, and the message still
+  names the credentials the form asks for. An update that moves a
+  connector to another address, or changes its kind or sign-in method,
+  takes these names too when its credentials are entered again: for
+  example a GitLab connector changed to Gitea with an `api_token`.
 - The example plan the plan prompt shows names no tool. It was one action
   of a cluster's tools, `get_pods` with a `namespace`, whatever tools the
   session had, so a session whose tools come from a compute, storage or

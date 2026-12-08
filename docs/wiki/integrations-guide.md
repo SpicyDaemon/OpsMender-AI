@@ -105,11 +105,16 @@ infrastructure connectors at **Admin → Integrations**.
   for an API client that sends one: for example `access_token` for a
   GitLab token, `token` for an API key or a Jenkins password, Google's
   `service_account_email`, a Kubernetes token under the **Custom headers**
-  sign-in method or request headers under the token method, a GitHub
-  App's cached installation token alone, and an Ansible username and
-  password under the token method. The form asks for the listed names,
-  and the message names them. A connector saved without one can still be
-  renamed, enabled or disabled.
+  sign-in method or request headers that carry a credential under the
+  token method, a GitHub App's cached installation token alone, and an
+  Ansible username and password under the token method. Of the names
+  set, the one the adapter reads first is the one it uses, so that one
+  must hold a credential: a token of only spaces is refused even with an
+  `access_token` beside it. The same names count when a move to another
+  address, or a change of kind or sign-in method, asks for the
+  credentials again. The form asks for the listed names, and the message
+  names them. A connector saved without one can still be renamed,
+  enabled or disabled.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
   status, timestamp, and the last error. The probe is a read that needs the
   credential, and it passes only on the provider's own JSON answer: a

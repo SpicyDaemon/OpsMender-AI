@@ -6,7 +6,9 @@ is ever printed.
 Values are written through the product's own writers under the old key and
 read back through its own readers under the new one. The guards at the end
 fail when an encrypted column or an encrypting call site is added without
-teaching the rotation about it.
+teaching the rotation about it; beyond them, every test fails that writes an
+encrypted value where the rotation does not read it (M1-206,
+``tests/encrypted_writes.py``).
 """
 
 from __future__ import annotations
@@ -1179,6 +1181,28 @@ def _python_sources():
             yield path.relative_to(REPO).as_posix(), ast.parse(path.read_text())
 
 
+def _encrypting_calls(sources) -> tuple[dict[str, int], set[str]]:
+    """The encrypting calls per module, and the modules building a cipher."""
+    found: dict[str, int] = {}
+    ciphers: set[str] = set()
+    for module, tree in sources:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = getattr(func, "id", None) or getattr(func, "attr", None)
+                if name in ENCRYPTING_NAMES:
+                    found[module] = found.get(module, 0) + 1
+            if isinstance(node, ast.Name | ast.Attribute):
+                name = getattr(node, "id", None) or getattr(node, "attr", None)
+                if name in {"Fernet", "MultiFernet"}:
+                    ciphers.add(module)
+            if isinstance(node, ast.ImportFrom) and node.module == (
+                "cryptography.fernet"
+            ):
+                ciphers.add(module)
+    return found, ciphers
+
+
 class TestInventoryGuards:
     def test_the_inventory_is_every_encrypted_column(self):
         from backend.auth.stored_secrets import ENCRYPTED_COLUMNS
@@ -1201,22 +1225,13 @@ class TestInventoryGuards:
         ] == [("bot_connectors", "credentials")]
 
     def test_every_encrypting_call_site_is_known(self):
-        found: dict[str, int] = {}
-        ciphers: set[str] = set()
-        for module, tree in _python_sources():
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    func = node.func
-                    name = getattr(func, "id", None) or getattr(func, "attr", None)
-                    if name in ENCRYPTING_NAMES:
-                        found[module] = found.get(module, 0) + 1
-                if isinstance(node, ast.Name | ast.Attribute):
-                    name = getattr(node, "id", None) or getattr(node, "attr", None)
-                    if name in {"Fernet", "MultiFernet"}:
-                        ciphers.add(module)
-                if isinstance(node, ast.ImportFrom) and node.module == (
-                    "cryptography.fernet"
-                ):
-                    ciphers.add(module)
+        found, ciphers = _encrypting_calls(_python_sources())
         assert found == ENCRYPTING_CALLS
         assert ciphers == FERNET_MODULES
+
+    def test_a_new_call_site_is_caught_until_it_is_counted(self):
+        """M1-206: an encrypting call added to a module, here a new one."""
+        scratch = ("backend/scratch.py", ast.parse("seal(value)\nencrypt_secret(x)"))
+        found, _ = _encrypting_calls([*_python_sources(), scratch])
+        assert found != ENCRYPTING_CALLS
+        assert found == {**ENCRYPTING_CALLS, "backend/scratch.py": 2}

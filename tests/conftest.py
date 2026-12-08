@@ -35,3 +35,15 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "integration" in item.keywords:
             item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _encrypted_values_are_listed():
+    """A test that writes an encrypted value where the key rotation does not
+    read it fails (M1-206); see tests/encrypted_writes.py. What a wider
+    fixture wrote before the test counts for it."""
+    from tests import encrypted_writes
+
+    yield
+    missed = encrypted_writes.take()
+    assert not missed, encrypted_writes.report(missed)

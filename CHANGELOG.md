@@ -886,6 +886,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needed). Its downgrade puts the values back as entered, opened with the
   secret key where it runs, and stops with nothing changed when that key
   cannot open one.
+- The test suite now fails any test that writes a value encrypted with
+  the secret key where `opsmender rotate-secrets` and the doctor do not
+  read it: a column or a JSON field missing from the list of encrypted
+  values in `backend/auth/stored_secrets.py`, whatever its name and
+  whichever code writes it. Before, a new encrypted column not named
+  `*_encrypted`, or a new encrypted field in an existing JSON column, would
+  have been left out of a key rotation and the doctor's check without a
+  test noticing. Nothing changes in how values are stored, read, rotated
+  or reported.
 - A Skill workflow step's output and error text are now redacted like
   every other tool result before they enter the session record, the
   model's context or a ticket. A step whose tool echoed an API key, a

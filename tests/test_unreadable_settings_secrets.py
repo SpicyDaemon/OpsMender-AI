@@ -296,7 +296,7 @@ async def test_email_settings_load_and_test_says_why(
 
 
 async def test_email_save_must_enter_the_password_again(
-    app, client, auth_headers, key_a, monkeypatch
+    app, client, auth_headers, key_a, monkeypatch, caplog
 ):
     await _save_email(app, client, auth_headers)
     async with app.state.session_factory() as db:
@@ -307,8 +307,10 @@ async def test_email_save_must_enter_the_password_again(
     path = f"/organizations/{TEST_ORG_ID}/email-settings"
 
     kept = {k: v for k, v in EMAIL.items() if k != "password"}
-    refused = await client.put(path, json=kept, headers=auth_headers)
+    with caplog.at_level(logging.WARNING):
+        refused = await client.put(path, json=kept, headers=auth_headers)
     assert refused.status_code == 400
+    _assert_log_names(caplog, "SMTP password")
     assert "SMTP password" in refused.json()["detail"]
     assert "Enter it again" in refused.json()["detail"]
     async with app.state.session_factory() as db:
@@ -460,12 +462,15 @@ async def test_voice_settings_load_test_says_why_and_a_save_must_enter_it_again(
     _assert_log_names(caplog, "voice auth token")
     _no_secret_in(page.text, test.text)
 
-    refused = await client.put(
-        "/api/v1/voice-settings",
-        json={"account_sid": "ACFAKE2"},
-        headers=auth_headers,
-    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        refused = await client.put(
+            "/api/v1/voice-settings",
+            json={"account_sid": "ACFAKE2"},
+            headers=auth_headers,
+        )
     assert refused.status_code == 400
+    _assert_log_names(caplog, "voice auth token")
     assert "voice auth token" in refused.json()["detail"]
     assert "Enter it again" in refused.json()["detail"]
     async with app.state.session_factory() as db:
@@ -613,6 +618,18 @@ async def test_turning_calling_off_keeps_the_token_and_pages_use_the_environment
     }
     assert len(requests) == 2
     assert all("/Accounts/ACENV/" in str(r.url) for r in requests)
+
+    # A save that leaves `enabled` out keeps calling off, so it needs no
+    # token either.
+    sid_only = await client.put(
+        "/api/v1/voice-settings",
+        json={"account_sid": "ACFAKE3"},
+        headers=auth_headers,
+    )
+    assert sid_only.status_code == 200, sid_only.text
+    assert sid_only.json()["enabled"] is False
+    assert sid_only.json()["account_sid"] == "ACFAKE3"
+    assert await _stored_values(app) == [before]
 
     # Turning it on again without the token is refused, as is any save
     # that leaves calling on.

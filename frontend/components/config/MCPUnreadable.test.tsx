@@ -73,7 +73,7 @@ describe("an MCP server whose stored values cannot be read", () => {
     renderSection(UNREADABLE, false);
     expect(
       screen.getAllByText(
-        "Stored token and environment values cannot be read: enter them again",
+        "Stored token and environment values cannot be read with this server's secret key",
       ).length,
     ).toBeGreaterThan(0);
   });
@@ -81,9 +81,13 @@ describe("an MCP server whose stored values cannot be read", () => {
   it("names only the token when only the token cannot be read", () => {
     renderSection({ ...UNREADABLE, env_vars_unreadable: false });
     expect(
-      screen.getAllByText("Stored token cannot be read: enter it again").length,
+      screen.getAllByText(
+        "Stored token cannot be read with this server's secret key",
+      ).length,
     ).toBeGreaterThan(0);
+    expect(screen.queryByText(/enter (it|them) again/)).toBeNull();
     openEdit();
+    expect(screen.getByText(/this page has no token field/)).toBeTruthy();
     expect(screen.getByText(/Saving here removes it/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: REMOVE })).toBeNull();
   });
@@ -96,11 +100,15 @@ describe("an MCP server whose stored values cannot be read", () => {
     });
     expect(screen.queryByText(/cannot be read/)).toBeNull();
     openEdit();
+    // No part of the notice: neither the cause nor the way out.
     expect(screen.queryByText(/cannot be read/)).toBeNull();
+    expect(screen.queryByText(/Putting back the secret key/)).toBeNull();
+    expect(screen.queryByText("opsmender doctor")).toBeNull();
+    expect(screen.queryByText(/opsmender rotate-secrets/)).toBeNull();
     expect(screen.queryByRole("button", { name: REMOVE })).toBeNull();
   });
 
-  it("removes the stored environment values after a confirmation", async () => {
+  it("removes the unreadable token with them, and says so", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     updateMCPServerMock.mockResolvedValue({ ...UNREADABLE });
     const onReload = renderSection(UNREADABLE);
@@ -114,11 +122,53 @@ describe("an MCP server whose stored values cannot be read", () => {
     expect(confirm).toHaveBeenCalledWith(
       expect.stringContaining('Remove the stored environment values of MCP server "kube"?'),
     );
+    expect(confirm.mock.calls[0][0]).toContain(
+      "The stored token, which cannot be read either, is removed as well.",
+    );
     expect(updateMCPServerMock).toHaveBeenCalledWith(
       "mcp-1",
-      expect.objectContaining({ clear_env_vars: true, env_vars: null }),
+      expect.objectContaining({
+        clear_env_vars: true,
+        env_vars: null,
+        clear_token: true,
+      }),
     );
     await waitFor(() => expect(onReload).toHaveBeenCalled());
+  });
+
+  it("leaves a readable token stored when it removes them", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    updateMCPServerMock.mockResolvedValue({ ...UNREADABLE });
+    renderSection({ ...UNREADABLE, token_unreadable: false });
+    openEdit();
+    fireEvent.click(screen.getByRole("button", { name: REMOVE }));
+    await waitFor(() => expect(updateMCPServerMock).toHaveBeenCalledTimes(1));
+    expect(confirm.mock.calls[0][0]).not.toMatch(/token/);
+    const payload = updateMCPServerMock.mock.calls[0][1];
+    expect(payload.clear_env_vars).toBe(true);
+    expect("clear_token" in payload).toBe(false);
+    expect("token" in payload).toBe(false);
+  });
+
+  it("cannot be pressed again while the removal is saving", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let finish: (value: MCPServerResponse) => void = () => {};
+    updateMCPServerMock.mockReturnValue(
+      new Promise<MCPServerResponse>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    renderSection(UNREADABLE);
+    openEdit();
+    fireEvent.click(screen.getByRole("button", { name: REMOVE }));
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: REMOVE }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true),
+    );
+    finish({ ...UNREADABLE });
+    await waitFor(() => expect(updateMCPServerMock).toHaveBeenCalledTimes(1));
   });
 
   it("removes nothing when the confirmation is declined", async () => {

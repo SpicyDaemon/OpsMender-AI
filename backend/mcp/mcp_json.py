@@ -372,13 +372,14 @@ class MCPJSONSyncer:
                     )
                     if unreadable:
                         result.replaced_unreadable.append(name)
+                        plural = unreadable[-1].endswith("s")
                         logger.warning(
                             "mcp_json: the stored %s of server %r could not be "
                             "read with this server's secret key and %s "
                             "replaced by the file's",
                             " and ".join(unreadable),
                             name,
-                            "were" if unreadable[-1].endswith("s") else "was",
+                            ("would be" if dry_run else "were" if plural else "was"),
                         )
 
             for name, row in existing_by_name.items():

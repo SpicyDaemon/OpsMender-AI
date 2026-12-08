@@ -691,7 +691,8 @@ async def _run_check(cfg: Config) -> int:
         if not servers:
             servers = await pool.list_servers(None, active_only=True)
         environment = await pool.list_servers(None, active_only=True)
-        print(f"Config OK: {len(servers)} MCP server(s) available\n")
+        cannot = f", {len(unreadable)} that cannot be read" if unreadable else ""
+        print(f"Config OK: {len(servers)} MCP server(s) available{cannot}\n")
 
         if not servers and not unreadable:
             print(

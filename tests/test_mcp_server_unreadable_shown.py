@@ -33,7 +33,7 @@ from tests.test_mcp_server_secrets_at_rest import (
     _run,
     _save,
 )
-from tests.test_ownership_lifecycle import _headers, _user
+from tests.test_ownership_lifecycle import TEST_ORG_ID, _headers, _user
 
 # M1-205's fixtures: its key (autouse), its SQLite database and its app.
 key = at_rest.key
@@ -152,6 +152,34 @@ async def test_the_mark_goes_once_the_values_are_entered_again_or_cleared(world)
     ) == (False, False)
 
 
+async def test_clearing_the_environment_keeps_a_readable_token(world):
+    """As the page's Remove control saves when only the environment cannot
+    be read: clear_env_vars and no token field. The token stays stored."""
+    from backend.mcp.pool import MCPServerPool
+
+    server_id = await _env_under_another_key(world)  # kube: token readable
+    cleared = await world.client.put(
+        f"/mcp-servers/{server_id}",
+        json={
+            "name": "kube",
+            "transport": "http",
+            "url": "https://mcp.example.test/mcp",
+            "env_vars": None,
+            "clear_env_vars": True,
+        },
+        headers=world.admin,
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert (cleared.json()["has_token"], cleared.json()["token_unreadable"]) == (
+        True,
+        False,
+    )
+    runtime = await MCPServerPool(world.app.state.session_factory).get_server(
+        TEST_ORG_ID, "kube"
+    )
+    assert (runtime.token, runtime.env) == (TOKEN, None)
+
+
 # ---------------------------------------------------------------------------
 # opsmender check
 # ---------------------------------------------------------------------------
@@ -227,10 +255,36 @@ def test_check_names_it_when_it_is_the_only_server(
     code, out = _check(db_url, tmp_path, capsys)
     assert code == 1, out
     assert "No MCP servers configured" not in out
+    assert "Config OK: 0 MCP server(s) available, 1 that cannot be read" in out
     assert (
         "[FAIL] kube (http): The stored environment values of MCP server kube "
         "cannot be read" in out
     )
+
+
+def test_check_leaves_out_an_inactive_server_it_cannot_read(
+    db_url, tmp_path, monkeypatch, capsys
+):
+    """As `run` uses only active servers, an inactive one is not checked,
+    readable or not."""
+
+    async def plant(factory):
+        await _save(factory)
+        await _save(factory, name="fine", token="fake-fine-token", env={"A": "1"})
+        await _under_another_key(factory, "kube", token=True, env=True)
+        async with factory() as db:
+            await db.execute(
+                text("UPDATE mcp_servers SET is_active = 0 WHERE name = 'kube'")
+            )
+            await db.commit()
+
+    _run(db_url, plant)
+    _fake_mcp(monkeypatch)
+    code, out = _check(db_url, tmp_path, capsys)
+    assert code == 0, out
+    assert "[OK] fine (http)" in out
+    assert "kube" not in out
+    assert "cannot be read" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -337,6 +391,33 @@ def test_the_reconcile_keeps_what_it_cannot_read_and_says_so(db_url, tmp_path, c
         "fine": (URL + "/fine", {"A": "1"}),
         "new": (URL + "/new", None),
     }
+
+
+def test_a_dry_run_says_what_would_be_replaced(db_url, tmp_path, caplog):
+    from backend.mcp.mcp_json import MCPJSONSyncer
+
+    _run(db_url, _plant_for_reconcile)
+    before = _run(db_url, _columns)
+    path = _reconcile_file(tmp_path)
+
+    async def reconcile(factory):
+        syncer = MCPJSONSyncer(factory, path=path, enabled=True)
+        return await syncer.reconcile_on_startup(ORG_ID, dry_run=True)
+
+    with caplog.at_level("WARNING", logger="backend.mcp.mcp_json"):
+        result = _run(db_url, reconcile)
+    assert result.replaced_unreadable == ["env-replaced"]
+    assert _run(db_url, _columns) == before
+    replaced = [
+        record.getMessage()
+        for record in caplog.records
+        if "env-replaced" in record.getMessage()
+    ]
+    assert replaced == [
+        "mcp_json: the stored environment values of server 'env-replaced' "
+        "could not be read with this server's secret key and would be "
+        "replaced by the file's"
+    ]
 
 
 def test_mcp_reload_prints_both(db_url, tmp_path, capsys):

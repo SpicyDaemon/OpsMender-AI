@@ -1334,6 +1334,8 @@ type MCPFormState = {
   is_active: boolean;
   // Remove the stored environment values this server's key cannot read.
   clearEnvVars?: boolean;
+  // Leave the stored token as it is (sends no clear_token).
+  keepToken?: boolean;
 };
 
 // Minimal shlex-like split that handles the common case (whitespace
@@ -1431,15 +1433,15 @@ const MCP_SERVER_TEMPLATES: MCPServerTemplate[] = [
 ];
 
 // What of a server's stored values this server's secret key cannot read
-// (M1-211), for its row.
+// (M1-211), for its row: true for every reader; the way out is in the
+// edit dialog.
 function mcpUnreadableNotice(server: MCPServerResponse): string | null {
   const what = [
     server.token_unreadable ? "token" : null,
     server.env_vars_unreadable ? "environment values" : null,
   ].filter(Boolean);
   if (what.length === 0) return null;
-  const them = server.env_vars_unreadable ? "them" : "it";
-  return `Stored ${what.join(" and ")} cannot be read: enter ${them} again`;
+  return `Stored ${what.join(" and ")} cannot be read with this server's secret key`;
 }
 
 function envObjectToPairs(
@@ -1526,6 +1528,8 @@ function buildMCPPayload(form: MCPFormState): {
     // action, which doesn't go through this payload.
     clear_token: true,
   };
+  // Removing unreadable environment values leaves a readable token stored.
+  if (form.keepToken) delete payload.clear_token;
 
   return { payload };
 }
@@ -1593,13 +1597,22 @@ function MCPServerModal({
   }
 
   async function removeStoredEnv() {
+    // An unreadable token goes too (a save cannot keep it); a readable one
+    // stays stored.
+    const tokenToo = Boolean(initialServer?.token_unreadable);
     const confirmed = window.confirm(
       `Remove the stored environment values of MCP server "${initialServer?.name}"? ` +
         "They cannot be read with this server's secret key, and putting " +
-        "the key back will not bring them back once they are removed.",
+        "the key back will not bring them back once they are removed." +
+        (tokenToo
+          ? " The stored token, which cannot be read either, is removed as well."
+          : ""),
     );
     if (!confirmed) return;
-    await onSubmit({ ...form, envPairs: [], clearEnvVars: true }, "save");
+    await onSubmit(
+      { ...form, envPairs: [], clearEnvVars: true, keepToken: !tokenToo },
+      "save",
+    );
   }
 
   // Templates are only offered when creating a new server. Hiding the
@@ -1722,8 +1735,11 @@ function MCPServerModal({
                 {initialServer.token_unreadable ? (
                   <p>
                     The stored token cannot be read with this server&apos;s
-                    secret key. Saving here removes it, as every save from this
-                    page does.
+                    secret key, and this page has no token field. Saving here
+                    removes it, as every save from this page does; then set it
+                    again through the API (<code>token</code> in{" "}
+                    <code>PUT /mcp-servers/&#123;id&#125;</code>) or an mcp.json
+                    entry&apos;s <code>Authorization: Bearer</code> header.
                   </p>
                 ) : null}
                 <p>

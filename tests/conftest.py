@@ -18,6 +18,9 @@ os.environ.setdefault("OPSMENDER_ENVIRONMENT", "development")
 # ./logs of the repository. Tests of the log file set their own path.
 os.environ.setdefault("OPSMENDER_LOG_FILE", "off")
 
+# Registers the listener on every engine before any fixture runs (M1-206).
+from tests import encrypted_writes  # noqa: E402
+
 
 def pytest_addoption(parser):
     parser.addoption(
@@ -37,13 +40,27 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
-@pytest.fixture(autouse=True)
-def _encrypted_values_are_listed():
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item, nextitem):
     """A test that writes an encrypted value where the key rotation does not
-    read it fails (M1-206); see tests/encrypted_writes.py. What a wider
-    fixture wrote before the test counts for it."""
-    from tests import encrypted_writes
+    read it fails at its teardown (M1-206); see tests/encrypted_writes.py.
+    Checked once the test's teardown is over, so what the test's setup,
+    call and teardown wrote counts, with the wider fixtures set up or torn
+    down there."""
+    try:
+        return (yield)
+    finally:
+        missed = encrypted_writes.take()
+        if missed:
+            raise AssertionError(encrypted_writes.report(missed))
 
-    yield
+
+def pytest_sessionfinish(session):
+    """What was written after the last test's teardown."""
     missed = encrypted_writes.take()
-    assert not missed, encrypted_writes.report(missed)
+    if missed:
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None:
+            reporter.write_line(encrypted_writes.report(missed), red=True)
+        if session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED

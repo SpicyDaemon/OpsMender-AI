@@ -4,10 +4,11 @@ and their rotation from an old key to the current one (M1-197).
 :data:`ENCRYPTED_COLUMNS` is the one inventory: ``opsmender rotate-secrets``
 rewrites what it lists and the doctor's "Stored credentials" check reads
 the same list, so the two cannot drift. A test that writes a value
-encrypted with the secret key anywhere this list does not name fails
-(``tests/encrypted_writes.py`` watches every write of the test suite);
-``tests/test_rotate_secrets.py`` fails when a column named ``*_encrypted``
-or a new encrypting call site is added without being listed here.
+encrypted with the secret key, through an SQLAlchemy insert or update,
+anywhere this list does not name fails (``tests/encrypted_writes.py``
+says what it sees); ``tests/test_rotate_secrets.py`` fails when a column
+named ``*_encrypted`` or a new encrypting call site is added without
+being listed here.
 
 Nothing here prints, logs or raises with a stored value or a key in it: a
 row is named by its table, id, column and, in a JSON object, its field.

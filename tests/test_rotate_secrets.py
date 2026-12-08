@@ -1203,26 +1203,41 @@ def _encrypting_calls(sources) -> tuple[dict[str, int], set[str]]:
     return found, ciphers
 
 
+def _named_but_not_listed(entries) -> set[tuple[str, str]]:
+    """The columns named ``*_encrypted`` that *entries* do not list. A listed
+    column of another name, or another sealed JSON column, is held to the
+    rotation by COLUMNS and by tests/encrypted_writes.py (M1-206)."""
+    named = {
+        (table.name, column.name)
+        for table in Base.metadata.sorted_tables
+        for column in table.columns
+        if column.name.endswith("_encrypted")
+    }
+    return named - {(entry.table, entry.column) for entry in entries}
+
+
 class TestInventoryGuards:
     def test_the_inventory_is_every_encrypted_column(self):
         from backend.auth.stored_secrets import ENCRYPTED_COLUMNS
 
         listed = [(entry.table, entry.column) for entry in ENCRYPTED_COLUMNS]
         assert listed == [(table, column) for table, _, column in COLUMNS]
-        named = {
-            (table.name, column.name)
-            for table in Base.metadata.sorted_tables
-            for column in table.columns
-            if column.name.endswith("_encrypted")
+        assert _named_but_not_listed(ENCRYPTED_COLUMNS) == set()
+
+    def test_a_listed_column_of_another_name_is_accepted(self):
+        """M1-206: a column not named ``*_encrypted``, or a second sealed
+        JSON column, may be listed; a named column must still be."""
+        from backend.auth.stored_secrets import ENCRYPTED_COLUMNS, EncryptedColumn
+        from backend.db.models import IntegrationConnector
+
+        others = [
+            EncryptedColumn(IntegrationConnector, "base_url", "x"),
+            EncryptedColumn(IntegrationConnector, "config", "x", sealed=True),
+        ]
+        assert _named_but_not_listed([*ENCRYPTED_COLUMNS, *others]) == set()
+        assert _named_but_not_listed(ENCRYPTED_COLUMNS[1:]) == {
+            ("integration_connectors", "auth_encrypted")
         }
-        assert named == {
-            (entry.table, entry.column)
-            for entry in ENCRYPTED_COLUMNS
-            if not entry.sealed
-        }
-        assert [
-            (entry.table, entry.column) for entry in ENCRYPTED_COLUMNS if entry.sealed
-        ] == [("bot_connectors", "credentials")]
 
     def test_every_encrypting_call_site_is_known(self):
         found, ciphers = _encrypting_calls(_python_sources())
@@ -1234,4 +1249,8 @@ class TestInventoryGuards:
         scratch = ("backend/scratch.py", ast.parse("seal(value)\nencrypt_secret(x)"))
         found, _ = _encrypting_calls([*_python_sources(), scratch])
         assert found != ENCRYPTING_CALLS
-        assert found == {**ENCRYPTING_CALLS, "backend/scratch.py": 2}
+        # Counted, the guard's comparison holds again.
+        counted = {**ENCRYPTING_CALLS, "backend/scratch.py": 2}
+        assert found == counted
+        found, _ = _encrypting_calls([*_python_sources(), scratch, scratch])
+        assert found != counted

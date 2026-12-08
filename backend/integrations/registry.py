@@ -487,6 +487,79 @@ _AUTH_FIELDS: dict[str, dict[str, tuple[IntegrationFieldSpec, ...]]] = {
     },
 }
 
+# The other names a kind's adapter reads in place of a required credential
+# (M1-213), so an API client that sends one is not refused: kind, sign-in
+# method, then the credential the method lists and, in the adapter's order,
+# what it takes instead. A tuple of names is taken only when all are set.
+# The form asks for the listed names only. Sentry, New Relic and Splunk
+# have no adapter, so none is declared for them.
+_ATLASSIAN_ALTERNATIVES = {
+    "pat": {"api_token": ("token",)},
+    "basic": {"username": ("email",), "password": ("api_token",)},
+}
+_TOKEN_OR_ACCESS_TOKEN = {
+    "pat": {"token": ("access_token",)},
+    "oauth": {"access_token": ("token",)},
+}
+_API_KEY_OR_ACCESS_TOKEN = {
+    "api_key": {"api_key": ("access_token",)},
+    "oauth": {"access_token": ("api_key",)},
+}
+_ANSIBLE_TOKEN = ("access_token", "token")
+_CREDENTIAL_ALTERNATIVES: dict[
+    str, dict[str, dict[str, tuple[str | tuple[str, ...], ...]]]
+] = {
+    # A cached installation token is used as it is, without the app's keys.
+    "github": {
+        "app": {
+            name: ("installation_token",)
+            for name in ("app_id", "installation_id", "private_key")
+        }
+    },
+    "gitlab": _TOKEN_OR_ACCESS_TOKEN,
+    "gitea": {"pat": {"token": ("api_token",)}},
+    "bitbucket": {"pat": {"api_token": ("token",)}},
+    "azure_devops": _TOKEN_OR_ACCESS_TOKEN,
+    "jira": _ATLASSIAN_ALTERNATIVES,
+    "confluence": _ATLASSIAN_ALTERNATIVES,
+    "linear": _API_KEY_OR_ACCESS_TOKEN,
+    "notion": _API_KEY_OR_ACCESS_TOKEN,
+    "google_docs": {"custom": {"client_email": ("service_account_email",)}},
+    "jenkins": {
+        "basic": {"password": ("api_token", "token")},
+        "pat": {"api_token": ("token", "password")},
+    },
+    "azure_pipelines": _TOKEN_OR_ACCESS_TOKEN,
+    "terraform_cloud": {"api_key": {"api_key": ("token",)}},
+    "argocd": {
+        "pat": {"token": ("access_token", "api_key")},
+        "oauth": {"access_token": ("token", "api_key")},
+    },
+    # The adapter sends a token when there is one, whatever the sign-in
+    # method, and a username and password otherwise.
+    "ansible": {
+        "pat": {"token": ("access_token", ("username", "password"))},
+        "basic": {"username": _ANSIBLE_TOKEN, "password": _ANSIBLE_TOKEN},
+    },
+    "statuspage": {"api_key": {"api_key": ("token",)}},
+    # The adapter sends the request headers and a bearer token, whatever the
+    # sign-in method; Test needs one of them to carry a credential.
+    "kubernetes": {
+        "pat": {"token": ("access_token", "headers")},
+        "custom": {"headers": ("token", "access_token")},
+    },
+    "zendesk": {"basic": {"api_token": ("token",)}},
+    "freshservice": {"api_key": {"api_key": ("token",)}},
+    "asana": {
+        "pat": {"token": ("access_token", "pat")},
+        "oauth": {"access_token": ("token", "pat")},
+    },
+    "custom": {
+        "pat": {"token": ("access_token",)},
+        "api_key": {"api_key": ("token",)},
+    },
+}
+
 
 def _updatable_fields() -> IntegrationFieldSpec:
     """Fields an admin lets the AI change besides the kind's own list
@@ -1031,10 +1104,22 @@ def missing_required_credentials(
     kind: str, auth_type: str, auth: dict[str, Any] | None
 ) -> list[str]:
     """The labels of the credentials the kind's sign-in method requires
-    that ``auth`` leaves empty (M1-198). An empty object counts as empty."""
+    that ``auth`` leaves empty (M1-198). An empty object counts as empty.
+    A credential is not empty when ``auth`` holds another name the adapter
+    reads in its place (M1-213); the label is the listed one."""
     auth = auth or {}
+    alternatives = _CREDENTIAL_ALTERNATIVES.get(kind, {}).get(auth_type, {})
     return [
         field.label
         for field in field_schema(kind, auth_type)[0]
-        if field.required and not str(auth.get(field.name) or "").strip()
+        if field.required
+        and not any(
+            _filled(auth, option)
+            for option in (field.name, *alternatives.get(field.name, ()))
+        )
     ]
+
+
+def _filled(auth: dict[str, Any], option: str | tuple[str, ...]) -> bool:
+    names = (option,) if isinstance(option, str) else option
+    return all(str(auth.get(name) or "").strip() for name in names)

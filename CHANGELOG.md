@@ -134,6 +134,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   required for a token, as Jira's is not: a Server or Data Center token
   needs none, and the form no longer asks for it on Cloud, where Test and
   every call still refuse a token without it, with the reason.
+- The check that refuses a connector while a required credential is
+  empty now also counts the other names its adapter reads in place of a
+  listed credential, so a working setup an API client saved before is not
+  refused: for example an `access_token` for a GitLab token, a `token`
+  for an API key or a Jenkins password, Google's `service_account_email`,
+  a Kubernetes token under the Custom headers sign-in method or request
+  headers under the token method, a GitHub App's cached installation
+  token alone, and an Ansible username and password under the token
+  method. A connector with nothing its adapter reads is still refused,
+  and the message still names the credentials the form asks for. Moving
+  a connector to another address takes these names too when its
+  credentials are entered again.
 - The example plan the plan prompt shows names no tool. It was one action
   of a cluster's tools, `get_pods` with a `namespace`, whatever tools the
   session had, so a session whose tools come from a compute, storage or

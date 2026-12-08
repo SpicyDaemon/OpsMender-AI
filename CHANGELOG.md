@@ -157,15 +157,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load, and their **Test** says "The stored SMTP password cannot be read
   with this server's secret key" (or "voice auth token") and how to get
   out. Saving the SSO, email or voice settings without entering that
-  secret again answers 400 and changes nothing, instead of keeping a
-  value the server cannot open; saving a new one works. A password reset
-  or an invite still returns its link and says why no email was sent; a
-  scheduled report records the cause as its last error, without a
-  traceback; a page or a staged notification by SMS or voice call is
+  secret again answers 400 and changes nothing, instead of keeping in
+  use a value the server cannot open; saving a new one works. A save
+  that turns SSO or calling off needs no secret and keeps the stored one
+  as it is, as before, so turning calling off still sends SMS and voice
+  pages through the environment's account where one is set. A password
+  reset or an invite still returns its link and says why no email was
+  sent; a scheduled report records the cause as its last error, without
+  a traceback; a page or a staged notification by SMS or voice call is
   recorded as a failed delivery with the cause; the channel availability
   My Routing reads answers SMS and voice unavailable, and its test names
   the cause; a responder request's email is skipped. The server log
-  names the stored secret, `opsmender doctor` and
+  names the stored secret, its workspace, `opsmender doctor` and
   `opsmender rotate-secrets --old-key-env NAME`, never the secret. A
   server with no key configured at all still fails as before.
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force

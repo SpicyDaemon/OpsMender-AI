@@ -193,13 +193,17 @@ async def update_notification_settings(
     )
 
 
-def check_kept_secret(ciphertext: str | None, what: str) -> None:
-    """Refuse, with 400, a save that would keep a stored secret this
-    server's key cannot open: neither kept unreadable nor dropped."""
+def check_kept_secret(ciphertext: str | None, what: str, org_id: object) -> None:
+    """Refuse, with 400, a save that would keep in use a stored secret this
+    server's key cannot open: neither kept unreadable nor dropped. With no
+    key configured at all nothing can be judged, so the save goes on and
+    the secret's use fails as loudly as before."""
     if not ciphertext:
         return
     try:
-        open_stored_secret(ciphertext, what)
+        open_stored_secret(ciphertext, what, org_id)
+    except RuntimeError:
+        return
     except StoredSecretUnreadable as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=exc.not_kept
@@ -280,7 +284,7 @@ async def upsert_email_settings(
         encrypted = encrypt_secret(body.password)
     elif existing is not None:
         encrypted = None
-        check_kept_secret(existing.password_encrypted, SMTP_PASSWORD)
+        check_kept_secret(existing.password_encrypted, SMTP_PASSWORD, org_id)
     else:
         encrypted = ""
     row = await OrgEmailSettingsRepo.upsert(
@@ -525,7 +529,12 @@ async def upsert_organization_sso(
         encrypted = encrypt_secret(req.client_secret)
     elif existing is not None:
         encrypted = ""  # signals "keep existing" to the repo
-        check_kept_secret(existing.client_secret_encrypted, SSO_CLIENT_SECRET)
+        if req.is_active:
+            # Turning SSO off keeps the stored value as it is and needs
+            # none, as on main.
+            check_kept_secret(
+                existing.client_secret_encrypted, SSO_CLIENT_SECRET, org_id
+            )
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

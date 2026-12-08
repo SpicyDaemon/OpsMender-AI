@@ -102,7 +102,7 @@ async def _resolve_active_sso(
         )
     try:
         plaintext_secret = open_stored_secret(
-            sso.client_secret_encrypted, SSO_CLIENT_SECRET
+            sso.client_secret_encrypted, SSO_CLIENT_SECRET, org.id
         )
     except StoredSecretUnreadable:
         # Fails closed, with no other sign-in in its place. The visitor is

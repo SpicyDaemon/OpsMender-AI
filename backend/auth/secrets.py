@@ -141,8 +141,9 @@ class StoredSecretUnreadable(ValueError):
         )
 
 
-def open_stored_secret(ciphertext: str, what: str) -> str:
-    """``decrypt_secret`` for a stored setting's secret named *what*.
+def open_stored_secret(ciphertext: str, what: str, org_id: object) -> str:
+    """``decrypt_secret`` for the secret named *what* that workspace
+    *org_id*'s settings store.
 
     A value the key cannot open is logged once, with the cause and the way
     out, and raised as :class:`StoredSecretUnreadable`. A missing key still
@@ -152,11 +153,13 @@ def open_stored_secret(ciphertext: str, what: str) -> str:
         return decrypt_secret(ciphertext)
     except ValueError as exc:
         logger.warning(
-            "The stored %s cannot be opened with the secret key in force "
+            "The stored %s of workspace %s cannot be opened with the secret "
+            "key in force "
             "(the key changed, or another server stored it). Run opsmender "
             "doctor to list the stored secrets the key cannot open, and "
             "opsmender rotate-secrets --old-key-env NAME to move them to the "
             "key in force.",
             what,
+            org_id,
         )
         raise StoredSecretUnreadable(what) from exc

@@ -36,7 +36,7 @@ async def resolve_email_settings(
     row = await OrgEmailSettingsRepo.get_for_org(db, org_id)
     if row is not None:
         password = (
-            open_stored_secret(row.password_encrypted, SMTP_PASSWORD)
+            open_stored_secret(row.password_encrypted, SMTP_PASSWORD, org_id)
             if row.password_encrypted
             else None
         )

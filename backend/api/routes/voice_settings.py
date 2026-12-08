@@ -82,11 +82,18 @@ async def put_voice_settings(
     user: User = Depends(require_role("admin")),
 ):
     existing = await OrgVoiceSettingsRepo.get_for_org(db, org_id)
+    enabled = (
+        bool(body.enabled)
+        if body.enabled is not None
+        else (bool(existing.enabled) if existing is not None else True)
+    )
     auth_token_encrypted: str | None
     if body.auth_token is None:
         auth_token_encrypted = None
-        if existing is not None:
-            check_kept_secret(existing.auth_token_encrypted, VOICE_AUTH_TOKEN)
+        if existing is not None and enabled:
+            # Turning calling off keeps the stored token as it is and needs
+            # none: paging then uses the environment's account, as on main.
+            check_kept_secret(existing.auth_token_encrypted, VOICE_AUTH_TOKEN, org_id)
     else:
         token = body.auth_token.strip()
         auth_token_encrypted = encrypt_secret(token) if token else ""
@@ -110,11 +117,7 @@ async def put_voice_settings(
             if body.voice_from_number is not None
             else (existing.voice_from_number if existing is not None else None)
         ),
-        enabled=(
-            bool(body.enabled)
-            if body.enabled is not None
-            else (bool(existing.enabled) if existing is not None else True)
-        ),
+        enabled=enabled,
     )
     await AuditEntryRepo.create(
         db,

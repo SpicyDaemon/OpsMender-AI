@@ -2044,14 +2044,17 @@ class ModelConfigRepo:
         """The workspace's configs marked default, the one in use first.
 
         The writers keep one default per workspace, but a database written
-        another way can hold more. The earliest created wins, then the
-        lowest id, which PostgreSQL and SQLite order alike.
+        another way can hold more. An enabled config wins, then the earliest
+        created, then the lowest id, which PostgreSQL and SQLite order
+        alike. A single default is returned even when it is disabled.
         """
         stmt = (
             select(ModelConfig)
             .where(ModelConfig.org_id == org_id)
             .where(ModelConfig.is_default)
-            .order_by(ModelConfig.created_at, ModelConfig.id)
+            .order_by(
+                ModelConfig.is_active.desc(), ModelConfig.created_at, ModelConfig.id
+            )
         )
         result = await db.execute(stmt)
         return result.scalars().all()

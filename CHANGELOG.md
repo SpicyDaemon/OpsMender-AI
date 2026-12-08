@@ -152,15 +152,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   env settings at startup, and the seed's "Claude Sonnet (default)". Every
   place that reads the default (the session page, starting and running an AI
   session, chat replies, alert intake, Skill Studio and the Models page's
-  first-run status) now takes the earliest created of them. The seed makes
-  its own config the only default, keeping the server's config as another
-  one, and any other code that writes a new default config (the server's
-  startup config, the development seed) clears the others in its workspace,
-  as choosing a default already did. `opsmender doctor`'s new "Default
-  model" check names a workspace with more than one default, its configs and
-  the one in use; choosing a default on the Models page, or with `POST
-  /models/configs/{id}/set-default`, clears the others. Nothing changes a
-  stored row on its own.
+  first-run status) now takes an enabled one first, then the earliest
+  created, then the lowest id; a single default is used as before, even when
+  disabled. The seed makes its own config the only default, keeping the
+  server's config as another one, and any other code that writes a new
+  default config (the server's startup config, the development seed) clears
+  the others in its workspace, as choosing a default already did. Nothing
+  changes a stored row on its own, so a database seeded that way before this
+  release keeps both: the server uses the startup config, created first,
+  while the seed's running and awaiting-approval sessions stay on "Claude
+  Sonnet (default)". `opsmender doctor`'s new "Default model" check names
+  such a workspace, its configs and the one in use. Choosing a default
+  clears the others: the Default button on the Models page, shown on a
+  config not marked default, or `POST /models/configs/{id}/set-default` for
+  any config.
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,

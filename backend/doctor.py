@@ -626,7 +626,8 @@ def _under_earlier_key(found, keys) -> str:
 async def check_default_model(factory: async_sessionmaker | None) -> list[CheckResult]:
     """Name each workspace with more than one model config marked default.
 
-    The server uses the earliest created one; nothing here changes a row.
+    The server uses the first enabled one, earliest created; nothing here
+    changes a row.
     """
     name = "Default model"
     if factory is None:
@@ -655,7 +656,8 @@ async def check_default_model(factory: async_sessionmaker | None) -> list[CheckR
             "warn",
             f"{len(names)} model configs are marked default: "
             + ", ".join(f"'{item}'" for item in names)
-            + f". The server uses '{names[0]}', the earliest created. Choosing "
+            + f". The server uses '{names[0]}', the earliest created of the "
+            "enabled ones (of all of them when none is enabled). Choosing "
             "a default clears the others: the Default button of a config not "
             "marked default on the Models page, or "
             "POST /models/configs/{id}/set-default for any config.",

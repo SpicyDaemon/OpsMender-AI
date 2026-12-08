@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 from typing import NamedTuple
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+
+logger = logging.getLogger(__name__)
 
 
 # Where the key comes from when no secret is set anywhere.
@@ -114,3 +117,46 @@ def decrypt_secret(ciphertext: str) -> str:
         raise ValueError(
             "Failed to decrypt secret. The encryption key has changed."
         ) from exc
+
+
+class StoredSecretUnreadable(ValueError):
+    """A stored setting's secret this server's key cannot open. The message
+    names it (``what``) and the way out, never its value."""
+
+    def __init__(self, what: str) -> None:
+        self.what = what
+        super().__init__(
+            f"The stored {what} cannot be read with this server's secret key "
+            "(the key changed, or another server saved it). Enter it again, "
+            "or run opsmender rotate-secrets with the old key."
+        )
+
+    @property
+    def not_kept(self) -> str:
+        """The answer to a save that would keep it as it is."""
+        return (
+            f"The stored {self.what} cannot be read with this server's secret "
+            "key (the key changed, or another server saved it), so it cannot "
+            "be kept. Enter it again."
+        )
+
+
+def open_stored_secret(ciphertext: str, what: str) -> str:
+    """``decrypt_secret`` for a stored setting's secret named *what*.
+
+    A value the key cannot open is logged once, with the cause and the way
+    out, and raised as :class:`StoredSecretUnreadable`. A missing key still
+    raises ``RuntimeError``.
+    """
+    try:
+        return decrypt_secret(ciphertext)
+    except ValueError as exc:
+        logger.warning(
+            "The stored %s cannot be opened with the secret key in force "
+            "(the key changed, or another server stored it). Run opsmender "
+            "doctor to list the stored secrets the key cannot open, and "
+            "opsmender rotate-secrets --old-key-env NAME to move them to the "
+            "key in force.",
+            what,
+        )
+        raise StoredSecretUnreadable(what) from exc

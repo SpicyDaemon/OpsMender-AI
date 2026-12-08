@@ -9,9 +9,11 @@ from typing import Mapping
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.auth.secrets import decrypt_secret
+from backend.auth.secrets import open_stored_secret
 from backend.db.repos import OrgVoiceSettingsRepo
 from backend.paging.channels import SMSChannel, VoiceChannel
+
+VOICE_AUTH_TOKEN = "voice auth token"
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,9 @@ async def resolve_voice_settings(
     org_id,
     env: Mapping[str, str] | None = None,
 ) -> ResolvedVoiceSettings | None:
+    """The workspace's saved settings, else the environment's. Raises
+    ``StoredSecretUnreadable`` when the saved token cannot be opened with
+    this server's key; it does not fall back to the environment."""
     row = await OrgVoiceSettingsRepo.get_for_org(db, org_id)
     if (
         row is not None
@@ -64,7 +69,7 @@ async def resolve_voice_settings(
     ):
         return ResolvedVoiceSettings(
             account_sid=row.account_sid,
-            auth_token=decrypt_secret(row.auth_token_encrypted),
+            auth_token=open_stored_secret(row.auth_token_encrypted, VOICE_AUTH_TOKEN),
             sms_from_number=row.sms_from_number,
             voice_from_number=row.voice_from_number or row.sms_from_number,
             source="database",

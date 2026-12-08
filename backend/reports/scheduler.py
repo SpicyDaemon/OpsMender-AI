@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from backend.auth.secrets import StoredSecretUnreadable
 from backend.db.repos import ReportScheduleRepo
 from backend.reports.email import build_email_channel, resolve_email_settings
 from backend.reports.service import build_incident_report, render_report
@@ -143,6 +144,8 @@ class ReportScheduler:
                             if attempt.status != "sent":
                                 failures.append(f"{recipient}: {attempt.error}")
                         error = "; ".join(failures) or None
+                except StoredSecretUnreadable as exc:
+                    error = str(exc)  # logged once where it was found
                 except Exception as exc:  # noqa: BLE001
                     error = str(exc)
                     logger.exception("Scheduled report %s failed", schedule.id)

@@ -6,9 +6,11 @@ from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.auth.secrets import decrypt_secret
+from backend.auth.secrets import open_stored_secret
 from backend.config_loader import AppConfig
 from backend.db.repos import OrgEmailSettingsRepo
+
+SMTP_PASSWORD = "SMTP password"
 
 
 @dataclass(frozen=True)
@@ -28,10 +30,15 @@ async def resolve_email_settings(
     *,
     config: AppConfig | None = None,
 ) -> ResolvedEmailSettings | None:
+    """The workspace's SMTP settings, else the environment's. Raises
+    ``StoredSecretUnreadable`` when the saved password cannot be opened
+    with this server's key; it does not fall back to the environment."""
     row = await OrgEmailSettingsRepo.get_for_org(db, org_id)
     if row is not None:
         password = (
-            decrypt_secret(row.password_encrypted) if row.password_encrypted else None
+            open_stored_secret(row.password_encrypted, SMTP_PASSWORD)
+            if row.password_encrypted
+            else None
         )
         return ResolvedEmailSettings(
             host=row.host,

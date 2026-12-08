@@ -36,7 +36,7 @@ from backend.auth.oidc import (
     build_authorize_url,
     exchange_code,
 )
-from backend.auth.secrets import decrypt_secret
+from backend.auth.secrets import StoredSecretUnreadable, open_stored_secret
 from backend.db.models import Organization
 from backend.db.repos import OrganizationRepo, OrgSSOConfigRepo, UserRepo
 
@@ -44,6 +44,9 @@ router = APIRouter(prefix="/auth/sso", tags=["sso"])
 
 
 _STATE_TTL_SECONDS = 300  # 5 minutes
+
+SSO_CLIENT_SECRET = "SSO client secret"
+SSO_UNAVAILABLE = "Single sign-on is not available. Contact an administrator."
 
 
 def _build_redirect_uri(request: Request, slug: str) -> str:
@@ -98,9 +101,18 @@ async def _resolve_active_sso(
             detail="SSO is not enabled for this organization.",
         )
     try:
-        plaintext_secret = decrypt_secret(sso.client_secret_encrypted)
-    except ValueError as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        plaintext_secret = open_stored_secret(
+            sso.client_secret_encrypted, SSO_CLIENT_SECRET
+        )
+    except StoredSecretUnreadable:
+        # Fails closed, with no other sign-in in its place. The visitor is
+        # told no more than this; the server log names the cause. 503: a
+        # server-side condition the visitor cannot fix, and not a status
+        # the callback's sign-in throttle counts.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=SSO_UNAVAILABLE,
+        )
     config = OIDCClientConfig(
         discovery_url=sso.discovery_url,
         client_id=sso.client_id,

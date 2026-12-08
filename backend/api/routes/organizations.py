@@ -25,7 +25,11 @@ from backend.api.schemas import (
     OrgSSOConfigResponse,
     TenantContextResponse,
 )
-from backend.auth.secrets import encrypt_secret
+from backend.auth.secrets import (
+    StoredSecretUnreadable,
+    encrypt_secret,
+    open_stored_secret,
+)
 from backend.db.repos import (
     OrganizationDomainRepo,
     OrgEmailSettingsRepo,
@@ -33,7 +37,13 @@ from backend.db.repos import (
     OrgSAMLConfigRepo,
     OrgSSOConfigRepo,
 )
-from backend.reports.email import build_email_channel, resolve_email_settings
+from backend.api.routes.sso import SSO_CLIENT_SECRET
+from backend.reports.email import (
+    SMTP_PASSWORD,
+    ResolvedEmailSettings,
+    build_email_channel,
+    resolve_email_settings,
+)
 
 # Every route here names a workspace in its path: only the caller's own.
 router = APIRouter(
@@ -183,6 +193,19 @@ async def update_notification_settings(
     )
 
 
+def check_kept_secret(ciphertext: str | None, what: str) -> None:
+    """Refuse, with 400, a save that would keep a stored secret this
+    server's key cannot open: neither kept unreadable nor dropped."""
+    if not ciphertext:
+        return
+    try:
+        open_stored_secret(ciphertext, what)
+    except StoredSecretUnreadable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=exc.not_kept
+        ) from exc
+
+
 @router.get(
     "/{org_id}/email-settings",
     response_model=OrgEmailSettingsResponse,
@@ -195,7 +218,20 @@ async def get_email_settings(
     if await OrganizationRepo.get_by_id(db, org_id) is None:
         raise HTTPException(status_code=404, detail="Organization not found")
     row = await OrgEmailSettingsRepo.get_for_org(db, org_id)
-    settings = await resolve_email_settings(db, org_id)
+    try:
+        settings = await resolve_email_settings(db, org_id)
+    except StoredSecretUnreadable:
+        # The page still loads; it never shows the password. Test and a
+        # save that keeps it say it cannot be read.
+        settings = ResolvedEmailSettings(
+            host=row.host,
+            port=row.port,
+            security=row.security,
+            username=row.username,
+            password=None,
+            from_name=row.from_name,
+            from_address=row.from_address,
+        )
     if settings is None:
         return OrgEmailSettingsResponse(
             org_id=org_id,
@@ -218,7 +254,9 @@ async def get_email_settings(
         username=settings.username,
         from_name=settings.from_name,
         from_address=settings.from_address,
-        has_password=bool(settings.password),
+        has_password=(
+            bool(row.password_encrypted) if row is not None else bool(settings.password)
+        ),
         source="database" if row is not None else "environment",
     )
 
@@ -242,6 +280,7 @@ async def upsert_email_settings(
         encrypted = encrypt_secret(body.password)
     elif existing is not None:
         encrypted = None
+        check_kept_secret(existing.password_encrypted, SMTP_PASSWORD)
     else:
         encrypted = ""
     row = await OrgEmailSettingsRepo.upsert(
@@ -294,7 +333,10 @@ async def test_email_settings(
     body: EmailSettingsTestRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    settings = await resolve_email_settings(db, org_id)
+    try:
+        settings = await resolve_email_settings(db, org_id)
+    except StoredSecretUnreadable as exc:
+        return EmailSettingsTestResponse(success=False, detail=str(exc))
     if settings is None:
         return EmailSettingsTestResponse(success=False, detail="SMTP not configured")
     attempt = await build_email_channel(settings).send(
@@ -483,6 +525,7 @@ async def upsert_organization_sso(
         encrypted = encrypt_secret(req.client_secret)
     elif existing is not None:
         encrypted = ""  # signals "keep existing" to the repo
+        check_kept_secret(existing.client_secret_encrypted, SSO_CLIENT_SECRET)
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

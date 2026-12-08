@@ -100,6 +100,28 @@ class MCPServerPool:
         except Exception:
             return list(self._env_fallback)
 
+    async def unreadable_servers(
+        self, org_id: uuid.UUID | None, *, active_only: bool = True
+    ) -> list[tuple[str, str, str]]:
+        """The workspace's servers :meth:`list_servers` leaves out because
+        this server's key cannot open their stored token or environment
+        values, as (name, transport, the message naming what), never a
+        value (M1-211). Empty without a workspace or a database to read."""
+        if self._session_factory is None or org_id is None:
+            return []
+        try:
+            async with self._session_factory() as db:
+                rows = await MCPServerRepo.list_all(db, org_id, active_only=active_only)
+                found = []
+                for row in rows:
+                    what = row.unreadable_values()
+                    if what:
+                        error = row.unreadable_error(what)
+                        found.append((row.name, row.transport, str(error)))
+                return found
+        except Exception:
+            return []
+
     async def get_server(
         self, org_id: uuid.UUID | None = None, name: str | None = None
     ) -> MCPServerConfig | None:

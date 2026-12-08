@@ -143,6 +143,7 @@ def _to_response(
     carry the credentials the AI uses, so others get the key names only. The
     token is never returned."""
     env = _readable_env(server)
+    unreadable = server.unreadable_values()
     return MCPServerResponse(
         id=server.id,
         name=server.name,
@@ -156,6 +157,8 @@ def _to_response(
         is_active=server.is_active,
         created_at=server.created_at,
         has_token=server.has_token,
+        token_unreadable="token" in unreadable,
+        env_vars_unreadable="environment values" in unreadable,
         oauth_status=_oauth_status_from_token(token_row),
     )
 

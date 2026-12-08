@@ -1332,6 +1332,8 @@ type MCPFormState = {
   url: string;
   envPairs: EnvPair[];
   is_active: boolean;
+  // Remove the stored environment values this server's key cannot read.
+  clearEnvVars?: boolean;
 };
 
 // Minimal shlex-like split that handles the common case (whitespace
@@ -1428,6 +1430,18 @@ const MCP_SERVER_TEMPLATES: MCPServerTemplate[] = [
   },
 ];
 
+// What of a server's stored values this server's secret key cannot read
+// (M1-211), for its row.
+function mcpUnreadableNotice(server: MCPServerResponse): string | null {
+  const what = [
+    server.token_unreadable ? "token" : null,
+    server.env_vars_unreadable ? "environment values" : null,
+  ].filter(Boolean);
+  if (what.length === 0) return null;
+  const them = server.env_vars_unreadable ? "them" : "it";
+  return `Stored ${what.join(" and ")} cannot be read: enter ${them} again`;
+}
+
 function envObjectToPairs(
   env: Record<string, string> | null | undefined,
 ): EnvPair[] {
@@ -1504,6 +1518,7 @@ function buildMCPPayload(form: MCPFormState): {
     args: form.transport === "stdio" && args.length > 0 ? args : null,
     url: form.transport === "stdio" ? null : form.url.trim(),
     env_vars: env,
+    ...(form.clearEnvVars ? { clear_env_vars: true } : {}),
     is_active: form.is_active,
     // Bearer tokens + custom HTTP headers were removed from the new
     // simplified form. Always clear token on save through this path;
@@ -1575,6 +1590,16 @@ function MCPServerModal({
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     await onSubmit(form, "save");
+  }
+
+  async function removeStoredEnv() {
+    const confirmed = window.confirm(
+      `Remove the stored environment values of MCP server "${initialServer?.name}"? ` +
+        "They cannot be read with this server's secret key, and putting " +
+        "the key back will not bring them back once they are removed.",
+    );
+    if (!confirmed) return;
+    await onSubmit({ ...form, envPairs: [], clearEnvVars: true }, "save");
   }
 
   // Templates are only offered when creating a new server. Hiding the
@@ -1683,6 +1708,45 @@ function MCPServerModal({
                 ? " This server was saved before v1.2 and still receives every variable of the app; saving stops that, so list what it needs."
                 : null}
             </p>
+            {initialServer?.env_vars_unreadable ||
+            initialServer?.token_unreadable ? (
+              <div className="mt-2 space-y-2 rounded-md border border-status-critical-border bg-status-critical-bg p-3 text-xs text-fg-secondary">
+                {initialServer.env_vars_unreadable ? (
+                  <p>
+                    The stored environment values cannot be read with this
+                    server&apos;s secret key (the key changed, or another server
+                    saved them). Enter them again below, or remove them. Saving
+                    without either is refused, so they are not lost.
+                  </p>
+                ) : null}
+                {initialServer.token_unreadable ? (
+                  <p>
+                    The stored token cannot be read with this server&apos;s
+                    secret key. Saving here removes it, as every save from this
+                    page does.
+                  </p>
+                ) : null}
+                <p>
+                  Putting back the secret key that saved the stored values
+                  makes them readable again, and{" "}
+                  <code>opsmender rotate-secrets --old-key-env NAME</code> moves
+                  them to the key in force; <code>opsmender doctor</code> lists
+                  every stored value the key cannot open.
+                </p>
+                {initialServer.env_vars_unreadable &&
+                form.envPairs.length === 0 ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={removeStoredEnv}
+                    disabled={saving}
+                  >
+                    <Trash2 size={12} /> Remove the stored environment values
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
             {form.envPairs.length === 0 ? (
               <p className="mt-2 text-xs text-fg-muted">
                 None. Click <em>+ Variable</em> to add KEY=value pairs.
@@ -2247,6 +2311,11 @@ export function MCPSection({
               {server.inherit_env ? (
                 <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
                   Receives every variable of the app until it is saved again
+                </p>
+              ) : null}
+              {mcpUnreadableNotice(server) ? (
+                <p className="mt-1 text-xs text-status-critical">
+                  {mcpUnreadableNotice(server)}
                 </p>
               ) : null}
             </div>

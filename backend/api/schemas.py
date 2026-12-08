@@ -1060,6 +1060,12 @@ class MCPServerResponse(BaseModel):
     is_active: bool
     created_at: datetime
     has_token: bool
+    # The stored token or environment values cannot be opened with this
+    # server's secret key (M1-211): they are entered again, cleared, or read
+    # again once the key is restored or rotated. Never a value; shown to
+    # everyone who sees the server, as has_token is.
+    token_unreadable: bool = False
+    env_vars_unreadable: bool = False
     # OAuth 2.1 connection status: "connected" when a valid token row exists;
     # "reconnect_needed" when the token expired with no refresh token; None
     # when no OAuth credentials have been obtained for this server.

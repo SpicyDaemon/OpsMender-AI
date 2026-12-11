@@ -126,12 +126,29 @@ instance. The app is unavailable in between.
 
 With several instances (Scaling out below), applying the workspaces one by
 one leaves earlier instances running beside new ones. Stop every instance
-first, in each workspace, then apply each workspace:
+first, then apply each workspace. The commands assume one workspace per
+instance; with the module wrapped in `for_each` there is no single
+`container_instance_id` output, so take each instance's OCID from your own
+outputs or the console. In each workspace:
 
 ```bash
+ID=$(terraform output -raw container_instance_id)
 oci container-instances container-instance stop \
-  --container-instance-id $(terraform output -raw container_instance_id)
+  --container-instance-id "$ID" --wait-for-state SUCCEEDED
+# Should print INACTIVE before you apply any workspace:
+oci container-instances container-instance get \
+  --container-instance-id "$ID" --query 'data."lifecycle-state"' --raw-output
 ```
+
+- `--wait-for-state` on `stop` waits for the stop request to finish, not
+  for the instance's own state, so check the state with `get` as well.
+  The `lifecycle-state` field name rests on the CLI's usual output form
+  and is not confirmed from its reference.
+- If an apply fails before it replaces the instance, bring the earlier
+  release back:
+  `oci container-instances container-instance start --container-instance-id "$ID"`.
+- These steps follow the OCI CLI reference and have not been tried with
+  this recipe.
 
 ### Pulling from a private Oracle Container Registry (OCIR)
 

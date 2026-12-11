@@ -183,6 +183,10 @@ gcloud run services update opsmender --region "$REGION" \
 # Only the new revision should be active (serving traffic) before this:
 gcloud run revisions list --service opsmender --region "$REGION"
 gcloud run services update opsmender --region "$REGION" --scaling=auto
+
+# Put the service's minimum of one instance back, and check it.
+gcloud run services update opsmender --region "$REGION" --min=1
+gcloud run services describe opsmender --region "$REGION"
 ```
 
 - `--scaling` is Cloud Run's
@@ -190,6 +194,11 @@ gcloud run services update opsmender --region "$REGION" --scaling=auto
   (`0` disables the service, `auto` returns to autoscaling); an older
   `gcloud` may not have it. Until the last command, new requests fail
   with "Service unavailable" or "Service disabled".
+- `service.yaml` sets the service-level minimum
+  (`run.googleapis.com/minScale` on the service). Cloud Run's
+  documentation does not say whether it applies again after
+  `--scaling=auto`, so `--min=1` sets it again; check in the description
+  that the service's minimum is 1 and that it scales automatically.
 - Roll the image with `services update`, not `services replace`: the
   checked-in YAML does not carry the instance count.
 - These steps follow Cloud Run's documentation and have not been tried
@@ -199,7 +208,6 @@ gcloud run services update opsmender --region "$REGION" --scaling=auto
   describes until the old instances stop.
 
 ### Mirroring to Artifact Registry
-
 
 Public GHCR works for the baseline path. If your org blocks external registries, mirror the image into Artifact Registry and change `containers[0].image`:
 

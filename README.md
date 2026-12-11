@@ -334,16 +334,20 @@ For such a release:
 - Stop every process of the earlier release (every role of a distributed
   deployment, every replica, and any `opsmender` command of it still
   running) before the new release's server or `api` role starts.
-- Do not edit MCP servers until every process runs the new release.
+- Do not edit MCP servers until every process runs the new release. With
+  `OPSMENDER_MCP_JSON_SYNC` on, an edit from an earlier process writes
+  `mcp.json` without any server's environment values, and the next start
+  of the new release reads the file back and removes the stored
+  environment values of every server in it.
 
 If both releases run at once, then until the last process of the earlier
 release stops, MCP servers used from an earlier process connect without
 their token and environment values, and an MCP server edited meanwhile can
 lose the edit: a token or environment cleared from an earlier process comes
-back, and a token saved from one can be overwritten. Nothing stored before
-the upgrade is lost: once only the new release runs, every MCP server
-connects with its stored values again. The app is unavailable while no
-process runs.
+back, and a token saved from one can be overwritten. Apart from those edits
+and the `mcp.json` case above, nothing stored before the upgrade is lost:
+once only the new release runs, every MCP server connects with its stored
+values again. The app is unavailable while no process runs.
 
 Docker Compose, after fetching the new release (build first, so the app is
 down only while it starts):

@@ -135,8 +135,8 @@ the old revision running until the new one is ready, so both releases run
 side by side for that time. A release whose CHANGELOG says to stop every
 process of the earlier release first does not support that window (see
 [Upgrading](../../../README.md#upgrading) for what goes wrong meanwhile).
-For such a release, deactivate the running revision first, which stops all
-of its replicas, then roll the image with Option A or B:
+For such a release, deactivate the running revision first, wait until it
+has no replica left, then roll the image with Option A or B:
 
 ```bash
 # The active revision's name.
@@ -145,18 +145,26 @@ az containerapp revision list -g opsmender-prod -n opsmender -o table
 az containerapp revision deactivate -g opsmender-prod -n opsmender \
   --revision <ACTIVE_REVISION_NAME>
 
+# Repeat until it lists no replica, then roll the image.
+az containerapp replica list -g opsmender-prod -n opsmender \
+  --revision <ACTIVE_REVISION_NAME> -o table
+
 # Option A or Option B above, then check that only the new revision is
 # active and its replicas are running.
 az containerapp revision list -g opsmender-prod -n opsmender -o table
 az containerapp replica list -g opsmender-prod -n opsmender -o table
 ```
 
-The app answers nothing from the deactivation until the new revision is
-ready. These steps follow Container Apps' documented revision commands and
-have not been tried with this recipe.
+- The app answers nothing from the deactivation until the new revision is
+  ready.
+- If the new revision fails to provision, bring the earlier one back:
+  `az containerapp revision activate -g opsmender-prod -n opsmender --revision <ACTIVE_REVISION_NAME>`.
+- Microsoft's documentation describes deactivating revisions for multiple
+  revision mode; deactivating the only active revision in single revision
+  mode is not documented. These steps have not been tried with this
+  recipe.
 
 ### Pulling from a private ACR
-
 
 ```bash
 # Grant the managed identity AcrPull on the registry.

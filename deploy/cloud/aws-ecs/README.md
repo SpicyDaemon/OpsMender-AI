@@ -132,26 +132,43 @@ while. A release whose CHANGELOG says to stop every process of the earlier
 release first does not support that window (see
 [Upgrading](../../../README.md#upgrading) for what goes wrong meanwhile),
 and the note at the top of `main.tf` about zero-downtime upgrades does not
-apply to it. For such a release, scale the service to zero and wait for
-its tasks to stop, then roll the image:
+apply to it. For such a release, note the running tasks, scale the
+service to zero, wait for those tasks to stop, then roll the image:
 
 ```bash
-aws ecs update-service \
-  --cluster $(terraform output -raw cluster_name) \
-  --service $(terraform output -raw service_name) \
-  --desired-count 0
-aws ecs wait services-stable \
-  --cluster $(terraform output -raw cluster_name) \
-  --services $(terraform output -raw service_name)
+C=$(terraform output -raw cluster_name)
+S=$(terraform output -raw service_name)
+TASKS=$(aws ecs list-tasks --cluster "$C" --service-name "$S" \
+  --query 'taskArns' --output text)
+aws ecs update-service --cluster "$C" --service "$S" --desired-count 0
+aws ecs wait tasks-stopped --cluster "$C" --tasks $TASKS
 
 # Update var.container_image in terraform.tfvars, then:
 terraform apply
 ```
 
-`terraform apply` sets the desired count back to `var.desired_count` with
-the new task definition. With the out-of-band redeploy above, give the
-count back yourself: `--desired-count 1 --force-new-deployment` (or your
-`desired_count`). The ALB answers 503 until the new task is healthy.
+- Wait for the tasks themselves, not for `aws ecs wait services-stable`:
+  that waiter counts running tasks, and a task leaving the load balancer
+  still runs its container while it drains, so it can return while the
+  earlier release still runs. `tasks-stopped` polls every 6 seconds and
+  gives up after 100 checks (exit code 255); run it again until it
+  returns 0.
+- `terraform apply` sets the desired count back to `var.desired_count`
+  with the new task definition. The ALB answers 503 until the new task is
+  healthy.
+- With the out-of-band redeploy above instead of `terraform apply`, give
+  the count back yourself:
+  `aws ecs update-service --cluster "$C" --service "$S" --desired-count 1 --force-new-deployment`
+  (or your `desired_count`). It runs the new release only if the image tag
+  is mutable and now points at it.
+- If the apply fails before it updates the service, this brings the
+  earlier release back (or give your `desired_count`):
+  `aws ecs update-service --cluster "$C" --service "$S" --desired-count 1`
+- If you skip the migrations at task start, as the note in `main.tf`
+  suggests, run `alembic upgrade head` with the new image before the new
+  task starts.
+- These steps follow the AWS CLI reference and have not been tried with
+  this recipe.
 
 ### Scaling out
 

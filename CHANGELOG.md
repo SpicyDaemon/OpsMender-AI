@@ -117,13 +117,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (under Security). The README's new Upgrading section says what goes
   wrong while both releases run (MCP servers used from an earlier process
   connect without their token and environment values, and an MCP server
-  edited meanwhile can lose the edit; nothing stored is lost) and gives
+  edited meanwhile can lose the edit; with `OPSMENDER_MCP_JSON_SYNC` on,
+  such an edit can remove the stored environment values of every server
+  at the new release's next start; nothing else stored is lost) and gives
   the steps for Docker Compose, the distributed Compose file and the
   binary. The Helm chart's README and each recipe under `deploy/cloud`
-  give that platform's way: scale the Deployment or the ECS service to
-  zero first, deactivate the Container Apps revision, set the Cloud Run
-  instance count to zero, or stop every OCI instance when there are
-  several. The Helm chart and the recipes themselves are unchanged.
+  give that platform's way, with a way back: take the Deployment's
+  replica count to zero first, scale the ECS service to zero and wait for
+  its tasks to stop, deactivate the Container Apps revision and wait for
+  its replicas to go, set the Cloud Run instance count to zero, or stop
+  every OCI instance when there are several. The steps for Helm and the
+  cloud recipes have not been tried on a live platform. The Helm chart
+  and the recipes themselves are unchanged.
 
 ### Changed
 
@@ -894,11 +899,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new server or `api` role starts: until they are replaced, earlier
   processes connect MCP servers without their token and environment, and a
   value cleared from one comes back; do not edit MCP servers during a
-  rolling upgrade. Adds the columns `mcp_servers.token_encrypted` and
-  `env_vars_encrypted` (migration `5a2e9c1d7b40`, columns only, no key
-  needed). Its downgrade puts the values back as entered, opened with the
-  secret key where it runs, and stops with nothing changed when that key
-  cannot open one.
+  rolling upgrade (see the README's Upgrading section). Adds the columns
+  `mcp_servers.token_encrypted` and `env_vars_encrypted` (migration
+  `5a2e9c1d7b40`, columns only, no key needed). Its downgrade puts the
+  values back as entered, opened with the secret key where it runs, and
+  stops with nothing changed when that key cannot open one.
 - A Skill workflow step's output and error text are now redacted like
   every other tool result before they enter the session record, the
   model's context or a ticket. A step whose tool echoed an API key, a

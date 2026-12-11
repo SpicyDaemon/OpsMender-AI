@@ -56,29 +56,60 @@ until the rollout ends. The chart has no value to change the strategy. A
 release whose CHANGELOG says to stop every process of the earlier release
 first does not support that window (see
 [Upgrading](../../../README.md#upgrading) for what goes wrong meanwhile).
-For such a release, scale the Deployment to zero, wait for its pods to go,
-then upgrade:
+For such a release, take the app's pods to zero, wait for them to go,
+then upgrade.
+
+Without autoscaling (the default), let Helm set the replica count to zero
+itself, with the chart of the release now running (before you fetch the
+new one), so the release keeps owning that field:
+
+```bash
+# 1. With the chart of the running release:
+helm upgrade opsmender ./deploy/helm/opsmender -n opsmender \
+  --reuse-values --set replicaCount=0
+kubectl -n opsmender wait --for=delete pod --timeout=180s \
+  -l app.kubernetes.io/name=opsmender,app.kubernetes.io/instance=opsmender
+
+# 2. Fetch the new release, then:
+helm upgrade opsmender ./deploy/helm/opsmender -n opsmender -f my-values.yaml
+kubectl -n opsmender rollout status deployment/opsmender
+kubectl -n opsmender get deployment opsmender -o jsonpath='{.spec.replicas}'
+```
+
+With `autoscaling.enabled` the chart sets no replica count, so scale with
+`kubectl`. A Deployment set to zero by hand stays there: the HPA stops
+adjusting it until its count is changed by hand again.
 
 ```bash
 kubectl -n opsmender scale deployment/opsmender --replicas=0
 kubectl -n opsmender wait --for=delete pod --timeout=180s \
   -l app.kubernetes.io/name=opsmender,app.kubernetes.io/instance=opsmender
 helm upgrade opsmender ./deploy/helm/opsmender -n opsmender -f my-values.yaml
-kubectl -n opsmender get deployment opsmender
+kubectl -n opsmender scale deployment/opsmender --replicas=1  # your minReplicas
+kubectl -n opsmender rollout status deployment/opsmender
 ```
 
-- The commands use the release `opsmender` in the namespace `opsmender`, as
-  above. The Deployment is named after the release when the release name
-  contains `opsmender`, otherwise `<release>-opsmender`; its pods carry
-  `app.kubernetes.io/instance=<release>`. `kubectl wait` answers "no
-  matching resources found" when the pods are already gone.
+- The commands use the release `opsmender` in the namespace `opsmender`,
+  as above. The Deployment is named after the release when the release
+  name contains `opsmender`, otherwise `<release>-opsmender`, or
+  `fullnameOverride` when that is set. Its pods carry
+  `app.kubernetes.io/instance=<release>` and `app.kubernetes.io/name`
+  `opsmender`, or `nameOverride` when that is set. `kubectl wait` returns
+  at once, with no output, when no pod matches.
 - Only the app's pods stop; the bundled Postgres keeps running. The app is
-  unavailable until the new pod is ready.
-- Helm 3 sets the replica count back to `replicaCount`: it patches from the
-  old manifest, the live state and the new one. With `autoscaling.enabled`
-  the chart sets no replica count, so scale it back yourself, and do the
-  same if the last command still shows no replicas:
-  `kubectl -n opsmender scale deployment/opsmender --replicas=1`.
+  unavailable until the new pod is ready: `rollout status` waits for it,
+  and `.spec.replicas` should then be your `replicaCount`.
+- Without autoscaling, scaling with `kubectl scale` in place of step 1
+  works with Helm 3, which sets the count back from `replicaCount`. A
+  release installed with Helm 4 uses server-side apply, and its upgrade is
+  expected to stop with a conflict on `.spec.replicas`, leaving the app at
+  zero; `helm upgrade --force-conflicts` lets Helm take the field back.
+- If the upgrade fails, bring the earlier release back: after step 1,
+  `helm rollback opsmender <REVISION> -n opsmender` to the revision before
+  it (`helm history opsmender -n opsmender` lists them); after a
+  `kubectl scale`, scale it back up:
+  `kubectl -n opsmender scale deployment/opsmender --replicas=<n>`.
+- These steps have not been tried with this chart, on Helm 3 or Helm 4.
 
 ## External database
 

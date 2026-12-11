@@ -114,6 +114,25 @@ oci container-instances container-instance restart \
   --container-instance-id $(terraform output -raw container_instance_id)
 ```
 
+### A release that changes how stored values are read
+
+A release whose CHANGELOG says to stop every process of the earlier release
+first must not run beside it (see [Upgrading](../../../README.md#upgrading)
+for what goes wrong meanwhile). One instance never runs both: the provider
+cannot change an instance's image in place, so Option A destroys the
+instance and then creates the new one (the plan says "must be replaced";
+the recipe sets no `create_before_destroy`), and Option B restarts the same
+instance. The app is unavailable in between.
+
+With several instances (Scaling out below), applying the workspaces one by
+one leaves earlier instances running beside new ones. Stop every instance
+first, in each workspace, then apply each workspace:
+
+```bash
+oci container-instances container-instance stop \
+  --container-instance-id $(terraform output -raw container_instance_id)
+```
+
 ### Pulling from a private Oracle Container Registry (OCIR)
 
 OCI Container Instances accept image pull credentials via `image_pull_secrets`, referencing a Vault secret in the form `{"username": "<tenancy>/<user>", "password": "<auth-token>"}`. This recipe leaves it out of the baseline because the default image lives on public GHCR. Add the block to the `containers {}` body in `main.tf` when you need it.

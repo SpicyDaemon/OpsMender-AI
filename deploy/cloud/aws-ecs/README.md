@@ -122,6 +122,37 @@ aws ecs update-service \
   --force-new-deployment
 ```
 
+### A release that changes how stored values are read
+
+The service replaces its tasks with a rolling deployment
+(`deployment_minimum_healthy_percent = 50` and
+`deployment_maximum_percent = 200` in `main.tf`): new tasks start before
+the old ones have all stopped, so both releases run side by side for a
+while. A release whose CHANGELOG says to stop every process of the earlier
+release first does not support that window (see
+[Upgrading](../../../README.md#upgrading) for what goes wrong meanwhile),
+and the note at the top of `main.tf` about zero-downtime upgrades does not
+apply to it. For such a release, scale the service to zero and wait for
+its tasks to stop, then roll the image:
+
+```bash
+aws ecs update-service \
+  --cluster $(terraform output -raw cluster_name) \
+  --service $(terraform output -raw service_name) \
+  --desired-count 0
+aws ecs wait services-stable \
+  --cluster $(terraform output -raw cluster_name) \
+  --services $(terraform output -raw service_name)
+
+# Update var.container_image in terraform.tfvars, then:
+terraform apply
+```
+
+`terraform apply` sets the desired count back to `var.desired_count` with
+the new task definition. With the out-of-band redeploy above, give the
+count back yourself: `--desired-count 1 --force-new-deployment` (or your
+`desired_count`). The ALB answers 503 until the new task is healthy.
+
 ### Scaling out
 
 ```hcl

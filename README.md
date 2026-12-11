@@ -322,6 +322,62 @@ OPSMENDER_BOOTSTRAP_ADMIN_PASSWORD='<strong password>' \
 
 </details>
 
+### Upgrading
+
+Read the release's CHANGELOG entries before you upgrade. When one says to
+stop every process of the earlier release first, the release changes how
+stored values are read, and the two releases must not run at the same time.
+The first such release stores MCP server tokens and environment values
+encrypted ([MCP server tokens and environment values](docs/wiki/advanced-auth-guide.md#mcp-server-tokens-and-environment-values)).
+For such a release:
+
+- Stop every process of the earlier release (every role of a distributed
+  deployment, every replica, and any `opsmender` command of it still
+  running) before the new release's server or `api` role starts.
+- Do not edit MCP servers until every process runs the new release.
+
+If both releases run at once, then until the last process of the earlier
+release stops, MCP servers used from an earlier process connect without
+their token and environment values, and an MCP server edited meanwhile can
+lose the edit: a token or environment cleared from an earlier process comes
+back, and a token saved from one can be overwritten. Nothing stored before
+the upgrade is lost: once only the new release runs, every MCP server
+connects with its stored values again. The app is unavailable while no
+process runs.
+
+Docker Compose, after fetching the new release (build first, so the app is
+down only while it starts):
+
+```bash
+docker compose -f docker/docker-compose.yml build app
+docker compose -f docker/docker-compose.yml stop app
+docker compose -f docker/docker-compose.yml up -d
+```
+
+The distributed Compose file: stop all four roles together (`db` and
+`redis` keep running). Without that, Compose replaces the services one at
+a time, and earlier roles can run beside the new `api`:
+
+```bash
+docker compose -f docker/docker-compose.distributed.yml build
+docker compose -f docker/docker-compose.distributed.yml stop api worker scheduler dispatcher
+docker compose -f docker/docker-compose.distributed.yml up -d
+```
+
+The standalone binary or a run from source: stop every server process of
+the earlier release and let it exit before starting the new one. With
+several processes behind a load balancer, stop them all first, not one at
+a time.
+
+Helm and the ECS, Container Apps and Cloud Run recipes start the new
+release beside the old one by default; the OCI recipe replaces its single
+instance. Their notes say what to do:
+[Helm](deploy/helm/opsmender/README.md#a-release-that-changes-how-stored-values-are-read),
+[AWS ECS](deploy/cloud/aws-ecs/README.md#a-release-that-changes-how-stored-values-are-read),
+[Azure Container Apps](deploy/cloud/azure-containerapps/README.md#a-release-that-changes-how-stored-values-are-read),
+[GCP Cloud Run](deploy/cloud/gcp-cloud-run/README.md#a-release-that-changes-how-stored-values-are-read),
+[OCI Container Instances](deploy/cloud/oci-container-instances/README.md#a-release-that-changes-how-stored-values-are-read).
+
 ## Configuration
 
 All configuration is via environment variables; [`.env.example`](.env.example) documents every option. The essentials:

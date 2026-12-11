@@ -111,6 +111,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open them, and its summary counts stored secrets instead of connectors
   and chat channels. The Advanced Auth Guide gives the steps, and what a
   server still running on the old key does meanwhile.
+- The deploy notes now say how to upgrade to a release whose CHANGELOG
+  says to stop every process of the earlier release first, as the one
+  that stores MCP server tokens and environment values encrypted does
+  (under Security). The README's new Upgrading section says what goes
+  wrong while both releases run (MCP servers used from an earlier process
+  connect without their token and environment values, and an MCP server
+  edited meanwhile can lose the edit; nothing stored is lost) and gives
+  the steps for Docker Compose, the distributed Compose file and the
+  binary. The Helm chart's README and each recipe under `deploy/cloud`
+  give that platform's way: scale the Deployment or the ECS service to
+  zero first, deactivate the Container Apps revision, set the Cloud Run
+  instance count to zero, or stop every OCI instance when there are
+  several. The Helm chart and the recipes themselves are unchanged.
 
 ### Changed
 

@@ -48,6 +48,38 @@ asks for a script of the old version. If you add caching to the ingress,
 cache only `/_next/static/`, never the pages or the `.txt` route data (see
 `DOCKER.md`).
 
+### A release that changes how stored values are read
+
+The chart's Deployment sets no update strategy, so Kubernetes rolls it: new
+pods start before the old ones stop, and both releases run side by side
+until the rollout ends. The chart has no value to change the strategy. A
+release whose CHANGELOG says to stop every process of the earlier release
+first does not support that window (see
+[Upgrading](../../../README.md#upgrading) for what goes wrong meanwhile).
+For such a release, scale the Deployment to zero, wait for its pods to go,
+then upgrade:
+
+```bash
+kubectl -n opsmender scale deployment/opsmender --replicas=0
+kubectl -n opsmender wait --for=delete pod --timeout=180s \
+  -l app.kubernetes.io/name=opsmender,app.kubernetes.io/instance=opsmender
+helm upgrade opsmender ./deploy/helm/opsmender -n opsmender -f my-values.yaml
+kubectl -n opsmender get deployment opsmender
+```
+
+- The commands use the release `opsmender` in the namespace `opsmender`, as
+  above. The Deployment is named after the release when the release name
+  contains `opsmender`, otherwise `<release>-opsmender`; its pods carry
+  `app.kubernetes.io/instance=<release>`. `kubectl wait` answers "no
+  matching resources found" when the pods are already gone.
+- Only the app's pods stop; the bundled Postgres keeps running. The app is
+  unavailable until the new pod is ready.
+- Helm 3 sets the replica count back to `replicaCount`: it patches from the
+  old manifest, the live state and the new one. With `autoscaling.enabled`
+  the chart sets no replica count, so scale it back yourself, and do the
+  same if the last command still shows no replicas:
+  `kubectl -n opsmender scale deployment/opsmender --replicas=1`.
+
 ## External database
 
 Disable the bundled Postgres and point at your own:

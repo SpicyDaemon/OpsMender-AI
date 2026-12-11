@@ -127,7 +127,36 @@ az containerapp update -g opsmender-prod -n opsmender \
   --image ghcr.io/spicydaemon/opsmender-ai:v1.0.1
 ```
 
+### A release that changes how stored values are read
+
+The app runs in single revision mode (`activeRevisionsMode: 'Single'` in
+`main.bicep`). A new image creates a new revision, and Container Apps keeps
+the old revision running until the new one is ready, so both releases run
+side by side for that time. A release whose CHANGELOG says to stop every
+process of the earlier release first does not support that window (see
+[Upgrading](../../../README.md#upgrading) for what goes wrong meanwhile).
+For such a release, deactivate the running revision first, which stops all
+of its replicas, then roll the image with Option A or B:
+
+```bash
+# The active revision's name.
+az containerapp revision list -g opsmender-prod -n opsmender -o table
+
+az containerapp revision deactivate -g opsmender-prod -n opsmender \
+  --revision <ACTIVE_REVISION_NAME>
+
+# Option A or Option B above, then check that only the new revision is
+# active and its replicas are running.
+az containerapp revision list -g opsmender-prod -n opsmender -o table
+az containerapp replica list -g opsmender-prod -n opsmender -o table
+```
+
+The app answers nothing from the deactivation until the new revision is
+ready. These steps follow Container Apps' documented revision commands and
+have not been tried with this recipe.
+
 ### Pulling from a private ACR
+
 
 ```bash
 # Grant the managed identity AcrPull on the registry.

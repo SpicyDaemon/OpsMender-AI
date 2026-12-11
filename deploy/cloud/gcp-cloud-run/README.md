@@ -162,7 +162,44 @@ gcloud run services update opsmender \
   --image ghcr.io/spicydaemon/opsmender-ai:v1.0.1
 ```
 
+### A release that changes how stored values are read
+
+Cloud Run starts the new revision beside the old one and moves the traffic
+once it is ready; the old revision's instances stop afterwards. With
+`minScale: "1"` and `cpu-throttling: "false"` an old instance keeps running
+until then, so both releases run side by side for a while. A release whose
+CHANGELOG says to stop every process of the earlier release first does not
+support that window (see [Upgrading](../../../README.md#upgrading) for what
+goes wrong meanwhile). For such a release, set the service's instance count
+to zero first, which disables it and lets requests in flight finish, roll
+the image, then return to autoscaling:
+
+```bash
+gcloud run services update opsmender --region "$REGION" --scaling=0
+
+gcloud run services update opsmender --region "$REGION" \
+  --image ghcr.io/spicydaemon/opsmender-ai:v1.0.1
+
+# Only the new revision should be active (serving traffic) before this:
+gcloud run revisions list --service opsmender --region "$REGION"
+gcloud run services update opsmender --region "$REGION" --scaling=auto
+```
+
+- `--scaling` is Cloud Run's
+  [manual scaling](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling)
+  (`0` disables the service, `auto` returns to autoscaling); an older
+  `gcloud` may not have it. Until the last command, new requests fail
+  with "Service unavailable" or "Service disabled".
+- Roll the image with `services update`, not `services replace`: the
+  checked-in YAML does not carry the instance count.
+- These steps follow Cloud Run's documentation and have not been tried
+  with this recipe; that an image can be rolled while the count is zero is
+  not confirmed. If it cannot, return to autoscaling and roll the image as
+  above: expect the effects that [Upgrading](../../../README.md#upgrading)
+  describes until the old instances stop.
+
 ### Mirroring to Artifact Registry
+
 
 Public GHCR works for the baseline path. If your org blocks external registries, mirror the image into Artifact Registry and change `containers[0].image`:
 

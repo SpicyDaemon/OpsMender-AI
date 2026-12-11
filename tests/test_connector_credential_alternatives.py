@@ -107,7 +107,8 @@ def _base_url(kind: str) -> str | None:
 
 def _sent_text(requests: list[httpx.Request]) -> str:
     """Every header value the adapter sent, a Basic credential decoded, and
-    the claims of a signed assertion it exchanged for a token."""
+    the claims of a signed token it sent (a GitHub App's, whose issuer is
+    the app's id) or exchanged for an access token (Google's)."""
     texts: list[str] = []
     for request in requests:
         for value in request.headers.values():
@@ -115,6 +116,12 @@ def _sent_text(requests: list[httpx.Request]) -> str:
             scheme, _, rest = value.partition(" ")
             if scheme.lower() == "basic":
                 texts.append(base64.b64decode(rest).decode())
+            if scheme.lower() == "bearer" and rest.count(".") == 2:
+                try:
+                    claims = jwt.decode(rest, options={"verify_signature": False})
+                except jwt.PyJWTError:
+                    continue
+                texts.append(json.dumps(claims))
         form = parse_qs(request.content.decode(errors="replace"))
         for assertion in form.get("assertion", []):
             claims = jwt.decode(assertion, options={"verify_signature": False})
@@ -129,6 +136,9 @@ async def _adapter_sends(kind: str, auth_type: str, auth: dict) -> str:
 
     def handler(request: httpx.Request) -> httpx.Response:
         sent.append(request)
+        if request.url.path.endswith("/access_tokens"):
+            # A GitHub App's keys are exchanged for an installation token.
+            return httpx.Response(201, json={"token": "fixture-minted"})
         return httpx.Response(200, json={})
 
     adapter = type(get_adapter(kind))(
@@ -239,8 +249,8 @@ async def test_the_check_takes_the_name_the_adapter_takes(
     assert accepted == used, (blank, sent)
 
 
-# Every credential name an adapter reads, from the adapters' own code, and
-# every credential field: a name an adapter starts reading is tried too.
+# Every credential name an adapter reads with ``auth.get``, from the
+# adapters' own code, and every credential field.
 _SOURCES = Path(backend.integrations.__file__).parent.glob("*.py")
 _UNIVERSE = sorted(
     {
@@ -257,23 +267,58 @@ _UNIVERSE = sorted(
 )
 
 
+class _Reads(dict):
+    """Credentials that note every name an adapter reads from them, however
+    it reads it: ``get``, a subscript, ``in``, a loop over names, or the
+    same mapping under another variable."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read: set[str] = set()
+
+    def get(self, key, default=None):
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self.read.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self.read.add(key)
+        return super().__contains__(key)
+
+
+async def _names_read(kind: str, auth_type: str, auth: dict) -> set[str]:
+    reads = _Reads(auth)
+    await _adapter_sends(kind, auth_type, reads)
+    return {name for name in reads.read if isinstance(name, str)}
+
+
 @pytest.mark.parametrize("kind, auth_type, field", _REQUIRED)
 async def test_every_name_an_adapter_sends_in_a_credentials_place_is_declared(
     kind, auth_type, field
 ):
     """The other direction of the drift test: each name whose value the
     real adapter sends when the listed credential is left out is declared
-    in the credential's read order, or declined beside it with the reason."""
+    in the credential's read order, or declined beside it with the reason.
+    The names tried are those in the adapters' code and the credential
+    fields, and every name the adapter reads, however it reads it, with the
+    listed credential left out or any tried name in its place."""
     others = set(_required(kind, auth_type)) - {field}
     allowed = set(_read_names(kind, auth_type, field))
     allowed |= set(_DECLINED_READS.get((kind, auth_type, field), ()))
+    tried: set[str] = {field, *others}
+    pending = set(_UNIVERSE) | await _names_read(
+        kind, auth_type, _auth(kind, auth_type, field, ())
+    )
     undeclared = []
-    for name in _UNIVERSE:
-        if name == field or name in others:
-            continue
-        sent = await _adapter_sends(
-            kind, auth_type, _auth(kind, auth_type, field, (name,))
-        )
+    while pending - tried:
+        name = min(pending - tried)
+        tried.add(name)
+        auth = _Reads(_auth(kind, auth_type, field, (name,)))
+        sent = await _adapter_sends(kind, auth_type, auth)
+        pending |= {item for item in auth.read if isinstance(item, str)}
         if _shown(name) in sent and name not in allowed:
             undeclared.append(name)
     assert undeclared == []
@@ -503,6 +548,18 @@ async def test_a_setup_with_nothing_the_adapter_reads_is_still_refused(
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == detail
     assert "fixture-token" not in response.text
+
+
+async def test_listed_kubernetes_headers_keep_m1_198s_rule(client, auth_headers):
+    """Under the Custom headers method the headers are the listed
+    credential, so any headers count, as M1-198 left them; Test then says
+    they carry no credential. Only in a token's place must they carry one."""
+    response = await client.post(
+        "/integrations",
+        headers=auth_headers,
+        json=_body("kubernetes", "custom", {"headers": {"Accept": "application/json"}}),
+    )
+    assert response.status_code == 201, response.text
 
 
 async def test_a_moved_connector_takes_an_alternative_entered_again(

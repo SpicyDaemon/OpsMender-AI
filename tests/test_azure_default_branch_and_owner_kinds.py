@@ -15,7 +15,7 @@ import pytest
 
 from backend.integrations.base import INVALID_HEADER
 from backend.integrations.http import provider_answers
-from backend.integrations.tools import _credential_verdict
+from backend.integrations.tools import credential_verdict
 from tests.test_approval_remedies import _cluster
 from tests.test_approval_shows_what_runs import AUTH, _connector, _mocked
 
@@ -55,7 +55,7 @@ async def _read(adapter, connector, arguments):
     """The call's result and what it says about the credential (M1-190)."""
     with provider_answers() as answers:
         result = await adapter.safe_invoke("get_file", connector, AUTH, arguments)
-    verdict, _ = _credential_verdict("azure_devops", result, answers)
+    verdict, _ = credential_verdict("azure_devops", result, answers)
     return result, verdict
 
 

@@ -117,7 +117,12 @@ ignore_missing_imports = true
 
 [tool.uv]
 # Advisory floors for packages the project does not depend on directly (M1-85).
-constraint-dependencies = ["filelock>=4.3.0"]
+# langgraph-sdk and langsmith: the first releases that no longer pull in orjson.
+constraint-dependencies = [
+    "filelock>=4.3.0",
+    "langgraph-sdk>=0.4.16",
+    "langsmith>=0.16.11",
+]
 
 [tool.black]
 line-length = 88

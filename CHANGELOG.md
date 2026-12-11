@@ -204,6 +204,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   secret can be read. A value under the earlier key is exactly as exposed
   as before the upgrade until that rotation. Nothing changes where the
   key is set in the process environment.
+- MFA no longer fails with HTTP 500 when the server's secret key cannot
+  open a user's stored authenticator secret, as after a key change before
+  `opsmender rotate-secrets`. Signing in or turning MFA off with an
+  authenticator code now answers 503 with "Your authenticator secret
+  cannot be read with this server's secret key", which asks the user for
+  a recovery code or an administrator. The same answer is given whatever
+  the code, nobody is signed in, and it is not counted as a wrong code,
+  since no code was checked; wrong codes still count toward the sign-in
+  lockout as before. Recovery codes, which the key does not protect,
+  still work. Confirming a setup whose pending secret cannot be read
+  answers 409 and asks to start the setup again, and the MFA settings
+  panel then offers a new setup instead of the old QR code. Turning MFA
+  off and enrolling again takes two unused recovery codes; a user with
+  fewer needs the old key back or a rotation. The server log names
+  the user, the cause and the way out (`opsmender doctor`, then
+  `opsmender rotate-secrets`), never the secret.
 - A connector's health now follows its real calls, not only its **Test**. A
   connector whose calls the provider refused with 401 kept reading healthy
   until an admin pressed Test, and one moved to another address or given
@@ -1122,6 +1138,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   published in December 2026 and the dependency audit caught them on a pull
   request. filelock reaches the lock only through the audit tool itself; it
   is not part of the shipped image. Nothing else changes.
+- orjson is no longer installed. Three advisories on orjson 3.11.9 that no
+  orjson release fixes (GHSA-8w9h-qcf8-jg86, colliding object keys in
+  `orjson.loads()`; GHSA-xx49-6mph-j9xm, a released `memoryview` read
+  after it is freed; GHSA-x24x-6cph-g679, a heap overflow in
+  `orjson.dumps()` on nested arrays) failed the dependency audit on every
+  run. orjson came only through langgraph-sdk and LangSmith; they move to
+  0.4.16 and 0.16.12, which use meteorjson instead (Trail of Bits' fork of
+  orjson that fixes all three, maintained until May 2027), and their floors
+  (0.4.16 and 0.16.11) are kept as uv constraints. The lock adds
+  meteorjson 3.13.0, httpx2 2.18.1 and httpcore2 2.18.1 (the HTTP client
+  LangSmith now uses), truststore 0.10.5 and httpx2-jsfetch 1.0 (installed
+  only on Emscripten). OpsMender's own code never imported orjson, and only
+  LangSmith tracing, which OpsMender does not turn on, ever called it. No
+  audit ignore was added.
 
 ## [1.3.0] - 2026-11-01
 

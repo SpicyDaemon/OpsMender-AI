@@ -24,10 +24,19 @@ import textwrap
 import uuid
 
 import pytest
-from sqlalchemy import JSON, LargeBinary, Text, TypeDecorator, insert, update
+from sqlalchemy import (
+    JSON,
+    LargeBinary,
+    Text,
+    TypeDecorator,
+    bindparam,
+    insert,
+    update,
+)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import UserDefinedType
 
 from backend.auth import stored_secrets
 from backend.auth.secrets import decrypt_secret, encrypt_secret, key_for_seed
@@ -63,6 +72,21 @@ class Encrypting(TypeDecorator):
         return None if value is None else encrypt_secret(value)
 
 
+class EncryptingUserType(UserDefinedType):
+    """The same, as a type of its own."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **kw):
+        return "TEXT"
+
+    def bind_processor(self, dialect):
+        def process(value):
+            return None if value is None else encrypt_secret(value)
+
+        return process
+
+
 class ScratchSecret(ScratchBase):
     """A new table whose encrypted column is not named ``*_encrypted``."""
 
@@ -74,6 +98,7 @@ class ScratchSecret(ScratchBase):
     doc: Mapped[object | None] = mapped_column(JSON)
     blob: Mapped[bytes | None] = mapped_column(LargeBinary)
     auto: Mapped[str | None] = mapped_column(Encrypting)
+    own: Mapped[str | None] = mapped_column(EncryptingUserType)
 
 
 SCRATCH_TABLE = ScratchSecret.__table__
@@ -280,7 +305,11 @@ class TestEveryWayAValueReachesAColumn:
 
     def test_a_column_type_that_encrypts_on_the_way_in(self, factory):
         write(factory, ScratchSecret(id=1, auto="fake-plain-in"))
-        assert encrypted_writes.take() == ["scratch_secrets.auto"]
+        write(factory, ScratchSecret(id=2, own="fake-plain-in"))
+        assert encrypted_writes.take() == [
+            "scratch_secrets.auto",
+            "scratch_secrets.own",
+        ]
 
     def test_bytes_into_a_binary_column(self, factory):
         token = encrypt_secret("fake-scratch").encode("ascii")
@@ -339,6 +368,63 @@ class TestEveryWayAValueReachesAColumn:
         listing(monkeypatch, SCRATCH)
         write(factory, statement=upsert("api_key"))
         write(factory, statement=upsert("other"))
+        assert encrypted_writes.take() == ["scratch_secrets.other"]
+
+    @pytest.mark.parametrize("listed_first", [True, False])
+    def test_an_upsert_copying_one_value_to_two_columns(
+        self, factory, monkeypatch, listed_first
+    ):
+        """A listed column never hides an unlisted one given the same value."""
+        token = encrypt_secret("fake")
+        columns = ["api_key", "other"] if listed_first else ["other", "api_key"]
+        statement = (
+            sqlite_insert(SCRATCH_TABLE)
+            .values(id=1)
+            .on_conflict_do_update(
+                index_elements=["id"], set_={name: token for name in columns}
+            )
+        )
+        listing(monkeypatch, SCRATCH)
+        write(factory, ScratchSecret(id=1), statement=statement)
+        assert set(encrypted_writes.take()) == {"scratch_secrets.other"}
+
+    @pytest.mark.parametrize(
+        "column, kind, place",
+        [
+            ("doc", "list", "scratch_secrets.doc[0]"),
+            ("doc", "tuple", "scratch_secrets.doc[0]"),
+            ("blob", "bytearray", "scratch_secrets.blob"),
+            ("blob", "memoryview", "scratch_secrets.blob"),
+        ],
+    )
+    def test_an_upsert_of_other_kinds_of_value(self, factory, column, kind, place):
+        token = encrypt_secret("fake")
+        given = {
+            "list": [token],
+            "tuple": (token,),
+            "bytearray": bytearray(token.encode("ascii")),
+            "memoryview": memoryview(token.encode("ascii")),
+        }[kind]
+        statement = (
+            sqlite_insert(SCRATCH_TABLE)
+            .values(id=1)
+            .on_conflict_do_update(index_elements=["id"], set_={column: given})
+        )
+        write(factory, ScratchSecret(id=1), statement=statement)
+        assert set(encrypted_writes.take()) == {place}
+
+    def test_ordered_values_with_a_named_parameter(self, factory):
+        statement = update(SCRATCH_TABLE).ordered_values(
+            (SCRATCH_TABLE.c.other, bindparam("given"))
+        )
+
+        async def work():
+            async with factory() as db:
+                await db.execute(statement, {"given": encrypt_secret("fake")})
+                await db.commit()
+
+        write(factory, ScratchSecret(id=1))
+        asyncio.run(work())
         assert encrypted_writes.take() == ["scratch_secrets.other"]
 
     def test_a_value_only_compared_is_not_a_write(self, factory):
@@ -478,33 +564,70 @@ META_TESTS = {
         def test_listed():
             write(LISTED, auth_token_encrypted=TOKEN)
     """,
+    "test_3_xfail.py": """
+        import pytest
+        from _meta import UNLISTED, TOKEN, write
+
+        @pytest.mark.xfail(reason="fails on purpose")
+        def test_xfail_that_writes():
+            write(UNLISTED, note=TOKEN)
+            assert False
+
+        @pytest.mark.xfail(strict=True, reason="passes on purpose")
+        def test_strict_xpass_that_writes():
+            write(UNLISTED, note=TOKEN)
+    """,
 }
+# A plugin writing after the last test's teardown.
+LATE_PLUGIN = """
+    import pytest
+    from _meta import UNLISTED, TOKEN, write
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(session):
+        write(UNLISTED, note=TOKEN)
+"""
+
+
+def _run_pytest(path: pathlib.Path, *args: str) -> tuple[int, str]:
+    env = {**os.environ, "PYTHONPATH": str(REPO)}
+    env.pop("PYTEST_ADDOPTS", None)
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-rA"]
+        + ["--rootdir", str(path), *args],
+        cwd=path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return run.returncode, run.stdout + run.stderr
 
 
 class TestATestThatWritesOneFails:
-    def test_in_a_run_of_its_own(self, tmp_path, monkeypatch):
+    @pytest.fixture
+    def run_dir(self, tmp_path):
         (tmp_path / "_meta.py").write_text(textwrap.dedent(HELPERS))
+        (tmp_path / "_late.py").write_text(textwrap.dedent(LATE_PLUGIN))
         (tmp_path / "conftest.py").write_text(
             "from tests.conftest import (  # noqa: F401\n"
+            "    pytest_runtest_makereport,\n"
             "    pytest_runtest_teardown,\n"
             "    pytest_sessionfinish,\n"
             ")\n"
         )
         for name, body in META_TESTS.items():
             (tmp_path / name).write_text(textwrap.dedent(body))
-        env = {**os.environ, "PYTHONPATH": str(REPO)}
-        env.pop("PYTEST_ADDOPTS", None)
-        run = subprocess.run(
-            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-rA"]
-            + ["--rootdir", str(tmp_path), *sorted(META_TESTS)],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        output = run.stdout + run.stderr
-        assert run.returncode == 1, output
+        return tmp_path
+
+    def no_token_in(self, run_dir, output):
+        token = (run_dir / "token.txt").read_text()
+        assert token.startswith("gAAAA")
+        assert token not in output
+
+    def test_in_a_run_of_its_own(self, run_dir):
+        code, output = _run_pytest(run_dir, *sorted(META_TESTS))
+        assert code == 1, output
         errors = {
             line.split()[1] for line in output.splitlines() if line.startswith("ERROR ")
         }
@@ -512,11 +635,21 @@ class TestATestThatWritesOneFails:
             "test_0_setup_write.py::test_first_file",
             "test_1_teardown_write.py::test_uses_it",
             "test_2_writes.py::test_unlisted",
+            # Marked xfail: the check's failure is not taken as expected.
+            "test_3_xfail.py::test_xfail_that_writes",
+            "test_3_xfail.py::test_strict_xpass_that_writes",
         }, output
         for passed in ("test_innocent", "test_listed"):
             assert f"PASSED test_2_writes.py::{passed}" in output, output
         assert "meta_unlisted.note" in output
         assert "org_voice_settings" not in output
-        token = (tmp_path / "token.txt").read_text()
-        assert token.startswith("gAAAA")
-        assert token not in output
+        self.no_token_in(run_dir, output)
+
+    def test_a_write_after_the_last_teardown_fails_the_session(self, run_dir):
+        code, output = _run_pytest(
+            run_dir, "-p", "_late", "test_2_writes.py::test_innocent"
+        )
+        assert code == 1, output
+        assert "1 passed" in output, output
+        assert "was written to meta_unlisted.note" in output, output
+        self.no_token_in(run_dir, output)

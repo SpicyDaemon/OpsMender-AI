@@ -14,9 +14,9 @@ before any fixture runs and fails the test whose setup, call or teardown
 value bound to a column is read as given and, when that finds nothing and
 the column's type is one an application defines (``TypeDecorator``,
 ``UserDefinedType``), as that type binds it, so a type that encrypts on
-the way in is seen; bytes are read as ASCII. A Fernet token found in it, with or without the
-``enc:`` prefix, at any depth of a JSON value, as a JSON key or inside a
-longer text, must sit where the rotation reads it:
+the way in is seen; bytes are read as ASCII. A Fernet token found in it,
+with or without the ``enc:`` prefix, at any depth of a JSON value, as a
+JSON key or inside a longer text, must sit where the rotation reads it:
 
 - the whole value of a listed column (``EncryptedColumn.column``);
 - the whole value of a top-level field of a listed JSON column whose
@@ -46,7 +46,7 @@ import weakref
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
-from sqlalchemy.sql.elements import BindParameter
+from sqlalchemy.sql.elements import BindParameter, ClauseElement
 from sqlalchemy.types import TypeDecorator, UserDefinedType
 
 _CUSTOM = (TypeDecorator, UserDefinedType)
@@ -61,6 +61,11 @@ _TOKEN = re.compile(r"(?:enc:)?gAAAA[A-Za-z0-9_-]{90,}={0,2}")
 _MULTI_ROW = re.compile(r"_m\d+$")
 # A dict key that holds a token: the rotation never reads one.
 AS_KEY = "(as a key)"
+
+
+class UnlistedEncryptedValue(AssertionError):
+    """Raised at a test's teardown; its report stays failed (conftest)."""
+
 
 # What was written where it should not be, since the last ``take()``.
 found: list[str] = []
@@ -179,14 +184,17 @@ def report(missed: list[str]) -> str:
 _targets_of: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-def _targets(compiled) -> dict[str, str]:
-    """The column each bound parameter of an INSERT or UPDATE writes, by
-    parameter name. A parameter that is only compared is left out."""
+def _targets(compiled) -> dict[str, list[str]]:
+    """The columns each bound parameter of an INSERT or UPDATE writes, by
+    parameter name. A value given for several columns is checked against
+    each, so a listed column never hides an unlisted one. A parameter that
+    is only compared is left out."""
     if compiled in _targets_of:
         return _targets_of[compiled]
     statement = compiled.statement
     table = statement.table
-    # Values given to ``values()`` and to an upsert's ``set_``.
+    # Values given to ``values()``, ``ordered_values()`` and an upsert's
+    # ``set_``.
     given = [
         *(getattr(statement, "_values", None) or {}).items(),
         *(getattr(statement, "_ordered_values", None) or ()),
@@ -196,23 +204,25 @@ def _targets(compiled) -> dict[str, str]:
             (),
         ),
     ]
-    targets: dict[str, str] = {}
+    targets: dict[str, list[str]] = {}
     for name, bind in compiled.binds.items():
         if bind._is_crud:
             column = table.c.get(name)
             if column is None:
                 column = table.c.get(_MULTI_ROW.sub("", name))
-            targets[name] = name if column is None else column.name
+            targets[name] = [name if column is None else column.name]
             continue
         for key, value in given:
-            if (
-                isinstance(value, BindParameter)
-                and value.key == bind.key
-                or (value is bind.value and isinstance(value, str | bytes | dict))
-            ):
+            if isinstance(value, BindParameter):
+                mine = value.key == bind.key
+            else:
+                # A plain value (not an SQL expression) is bound as it is.
+                mine = value is bind.value and not isinstance(value, ClauseElement)
+            if mine:
                 column = key if hasattr(key, "name") else table.c.get(key)
-                targets[name] = key if column is None else column.name
-                break
+                targets.setdefault(name, []).append(
+                    str(key) if column is None else column.name
+                )
     _targets_of[compiled] = targets
     return targets
 
@@ -234,8 +244,8 @@ def _watch(conn, cursor, statement, parameters, context, executemany):
     processors = compiled._bind_processors
     for params in context.compiled_parameters:
         for name, value in params.items():
-            column = targets.get(name)
-            if column is None or value is None:
+            columns = targets.get(name)
+            if not columns or value is None:
                 continue
             if next(_tokens(value), None) is None:
                 # As the column's type binds it, when the type is one an
@@ -244,4 +254,5 @@ def _watch(conn, cursor, statement, parameters, context, executemany):
                 if name not in processors or not isinstance(kind, _CUSTOM):
                     continue
                 value = _bound(processors[name], value)
-            found.extend(check(table, column, value))
+            for column in columns:
+                found.extend(check(table, column, value))

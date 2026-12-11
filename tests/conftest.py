@@ -52,7 +52,22 @@ def pytest_runtest_teardown(item, nextitem):
     finally:
         missed = encrypted_writes.take()
         if missed:
-            raise AssertionError(encrypted_writes.report(missed))
+            raise encrypted_writes.UnlistedEncryptedValue(
+                encrypted_writes.report(missed)
+            )
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    """The check's failure stays a failure, also for a test marked
+    ``xfail``, which would otherwise report it as expected."""
+    report = yield
+    if call.when == "teardown" and call.excinfo is not None:
+        if call.excinfo.errisinstance(encrypted_writes.UnlistedEncryptedValue):
+            report.outcome = "failed"
+            if hasattr(report, "wasxfail"):
+                del report.wasxfail
+    return report
 
 
 def pytest_sessionfinish(session):

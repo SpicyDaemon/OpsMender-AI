@@ -1238,6 +1238,15 @@ class TestInventoryGuards:
         assert _named_but_not_listed(ENCRYPTED_COLUMNS[1:]) == {
             ("integration_connectors", "auth_encrypted")
         }
+        # Also on a table whose other encrypted columns are listed.
+        without_refresh = [
+            entry
+            for entry in ENCRYPTED_COLUMNS
+            if entry.column != "refresh_token_encrypted"
+        ]
+        assert _named_but_not_listed(without_refresh) == {
+            ("mcp_server_oauth_tokens", "refresh_token_encrypted")
+        }
 
     def test_every_encrypting_call_site_is_known(self):
         found, ciphers = _encrypting_calls(_python_sources())

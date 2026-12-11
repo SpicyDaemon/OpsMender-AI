@@ -42,6 +42,7 @@ from backend.api.auth import (
 from backend.api.deps import get_db
 from backend.api.routes.api_tokens import _audit_token_change
 from backend.auth.avatar import process_avatar, to_data_url
+from backend.auth.secrets import StoredSecretUnreadable
 from backend.auth.signin_throttle import sign_in_attempt
 from backend.api.schemas import (
     LoginRequest,
@@ -911,11 +912,16 @@ async def mint_password_reset(
     email_sent = False
     email_error: str | None = None
     email_org_id = target.primary_org_id or actor.primary_org_id
-    settings = (
-        await resolve_email_settings(db, email_org_id, config=request.app.state.config)
-        if email_org_id is not None
-        else None
-    )
+    try:
+        settings = (
+            await resolve_email_settings(
+                db, email_org_id, config=request.app.state.config
+            )
+            if email_org_id is not None
+            else None
+        )
+    except StoredSecretUnreadable as exc:
+        settings, email_error = None, str(exc)
     if settings is not None:
         body = (
             f"Hi {target.username},\n\n"

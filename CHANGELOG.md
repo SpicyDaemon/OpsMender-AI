@@ -287,6 +287,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported as an error, and the other servers are applied; a value the
   file sets replaces it, and the log and `mcp reload` say so (a dry run
   says it would be).
+- SSO, email and voice no longer fail with HTTP 500 or an uncaught error
+  when the server's secret key cannot open their stored secret (the OIDC
+  client secret, the SMTP password or the voice auth token), as after a
+  key change before `opsmender rotate-secrets`. SSO sign-in, at its start
+  and at its callback, now answers 503 "Single sign-on is not available.
+  Contact an administrator.", signs nobody in, offers no other sign-in in
+  its place and is not counted by the sign-in lockout; it answered 500
+  with "Failed to decrypt secret". The email and voice settings pages
+  load, and their **Test** says "The stored SMTP password cannot be read
+  with this server's secret key" (or "voice auth token") and how to get
+  out. Saving the SSO, email or voice settings without entering that
+  secret again answers 400 and changes nothing, instead of keeping in
+  use a value the server cannot open; saving a new one works. A save
+  that turns SSO or calling off needs no secret and keeps the stored one
+  as it is, as before, so turning calling off still sends SMS and voice
+  pages through the environment's account where one is set. A password
+  reset or an invite still returns its link and says why no email was
+  sent; a scheduled report records the cause as its last error, without
+  a traceback; a page or a staged notification by SMS or voice call is
+  recorded as a failed delivery with the cause; the channel availability
+  My Routing reads answers SMS and voice unavailable, and its test names
+  the cause; a responder request's email is skipped. The server log
+  names the stored secret, its workspace, `opsmender doctor` and
+  `opsmender rotate-secrets --old-key-env NAME`, never the secret. A
+  server with no key configured at all still fails as before.
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,

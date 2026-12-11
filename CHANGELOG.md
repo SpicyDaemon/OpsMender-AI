@@ -258,8 +258,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that serves a wrong credential as an anonymous caller (Jira on a public
   project, Argo CD with anonymous access) can start the count again with a
   success; a rejection and a success made at the same moment, or by two
-  server processes, can leave the count at one; ticket sync and the reads
-  made before an approval is asked do not change health.
+  server processes, can leave the count at one.
+- Ticket sync and the reads made before an approval is asked now count
+  toward a connector's health, as its tool calls do. A Jira or ServiceNow
+  connector whose ticket creations or status pushes the provider refused
+  with 401 kept reading healthy, and so did a connector whose read of an
+  action's target, made before an operator is asked (a pull request's head
+  commit, a pod, a run, a status page incident), was refused: only tool
+  calls changed health. Now each of these answers is judged by the same
+  rule and counts toward the same three rejections in a row, so three of
+  them, in any mix with tool calls and with no success between, make the
+  connector read error. A successful ticket creation or status push starts
+  the count again, as a successful tool call does (and sets an error that
+  rejected calls wrote back to configured). A successful read before an
+  approval changes nothing: a provider may serve it without the
+  credential (Jira on a public project), and the approved call that
+  follows counts its own answer, so a served read before each refused call
+  cannot keep the count from reaching three. A 404, a target the read
+  refuses and the other answers that say nothing about the credential
+  count for nothing, as for a tool call. The health write lands on the
+  connector of the workspace that made the call, once the sync's own
+  database session is closed, also when the sync is cancelled at
+  shutdown, and a failed write changes nothing in the sync or the
+  approval request.
 - A Viewer who opens an AI session's page, which Activity and the
   Dashboard link to, now sees Access denied, as on the other pages kept
   for admins and operators. Before, the page asked for the session, got

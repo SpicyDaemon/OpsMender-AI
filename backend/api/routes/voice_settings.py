@@ -20,7 +20,6 @@ from backend.auth.secrets import StoredSecretUnreadable, encrypt_secret
 from backend.db.models import User
 from backend.db.repos import AuditEntryRepo, OrgVoiceSettingsRepo
 from backend.paging.voice_settings import (
-    VOICE_AUTH_TOKEN,
     resolve_voice_settings,
     verify_twilio_credentials,
 )
@@ -93,7 +92,7 @@ async def put_voice_settings(
         if existing is not None and enabled:
             # Turning calling off keeps the stored token as it is and needs
             # none: paging then uses the environment's account, as on main.
-            check_kept_secret(existing.auth_token_encrypted, VOICE_AUTH_TOKEN, org_id)
+            check_kept_secret(existing.auth_token_encrypted, "voice", org_id)
     else:
         token = body.auth_token.strip()
         auth_token_encrypted = encrypt_secret(token) if token else ""

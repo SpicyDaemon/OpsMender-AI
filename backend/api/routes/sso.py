@@ -45,7 +45,6 @@ router = APIRouter(prefix="/auth/sso", tags=["sso"])
 
 _STATE_TTL_SECONDS = 300  # 5 minutes
 
-SSO_CLIENT_SECRET = "SSO client secret"
 SSO_UNAVAILABLE = "Single sign-on is not available. Contact an administrator."
 
 
@@ -102,7 +101,7 @@ async def _resolve_active_sso(
         )
     try:
         plaintext_secret = open_stored_secret(
-            sso.client_secret_encrypted, SSO_CLIENT_SECRET, org.id
+            sso.client_secret_encrypted, "sso", org.id
         )
     except StoredSecretUnreadable:
         # Fails closed, with no other sign-in in its place. The visitor is

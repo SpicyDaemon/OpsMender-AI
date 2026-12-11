@@ -37,9 +37,7 @@ from backend.db.repos import (
     OrgSAMLConfigRepo,
     OrgSSOConfigRepo,
 )
-from backend.api.routes.sso import SSO_CLIENT_SECRET
 from backend.reports.email import (
-    SMTP_PASSWORD,
     ResolvedEmailSettings,
     build_email_channel,
     resolve_email_settings,
@@ -193,7 +191,7 @@ async def update_notification_settings(
     )
 
 
-def check_kept_secret(ciphertext: str | None, what: str, org_id: object) -> None:
+def check_kept_secret(ciphertext: str | None, kind: str, org_id: object) -> None:
     """Refuse, with 400, a save that would keep in use a stored secret this
     server's key cannot open: neither kept unreadable nor dropped. With no
     key configured at all nothing can be judged, so the save goes on and
@@ -201,7 +199,7 @@ def check_kept_secret(ciphertext: str | None, what: str, org_id: object) -> None
     if not ciphertext:
         return
     try:
-        open_stored_secret(ciphertext, what, org_id)
+        open_stored_secret(ciphertext, kind, org_id)
     except RuntimeError:
         return
     except StoredSecretUnreadable as exc:
@@ -284,7 +282,7 @@ async def upsert_email_settings(
         encrypted = encrypt_secret(body.password)
     elif existing is not None:
         encrypted = None
-        check_kept_secret(existing.password_encrypted, SMTP_PASSWORD, org_id)
+        check_kept_secret(existing.password_encrypted, "email", org_id)
     else:
         encrypted = ""
     row = await OrgEmailSettingsRepo.upsert(
@@ -532,9 +530,7 @@ async def upsert_organization_sso(
         if req.is_active:
             # Turning SSO off keeps the stored value as it is and needs
             # none, as on main.
-            check_kept_secret(
-                existing.client_secret_encrypted, SSO_CLIENT_SECRET, org_id
-            )
+            check_kept_secret(existing.client_secret_encrypted, "sso", org_id)
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

@@ -10,8 +10,6 @@ from backend.auth.secrets import open_stored_secret
 from backend.config_loader import AppConfig
 from backend.db.repos import OrgEmailSettingsRepo
 
-SMTP_PASSWORD = "SMTP password"
-
 
 @dataclass(frozen=True)
 class ResolvedEmailSettings:
@@ -36,7 +34,7 @@ async def resolve_email_settings(
     row = await OrgEmailSettingsRepo.get_for_org(db, org_id)
     if row is not None:
         password = (
-            open_stored_secret(row.password_encrypted, SMTP_PASSWORD, org_id)
+            open_stored_secret(row.password_encrypted, "email", org_id)
             if row.password_encrypted
             else None
         )

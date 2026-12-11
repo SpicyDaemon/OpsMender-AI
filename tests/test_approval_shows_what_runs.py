@@ -1264,7 +1264,16 @@ def _cluster(owners, uid="uid-1", config=None):
     return adapter, connector, state, deletes
 
 
-REPLICA = [{"kind": "ReplicaSet", "name": "ratings-7d9", "controller": True}]
+# As the API server writes it: a built-in owner matches in its own API
+# group only (M1-202).
+REPLICA = [
+    {
+        "apiVersion": "apps/v1",
+        "kind": "ReplicaSet",
+        "name": "ratings-7d9",
+        "controller": True,
+    }
+]
 
 
 @pytest.mark.parametrize("recreated", [False, True])
@@ -1313,7 +1322,7 @@ async def test_an_operators_pod_is_refused_without_a_false_claim():
     adapter, connector, _, deletes = _cluster(OPERATOR)
     pinned = await adapter.pin("delete_pod", connector, AUTH, {"pod": "ratings-1"})
     assert not pinned.ok
-    assert "does not know whether a Cluster replaces" in pinned.error
+    assert "does not know whether the kind Cluster replaces" in pinned.error
     assert "for good" not in pinned.error
     assert deletes == []
 

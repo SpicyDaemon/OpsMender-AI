@@ -67,6 +67,11 @@ export function MFASettings({
       toast.success("Multi-factor authentication enabled");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      // 409: the pending setup is gone or cannot be read; offer a new one.
+      if ((err as { status?: number } | null)?.status === 409) {
+        setSetup(null);
+        setCode("");
+      }
     } finally {
       setBusy(false);
     }

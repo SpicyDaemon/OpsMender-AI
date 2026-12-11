@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -43,6 +44,30 @@ from backend.db.models import User, UserMFA
 from backend.db.repos import OrganizationRepo, UserMFARepo, UserRepo
 
 router = APIRouter(tags=["mfa"])
+logger = logging.getLogger(__name__)
+
+UNREADABLE_SECRET = (
+    "Your authenticator secret cannot be read with this server's secret key, "
+    "so authenticator codes cannot be checked. Use a recovery code, or "
+    "contact an administrator."
+)
+
+
+def _totp_secret(row: UserMFA) -> str | None:
+    """The stored TOTP secret, or ``None`` when this server's key cannot
+    open it; the log names the cause and the way out, never the value."""
+    try:
+        return decrypt_secret(row.totp_secret_encrypted)
+    except ValueError:
+        logger.warning(
+            "The MFA secret of user %s cannot be opened with the secret key "
+            "in force (the key changed, or another server stored it). "
+            "Run opsmender doctor to list the stored secrets the key cannot "
+            "open, and opsmender rotate-secrets --old-key-env NAME to move "
+            "them to the key in force.",
+            row.user_id,
+        )
+        return None
 
 
 async def _verify_factor(
@@ -56,10 +81,15 @@ async def _verify_factor(
         return False
 
     if totp_code:
-        counter = matching_totp_counter(
-            decrypt_secret(row.totp_secret_encrypted),
-            totp_code,
-        )
+        secret = _totp_secret(row)
+        if secret is None:
+            # No code is checked, so this is neither a used factor nor a
+            # wrong code: 503, which the sign-in throttle does not count.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=UNREADABLE_SECRET,
+            )
+        counter = matching_totp_counter(secret, totp_code)
         if counter is None or row.last_used_code == f"totp:{counter}":
             return False
         await UserMFARepo.record_totp_use(db, row, counter)
@@ -133,7 +163,15 @@ async def confirm_mfa(
             status_code=status.HTTP_409_CONFLICT,
             detail="Start MFA setup before confirming.",
         )
-    secret = decrypt_secret(row.totp_secret_encrypted)
+    secret = _totp_secret(row)
+    if secret is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The pending MFA setup cannot be read with this server's "
+                "secret key. Start MFA setup again."
+            ),
+        )
     if matching_totp_counter(secret, body.totp_code) is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

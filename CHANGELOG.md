@@ -111,9 +111,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open them, and its summary counts stored secrets instead of connectors
   and chat channels. The Advanced Auth Guide gives the steps, and what a
   server still running on the old key does meanwhile.
+- The design audit (`scripts/design_audit.mjs`) now also signs in as an
+  Operator and a Viewer and opens, as each, the administrator's dashboard
+  pages plus Analytics and the Routing Summary and Notification Channels
+  tabs of Paging Notifications, at one desktop viewport. A request of any
+  method, or a WebSocket handshake, that the app answers with 401 or 403
+  while a role's page loads is listed by role, page, method, path (without
+  its query string) and status, and fails the audit. The app is the base
+  URL, the API address the sign-in was sent to, and the same port on
+  localhost, 127.0.0.1 or [::1]; other sites are not judged, nor are 404
+  and 5xx answers, a WebSocket closed after it opened, or an answer that
+  comes after the page has settled (about 9 s). A page the role guard
+  keeps from the role is listed as access denied. The audit fails when a
+  role's sign-in errors, is throttled or gets no answer, when a role signs
+  in as another role, must change its password, must set up MFA or is
+  asked for an MFA code, when reading the signed-in user fails or takes
+  over 10 s, and when a role's page ends anywhere but its own address (for
+  example on the sign-in page after the session ended), unless the
+  administrator's pass ended there too and it is not a sign-in page. The
+  demo seed's operator and viewer sign in by default;
+  `OPSMENDER_OPERATOR_EMAIL`, `OPSMENDER_OPERATOR_PASSWORD`,
+  `OPSMENDER_VIEWER_EMAIL` and `OPSMENDER_VIEWER_PASSWORD` name others. A
+  role whose sign-in is answered 401 (no such user, wrong password) is
+  listed as NOT RUN and does not fail the audit. The administrator's pass
+  is unchanged.
+- Terraform Cloud `discard_run` discards a run that waits for confirmation
+  and is not to be applied, such as one `create_run` queued, so it is
+  never applied. Like `apply`, it is destructive and always asks an
+  operator, and the approval names the run and its workspace by id and
+  name, read before anyone is asked. A run of a workspace outside the
+  connector's organization is refused, and the run is read again before
+  the discard, which is refused for a run of another workspace than the
+  approval showed. Whether a run can be discarded is Terraform's own
+  `is-discardable` flag, read both times: a run Terraform does not report
+  as discardable is refused, naming its status. A run still waiting for
+  its turn may be refused this way; such a run is handled in Terraform
+  itself, as Terraform allows. The comment is text of at most 2,000
+  characters. The result says the discard was queued; a refusal (HTTP
+  401, 403, 404 or 409) says the run was not discarded, and a server
+  error, a timeout or a lost connection says whether it was is not known,
+  to be read with `get_run`.
 
 ### Changed
 
+- A connector is now refused while a credential its sign-in method
+  requires is empty, as a required setting already is. Breaking for API
+  clients: a new connector, and an update that changes its kind or
+  sign-in method, is refused with one message naming the empty
+  credentials, never a value, for example "Custom HTTP needs these
+  credentials: Request headers." for the Custom headers sign-in method
+  with no headers or an empty object; such a connector used to be saved,
+  and only the connector form asked for them. An update is judged on the
+  credentials the connector will hold after it. Renaming, enabling or
+  disabling a connector saved without one still works. An update that
+  keeps the sign-in method is not checked, so clearing a required
+  credential there is still saved. Only the names the sign-in method lists
+  count: a credential sent under another name an adapter also reads (an
+  `access_token` for a token, a `token` for an API key, a Kubernetes token
+  under the Custom headers method, a GitHub App's cached installation
+  token alone) is refused; send it under the listed name or choose the
+  sign-in method that lists it. Confluence's account email is no longer
+  required for a token, as Jira's is not: a Server or Data Center token
+  needs none, and the form no longer asks for it on Cloud, where Test and
+  every call still refuse a token without it, with the reason.
+- The check that refuses a connector while a required credential is
+  empty now also counts the other names its adapter reads in place of a
+  listed credential, so a working setup an API client saved before is not
+  refused: for example an `access_token` for a GitLab token, a `token`
+  for an API key or a Jenkins password, Google's `service_account_email`,
+  a Kubernetes token under the Custom headers sign-in method or request
+  headers that carry a credential under the token method, a GitHub App's
+  cached installation token alone, and an Ansible username and password
+  under the token method. A credential is judged as the adapter reads it:
+  of the names set, the first in the adapter's order is the one it uses,
+  so that one must hold a credential, and a listed token of only spaces
+  is refused even with an `access_token` beside it. A connector with
+  nothing its adapter can use is still refused, and the message still
+  names the credentials the form asks for. An update that moves a
+  connector to another address, or changes its kind or sign-in method,
+  takes these names too when its credentials are entered again: for
+  example a GitLab connector changed to Gitea with an `api_token`.
 - The example plan the plan prompt shows names no tool. It was one action
   of a cluster's tools, `get_pods` with a `namespace`, whatever tools the
   session had, so a session whose tools come from a compute, storage or
@@ -146,6 +223,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Azure DevOps `get_file` without a ref now reads the repository's
+  default branch, as Bitbucket's does, instead of a branch named `main`:
+  it reads the repository first and takes the branch its `defaultBranch`
+  names. An empty repository names none, so the read fails saying the
+  repository may have no branch yet; any other failure of that read is
+  named as the default branch read, except a rejected credential, which
+  reads as in every action. The arguments are checked before any request,
+  and a ref given is read as before, with no other request. The
+  Kubernetes `delete_pod` now takes a pod's owner for Kubernetes' own
+  ReplicaSet, StatefulSet, DaemonSet or ReplicationController only when
+  the owner's `apiVersion` names that kind's own API group (`apps`, or
+  `extensions` where ReplicaSet and DaemonSet were served before it; the
+  core group `v1` for a ReplicationController), so an operator's kind of
+  the same name in another group, such as `apps.kruise.io/StatefulSet`, is
+  refused like any other owner kind OpsMender does not know, and the
+  refusal names it with its group.
+
+  Breaking: Azure DevOps `get_file` without a ref makes one more request
+  and fails where no default branch can be read, where it used to try
+  `main`. A pod owned by a kind named like a built-in one in another API
+  group is refused until an admin lists it under **Owners that replace
+  their pods** (`apps.kruise.io/StatefulSet`, or the bare kind for any
+  group), and so is a pod whose owner reference has no `apiVersion` of
+  the kind's own group (the API server always writes one).
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,
@@ -180,6 +281,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   secret can be read. A value under the earlier key is exactly as exposed
   as before the upgrade until that rotation. Nothing changes where the
   key is set in the process environment.
+- MFA no longer fails with HTTP 500 when the server's secret key cannot
+  open a user's stored authenticator secret, as after a key change before
+  `opsmender rotate-secrets`. Signing in or turning MFA off with an
+  authenticator code now answers 503 with "Your authenticator secret
+  cannot be read with this server's secret key", which asks the user for
+  a recovery code or an administrator. The same answer is given whatever
+  the code, nobody is signed in, and it is not counted as a wrong code,
+  since no code was checked; wrong codes still count toward the sign-in
+  lockout as before. Recovery codes, which the key does not protect,
+  still work. Confirming a setup whose pending secret cannot be read
+  answers 409 and asks to start the setup again, and the MFA settings
+  panel then offers a new setup instead of the old QR code. Turning MFA
+  off and enrolling again takes two unused recovery codes; a user with
+  fewer needs the old key back or a rotation. The server log names
+  the user, the cause and the way out (`opsmender doctor`, then
+  `opsmender rotate-secrets`), never the secret.
 - A connector's health now follows its real calls, not only its **Test**. A
   connector whose calls the provider refused with 401 kept reading healthy
   until an admin pressed Test, and one moved to another address or given
@@ -218,8 +335,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that serves a wrong credential as an anonymous caller (Jira on a public
   project, Argo CD with anonymous access) can start the count again with a
   success; a rejection and a success made at the same moment, or by two
-  server processes, can leave the count at one; ticket sync and the reads
-  made before an approval is asked do not change health.
+  server processes, can leave the count at one.
+- Ticket sync and the reads made before an approval is asked now count
+  toward a connector's health, as its tool calls do. A Jira or ServiceNow
+  connector whose ticket creations or status pushes the provider refused
+  with 401 kept reading healthy, and so did a connector whose read of an
+  action's target, made before an operator is asked (a pull request's head
+  commit, a pod, a run, a status page incident), was refused: only tool
+  calls changed health. Now each of these answers is judged by the same
+  rule and counts toward the same three rejections in a row, so three of
+  them, in any mix with tool calls and with no success between, make the
+  connector read error. A successful ticket creation or status push starts
+  the count again, as a successful tool call does (and sets an error that
+  rejected calls wrote back to configured). A successful read before an
+  approval changes nothing: a provider may serve it without the
+  credential (Jira on a public project), and the approved call that
+  follows counts its own answer, so a served read before each refused call
+  cannot keep the count from reaching three. A 404, a target the read
+  refuses and the other answers that say nothing about the credential
+  count for nothing, as for a tool call. The health write lands on the
+  connector of the workspace that made the call, once the sync's own
+  database session is closed, also when the sync is cancelled at
+  shutdown, and a failed write changes nothing in the sync or the
+  approval request.
 - A Viewer who opens an AI session's page, which Activity and the
   Dashboard link to, now sees Access denied, as on the other pages kept
   for admins and operators. Before, the page asked for the session, got
@@ -1127,6 +1265,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   published in December 2026 and the dependency audit caught them on a pull
   request. filelock reaches the lock only through the audit tool itself; it
   is not part of the shipped image. Nothing else changes.
+- orjson is no longer installed. Three advisories on orjson 3.11.9 that no
+  orjson release fixes (GHSA-8w9h-qcf8-jg86, colliding object keys in
+  `orjson.loads()`; GHSA-xx49-6mph-j9xm, a released `memoryview` read
+  after it is freed; GHSA-x24x-6cph-g679, a heap overflow in
+  `orjson.dumps()` on nested arrays) failed the dependency audit on every
+  run. orjson came only through langgraph-sdk and LangSmith; they move to
+  0.4.16 and 0.16.12, which use meteorjson instead (Trail of Bits' fork of
+  orjson that fixes all three, maintained until May 2027), and their floors
+  (0.4.16 and 0.16.11) are kept as uv constraints. The lock adds
+  meteorjson 3.13.0, httpx2 2.18.1 and httpcore2 2.18.1 (the HTTP client
+  LangSmith now uses), truststore 0.10.5 and httpx2-jsfetch 1.0 (installed
+  only on Emscripten). OpsMender's own code never imported orjson, and only
+  LangSmith tracing, which OpsMender does not turn on, ever called it. No
+  audit ignore was added.
 
 ## [1.3.0] - 2026-11-01
 

@@ -319,7 +319,22 @@ _AUTH_FIELDS: dict[str, dict[str, tuple[IntegrationFieldSpec, ...]]] = {
         ),
     },
     "confluence": {
-        "pat": (EMAIL, API_TOKEN),
+        "pat": (
+            # A Server or Data Center token is sent alone, as for Jira; the
+            # adapter refuses a Cloud site's token without it (M1-198).
+            _credential(
+                "email",
+                "Email",
+                kind="text",
+                required=False,
+                helper=(
+                    "Required for Confluence Cloud: the account the API token "
+                    "belongs to. Leave blank only for a Server or Data Center "
+                    "personal access token."
+                ),
+            ),
+            API_TOKEN,
+        ),
         "oauth": (ACCESS_TOKEN,),
         "basic": (USERNAME, PASSWORD),
     },
@@ -1010,4 +1025,17 @@ def missing_required_settings(kind: str, config: dict[str, Any]) -> list[str]:
         field.label
         for field in config_fields(kind)
         if field.required and not str(config.get(field.name) or "").strip()
+    ]
+
+
+def missing_required_credentials(
+    kind: str, auth_type: str, auth: dict[str, Any] | None
+) -> list[str]:
+    """The labels of the credentials the kind's sign-in method requires
+    that ``auth`` leaves empty (M1-198). An empty object counts as empty."""
+    auth = auth or {}
+    return [
+        field.label
+        for field in field_schema(kind, auth_type)[0]
+        if field.required and not str(auth.get(field.name) or "").strip()
     ]

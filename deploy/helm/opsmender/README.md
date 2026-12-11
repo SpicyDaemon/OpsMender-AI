@@ -48,6 +48,83 @@ asks for a script of the old version. If you add caching to the ingress,
 cache only `/_next/static/`, never the pages or the `.txt` route data (see
 `DOCKER.md`).
 
+### A release that changes how stored values are read
+
+The chart's Deployment sets no update strategy, so Kubernetes rolls it: new
+pods start before the old ones stop, and both releases run side by side
+until the rollout ends. The chart has no value to change the strategy. A
+release whose CHANGELOG says to stop every process of the earlier release
+first does not support that window (see
+[Upgrading](../../../README.md#upgrading) for what goes wrong meanwhile).
+For such a release, take the app's pods to zero, wait for them to go,
+then upgrade.
+
+Without autoscaling (the default), let Helm set the replica count to zero
+itself, with the chart of the release now running, so the release keeps
+owning that field. The chart's version does not change between releases,
+so if you have already fetched the new release, check out the earlier
+release's tag for step 1. Using the new chart there by mistake still
+starts no pod, because the count is 0 (reasoned, untried).
+
+```bash
+# 1. With the chart of the running release:
+helm upgrade opsmender ./deploy/helm/opsmender -n opsmender \
+  --reuse-values --set replicaCount=0
+kubectl -n opsmender wait --for=delete pod --timeout=180s \
+  -l app.kubernetes.io/name=opsmender,app.kubernetes.io/instance=opsmender
+
+# 2. Fetch the new release, then:
+helm upgrade opsmender ./deploy/helm/opsmender -n opsmender -f my-values.yaml
+kubectl -n opsmender rollout status deployment/opsmender
+kubectl -n opsmender get deployment opsmender -o jsonpath='{.spec.replicas}'
+```
+
+With `autoscaling.enabled` the chart sets no replica count, so scale with
+`kubectl`. A Deployment set to zero by hand stays there: the HPA stops
+adjusting it until its count is changed by hand again.
+
+```bash
+kubectl -n opsmender scale deployment/opsmender --replicas=0
+kubectl -n opsmender wait --for=delete pod --timeout=180s \
+  -l app.kubernetes.io/name=opsmender,app.kubernetes.io/instance=opsmender
+helm upgrade opsmender ./deploy/helm/opsmender -n opsmender -f my-values.yaml
+kubectl -n opsmender scale deployment/opsmender --replicas=1  # your minReplicas
+kubectl -n opsmender rollout status deployment/opsmender
+```
+
+- The commands use the release `opsmender` in the namespace `opsmender`,
+  as above. The Deployment is named after the release when the release
+  name contains `opsmender`, otherwise `<release>-opsmender`, or
+  `fullnameOverride` when that is set. Its pods carry
+  `app.kubernetes.io/instance=<release>` and `app.kubernetes.io/name`
+  `opsmender`, or `nameOverride` when that is set. `kubectl wait` returns
+  at once, with no output, when no pod matches.
+- Only the app's pods stop; the bundled Postgres keeps running. The app is
+  unavailable until the new pod is ready: `rollout status` waits for it,
+  and `.spec.replicas` should then be your `replicaCount`.
+- Step 1 stores `replicaCount=0` in the release's values. Step 2 as shown
+  passes your values file without `--reuse-values`, so the count comes
+  back. If you upgrade with `--reuse-values`, or without a values file,
+  add `--set replicaCount=<n>`; otherwise the Deployment stays at zero and
+  `rollout status` returns at once. If `.spec.replicas` reads 0, run the
+  same upgrade again with `--set replicaCount=<n>`.
+- Without autoscaling, scaling with `kubectl scale` in place of step 1
+  works with Helm 3, which sets the count back from `replicaCount`. A
+  release installed with Helm 4 uses server-side apply, and its upgrade is
+  expected to stop with a conflict on `.spec.replicas`, leaving the app at
+  zero; `helm upgrade --force-conflicts` lets Helm take the field back.
+- If the upgrade fails, bring the earlier release back: after step 1,
+  `helm rollback opsmender <REVISION> -n opsmender` to the revision before
+  it (`helm history opsmender -n opsmender` lists them); after a
+  `kubectl scale`, scale it back up:
+  `kubectl -n opsmender scale deployment/opsmender --replicas=<n>`.
+  If a pod of the new release started even once, it may have migrated the
+  database and encrypted the MCP server values: the earlier release then
+  connects MCP servers without their token and environment until
+  `alembic downgrade` is run with the new release's image (see
+  [MCP server tokens and environment values](../../../docs/wiki/advanced-auth-guide.md#mcp-server-tokens-and-environment-values)).
+- These steps have not been tried with this chart, on Helm 3 or Helm 4.
+
 ## External database
 
 Disable the bundled Postgres and point at your own:

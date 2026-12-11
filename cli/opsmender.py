@@ -686,12 +686,15 @@ async def _run_check(cfg: Config) -> int:
             except Exception:
                 org_id = None
         servers = await pool.list_servers(org_id, active_only=True)
+        # Left out of the list, as `run` leaves them out, but named (M1-211).
+        unreadable = await pool.unreadable_servers(org_id, active_only=True)
         if not servers:
             servers = await pool.list_servers(None, active_only=True)
         environment = await pool.list_servers(None, active_only=True)
-        print(f"Config OK: {len(servers)} MCP server(s) available\n")
+        cannot = f", {len(unreadable)} that cannot be read" if unreadable else ""
+        print(f"Config OK: {len(servers)} MCP server(s) available{cannot}\n")
 
-        if not servers:
+        if not servers and not unreadable:
             print(
                 "No MCP servers configured. Add one from the dashboard "
                 "(/dashboard/config) or seed OPSMENDER_MCP_SERVERS_JSON in your .env "
@@ -709,6 +712,12 @@ async def _run_check(cfg: Config) -> int:
             print(f"  [{status}] {name} ({server.transport}): {detail}")
             if not ok:
                 all_ok = False
+        from backend.db.models import UnreadableMCPSecret
+
+        for name, transport, detail in unreadable:
+            print(f"  [FAIL] {name} ({transport}): {detail}")
+            print(f"         {UnreadableMCPSecret.REMEDY}")
+            all_ok = False
 
         print()
         if all_ok:
@@ -2465,6 +2474,7 @@ async def _run_mcp(cfg: Config, args: argparse.Namespace) -> int:
 
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+    from backend.db.models import UnreadableMCPSecret
     from backend.mcp.mcp_json import MCPJSONSyncer, default_path
 
     if args.mcp_command not in {"export", "reload"}:
@@ -2486,7 +2496,11 @@ async def _run_mcp(cfg: Config, args: argparse.Namespace) -> int:
         syncer = MCPJSONSyncer(factory, path=path, enabled=True)
 
         if args.mcp_command == "export":
-            await syncer.export_org(org_id)
+            try:
+                await syncer.export_org(org_id)
+            except UnreadableMCPSecret as exc:
+                print(f"opsmender mcp: {exc} Nothing was exported.", file=sys.stderr)
+                return 1
             print(f"Exported MCP servers for org {org_id} to {path}")
             return 0
 
@@ -2504,6 +2518,13 @@ async def _run_mcp(cfg: Config, args: argparse.Namespace) -> int:
         print(f"  updated: {len(result.updated)}")
         for name in result.updated:
             print(f"    ~ {name}")
+        if result.replaced_unreadable:
+            print(
+                "  unreadable values replaced by the file's: "
+                f"{len(result.replaced_unreadable)}"
+            )
+            for name in result.replaced_unreadable:
+                print(f"    ~ {name}")
         print(f"  db-only: {len(result.db_only)}")
         for name in result.db_only:
             marker = "-" if args.prune else "·"

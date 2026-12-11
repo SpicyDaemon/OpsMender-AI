@@ -547,11 +547,12 @@ async def check_stored_credentials(
     """Rows holding a stored secret this server's secret key cannot decrypt
     (M1-193): the key changed, or another server saved them. Every table in
     the rotation command's inventory is checked (M1-197): connectors, chat
-    channels, SSO, MFA, MCP OAuth tokens, email and voice settings. Values
-    that open only with the key in force before ``OPSMENDER_SECRET_KEY``
-    was read from the env file are readable; they are counted with the
-    rotation that moves them (M1-203). Names the row only; nothing stored
-    is printed."""
+    channels, SSO, MFA, MCP servers and their OAuth tokens, email and voice
+    settings. Values that open only with the key in force before
+    ``OPSMENDER_SECRET_KEY`` was read from the env file are readable; they
+    are counted with the rotation that moves them (M1-203). MCP server
+    values still stored as entered are counted too (M1-205). Names the row
+    only; nothing stored is printed."""
     name = "Stored credentials"
     if factory is None:
         return [
@@ -586,6 +587,18 @@ async def check_stored_credentials(
         )
     if found.earlier:
         results.append(CheckResult(name, "warn", _under_earlier_key(found, keys)))
+    if found.as_entered:
+        results.append(
+            CheckResult(
+                name,
+                "warn",
+                "Stored as entered, not encrypted: "
+                f"{_count(found.as_entered, 'MCP server value')} (a token or "
+                "the environment values). They work as they are, and the "
+                "server encrypts them with its key when it starts; if they "
+                "are still here after a start, its log says why.",
+            )
+        )
     return results or [
         CheckResult(
             name,

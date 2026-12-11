@@ -120,6 +120,8 @@ PINNED = {
     # approval was asked.
     ("statuspage", "update_incident"): {"current_status": "investigating"},
     ("terraform_cloud", "create_run"): {"workspace_name": "api-prod"},
+    # M1-200: the run's workspace, read when the approval was asked.
+    ("terraform_cloud", "discard_run"): {"run_workspace_id": "ws-1"},
     ("jira", "public_comment_issue"): {"issue_id": "10042"},
     ("zendesk", "update_ticket"): {"fields": {"status": "open"}},
     ("freshservice", "update_ticket"): {"fields": {"status": 2}},
@@ -148,9 +150,9 @@ async def test_action_path_arguments_are_confined(kind, action):
         baseline["parent_page_id"] = "123"
     if kind == "notion" and action == "append_doc":
         baseline["markdown"] = "Fixture text"
-    # Without a ref the file read first reads the default branch (M1-192),
-    # which would hide the file path from this sweep.
-    if kind == "bitbucket" and action == "get_file":
+    # Without a ref the file read first reads the default branch (M1-192,
+    # M1-202), which would hide the file path from this sweep.
+    if kind in {"bitbucket", "azure_devops"} and action == "get_file":
         baseline["ref"] = "main"
     result, original = await _invoke(kind, action, baseline, config=config)
     assert original, result.error

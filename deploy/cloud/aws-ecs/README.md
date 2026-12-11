@@ -122,6 +122,60 @@ aws ecs update-service \
   --force-new-deployment
 ```
 
+### A release that changes how stored values are read
+
+The service replaces its tasks with a rolling deployment
+(`deployment_minimum_healthy_percent = 50` and
+`deployment_maximum_percent = 200` in `main.tf`): new tasks start before
+the old ones have all stopped, so both releases run side by side for a
+while. A release whose CHANGELOG says to stop every process of the earlier
+release first does not support that window (see
+[Upgrading](../../../README.md#upgrading) for what goes wrong meanwhile),
+and the note at the top of `main.tf` about zero-downtime upgrades does not
+apply to it. For such a release, note the running tasks, scale the
+service to zero, wait for those tasks to stop, then roll the image:
+
+```bash
+C=$(terraform output -raw cluster_name)
+S=$(terraform output -raw service_name)
+TASKS=$(aws ecs list-tasks --cluster "$C" --service-name "$S" \
+  --query 'taskArns' --output text)
+aws ecs update-service --cluster "$C" --service "$S" --desired-count 0
+if [ -n "$TASKS" ]; then
+  aws ecs wait tasks-stopped --cluster "$C" --tasks $TASKS
+fi
+
+# Update var.container_image in terraform.tfvars, then:
+terraform apply
+```
+
+- Wait for the tasks themselves, not for `aws ecs wait services-stable`:
+  that waiter counts running tasks, and a task leaving the load balancer
+  still runs its container while it drains, so it can return while the
+  earlier release still runs. `tasks-stopped` polls every 6 seconds and
+  gives up after 100 checks (exit code 255); run it again until it
+  returns 0. It takes up to 100 tasks; with more, wait in batches of 100
+  (the recipe runs one task by default). With no task running there is
+  nothing to wait for, hence the `if`.
+- `terraform apply` sets the desired count back to `var.desired_count`
+  with the new task definition. Requests fail until the new task is
+  healthy.
+- With the out-of-band redeploy above instead of `terraform apply`, give
+  the count back yourself:
+  `aws ecs update-service --cluster "$C" --service "$S" --desired-count 1 --force-new-deployment`
+  (or your `desired_count`). It runs the new release only if the image tag
+  is mutable and now points at it.
+- If the apply fails before it updates the service, this brings the
+  earlier release back (or give your `desired_count`):
+  `aws ecs update-service --cluster "$C" --service "$S" --desired-count 1`
+- If you skip the migrations at task start, as the note in `main.tf`
+  suggests, run `alembic upgrade head` with the new image before the new
+  task starts, for example as a one-off `aws ecs run-task` of the new
+  task definition with a container command override of
+  `python -m alembic upgrade head` (untried).
+- These steps follow the AWS CLI reference and have not been tried with
+  this recipe.
+
 ### Scaling out
 
 ```hcl

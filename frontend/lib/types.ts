@@ -742,6 +742,10 @@ export interface MCPServerResponse {
   is_active: boolean;
   created_at: string;
   has_token: boolean;
+  /** The stored token cannot be read with this server's secret key. */
+  token_unreadable?: boolean;
+  /** The stored environment values cannot be read with this server's secret key. */
+  env_vars_unreadable?: boolean;
   /** "connected" | "reconnect_needed" | null */
   oauth_status: string | null;
 }
@@ -774,6 +778,8 @@ export interface MCPServerUpsert {
   token?: string | null;
   clear_token?: boolean;
   env_vars?: Record<string, string> | null;
+  /** Clears the stored environment values; wins over env_vars. */
+  clear_env_vars?: boolean;
   is_active?: boolean;
 }
 

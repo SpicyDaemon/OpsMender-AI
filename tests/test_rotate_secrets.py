@@ -36,6 +36,8 @@ PLAINTEXTS = {
     "signing_secret": "fake-slack-signing-secret",
     "telegram": "fake-plain-telegram-token",
     "sso": "fake-sso-client-secret",
+    "mcp_token": "fake-mcp-server-token",
+    "mcp_env": "fake-mcp-environment-value",
     "access": "fake-mcp-access-token",
     "refresh": "fake-mcp-refresh-token",
     "mcp_client": "fake-mcp-client-secret",
@@ -50,6 +52,8 @@ COLUMNS = [
     ("bot_connectors", "id", "credentials"),
     ("org_sso_configs", "id", "client_secret_encrypted"),
     ("user_mfa", "user_id", "totp_secret_encrypted"),
+    ("mcp_servers", "id", "token_encrypted"),
+    ("mcp_servers", "id", "env_vars_encrypted"),
     ("mcp_server_oauth_tokens", "id", "access_token_encrypted"),
     ("mcp_server_oauth_tokens", "id", "refresh_token_encrypted"),
     ("mcp_server_oauth_tokens", "id", "client_secret_encrypted"),
@@ -205,6 +209,8 @@ async def _write_every_secret(factory) -> dict:
             name="remote",
             transport="http",
             url="https://mcp.example.test/mcp",
+            token=PLAINTEXTS["mcp_token"],
+            env_vars={"API_KEY": PLAINTEXTS["mcp_env"]},
             is_active=True,
         )
         await MCPServerOAuthTokenRepo.upsert(
@@ -274,9 +280,12 @@ async def _read_every_secret(factory, ids: dict) -> dict:
     from backend.bots.connectors.credentials import plain
     from backend.db.models import BotConnector, IntegrationConnector, UserMFA
     from backend.db.repos import IntegrationConnectorRepo, MCPServerOAuthTokenRepo
+    from backend.mcp.pool import MCPServerPool
     from backend.paging.voice_settings import resolve_voice_settings
     from backend.reports.email import resolve_email_settings
 
+    # As an AI session or Test connects: the pool's runtime configuration.
+    mcp = await MCPServerPool(factory).get_server(ids["org_id"], "remote")
     async with factory() as db:
         connector = await db.get(IntegrationConnector, ids["connector_id"])
         channels = {
@@ -306,6 +315,8 @@ async def _read_every_secret(factory, ids: dict) -> dict:
             "slack_fields": sorted(channels["Slack"]),
             "slack_others": {key: channels["Slack"][key] for key in SLACK_OTHERS},
             "sso": sso.client_secret,
+            "mcp_token": mcp.token,
+            "mcp_env": mcp.env["API_KEY"],
             "access": access,
             "refresh": refresh,
             "mcp_client": client_secret,
@@ -342,6 +353,7 @@ EXPECTED_LINES = [
     "  bot_connectors: 2 rewritten, 0 already current, 3 skipped",
     "  org_sso_configs: 1 rewritten, 0 already current, 0 skipped",
     "  user_mfa: 1 rewritten, 0 already current, 0 skipped",
+    "  mcp_servers: 2 rewritten, 0 already current, 0 skipped",
     "  mcp_server_oauth_tokens: 3 rewritten, 0 already current, 0 skipped",
     "  org_email_settings: 1 rewritten, 0 already current, 0 skipped",
     "  org_voice_settings: 1 rewritten, 0 already current, 0 skipped",
@@ -369,7 +381,7 @@ class TestRotation:
         out, err = capsys.readouterr()
         for line in EXPECTED_LINES:
             assert line in out.splitlines()
-        assert "Rewrote 10 values in one transaction" in out
+        assert "Rewrote 12 values in one transaction" in out
         assert "OPSMENDER_SECRET_KEY" in out and OLD_VAR in out
         _no_secret_in(out + err)
 
@@ -393,7 +405,7 @@ class TestRotation:
 
         (result,) = _run(db_url, doctor.check_stored_credentials)
         assert result.status == "ok", result.detail
-        assert result.detail == "10 stored secrets checked; all can be read."
+        assert result.detail == "12 stored secrets checked; all can be read."
 
         keys.use(OLD_SEED)
         (stale,) = _run(db_url, doctor.check_stored_credentials)
@@ -519,7 +531,7 @@ class TestRotation:
         out, err = capsys.readouterr()
         report = json.loads(out)
         assert report["dry_run"] is False
-        assert report["rewritten"] == 10
+        assert report["rewritten"] == 12
         assert report["already_current"] == 0
         assert report["skipped"] == 3
         assert report["tables"]["mcp_server_oauth_tokens"] == {
@@ -543,7 +555,7 @@ class TestDryRun:
         out, err = capsys.readouterr()
         for line in EXPECTED_LINES:
             assert line in out.splitlines()
-        assert "Dry run: 10 values would be rewritten; nothing was written" in out
+        assert "Dry run: 12 values would be rewritten; nothing was written" in out
         _no_secret_in(out + err)
         assert _run(db_url, _snapshot) == before
 
@@ -624,6 +636,86 @@ class TestAllOrNothing:
         _, err = capsys.readouterr()
         assert "bot_connectors" in err and "signing_secret" in err
         assert _run(db_url, _snapshot) == before
+
+
+async def _plant_as_entered(factory):
+    """The MCP server as one saved before its values were encrypted
+    (M1-205): token and environment in the columns that held them as
+    entered, nothing in the encrypted ones."""
+    async with factory() as db:
+        await db.execute(
+            text(
+                "UPDATE mcp_servers SET token = :token, env_vars = :env, "
+                "token_encrypted = NULL, env_vars_encrypted = NULL"
+            ),
+            {
+                "token": PLAINTEXTS["mcp_token"],
+                "env": json.dumps({"API_KEY": PLAINTEXTS["mcp_env"]}),
+            },
+        )
+        await db.commit()
+
+
+async def _mcp_columns(factory) -> dict:
+    async with factory() as db:
+        row = (
+            await db.execute(
+                text(
+                    "SELECT token, env_vars, token_encrypted, env_vars_encrypted "
+                    "FROM mcp_servers"
+                )
+            )
+        ).one()
+    return dict(row._mapping)
+
+
+class TestValuesStoredAsEntered:
+    """M1-205: an MCP server's token and environment values saved before
+    they were encrypted are encrypted by a rotation with the current key and
+    counted as rewritten, not taken for values no key opens."""
+
+    def test_a_rotation_encrypts_them_with_the_current_key(
+        self, keys, db_url, env_file, capsys
+    ):
+        from cryptography.fernet import Fernet
+
+        from backend.auth.secrets import key_for_seed
+
+        ids = _run(db_url, _write_every_secret)
+        _run(db_url, _plant_as_entered)
+        keys.use_new()
+        assert _rotate(env_file) == 0
+        out, err = capsys.readouterr()
+        assert "  mcp_servers: 2 rewritten, 0 already current, 0 skipped" in out
+        assert "Rewrote 12 values in one transaction" in out
+        _no_secret_in(out + err)
+
+        stored = _run(db_url, _mcp_columns)
+        assert stored["token"] is None and stored["env_vars"] is None
+        new = Fernet(key_for_seed(NEW_SEED))
+        token = new.decrypt(stored["token_encrypted"].encode()).decode()
+        env = json.loads(new.decrypt(stored["env_vars_encrypted"].encode()))
+        assert (token, env) == (
+            PLAINTEXTS["mcp_token"],
+            {"API_KEY": PLAINTEXTS["mcp_env"]},
+        )
+        read = _run(db_url, lambda f: _read_every_secret(f, ids))
+        assert (read["mcp_token"], read["mcp_env"]) == (
+            PLAINTEXTS["mcp_token"],
+            PLAINTEXTS["mcp_env"],
+        )
+
+    def test_a_dry_run_counts_them_and_writes_nothing(
+        self, keys, db_url, env_file, capsys
+    ):
+        _run(db_url, _write_every_secret)
+        _run(db_url, _plant_as_entered)
+        before = _run(db_url, _mcp_columns)
+        keys.use_new()
+        assert _rotate(env_file, "--dry-run") == 0
+        out, _ = capsys.readouterr()
+        assert "  mcp_servers: 2 rewritten, 0 already current, 0 skipped" in out
+        assert _run(db_url, _mcp_columns) == before
 
 
 class TestRefusals:
@@ -929,10 +1021,10 @@ class TestDoctorCoversEveryStoredSecret:
         (result,) = _run(db_url, doctor.check_stored_credentials)
         assert result.status == "warn"
         assert result.detail.startswith(
-            "7 rows cannot be read with this server's secret key: connector "
+            "8 rows cannot be read with this server's secret key: connector "
             "Jenkins, chat channel Slack, SSO settings, MFA enrolment of "
-            "rotation@example.test, OAuth tokens of MCP server remote, email "
-            "settings, voice settings."
+            "rotation@example.test, MCP server remote, OAuth tokens of MCP "
+            "server remote, email settings, voice settings."
         )
         assert "opsmender rotate-secrets" in result.detail
         _no_secret_in(result.detail)
@@ -1067,6 +1159,8 @@ ENCRYPTING_CALLS = {
     "backend/api/routes/organizations.py": 2,
     # user_mfa.totp_secret_encrypted
     "backend/api/routes/mfa.py": 1,
+    # mcp_servers.token_encrypted and env_vars_encrypted
+    "backend/db/models.py": 2,
     # org_voice_settings.auth_token_encrypted
     "backend/api/routes/voice_settings.py": 1,
     # mcp_server_oauth_tokens (three columns), integration_connectors.auth_encrypted

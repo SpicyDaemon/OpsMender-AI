@@ -16,7 +16,9 @@ from backend.db.repos import (
     TicketSyncStateRepo,
 )
 from backend.bots.incident_card import incident_link
+from backend.integrations.http import provider_answers
 from backend.integrations.registry import config_flag, get_adapter
+from backend.integrations.tools import credential_verdict, note_credential
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +95,9 @@ async def sync_incident_status(
     incident_id: uuid.UUID,
     new_status: str,
 ) -> None:
+    # What each push said about its connector's credential, noted once the
+    # sync's own session is closed (M1-199).
+    heard: list[tuple] = []
     try:
         async with factory() as db:
             states = await TicketSyncStateRepo.list_for_incident(
@@ -143,15 +148,19 @@ async def sync_incident_status(
                     continue
                 try:
                     auth = IntegrationConnectorRepo.decrypt_auth(connector)
-                    result = await adapter.safe_invoke(
-                        "sync_status_out",
-                        connector,
-                        auth,
-                        {
-                            "ticket_id": state.external_ticket_id,
-                            "new_status": external_status,
-                        },
-                    )
+                    earlier_failures = connector.auth_failures or 0
+                    with provider_answers() as answers:
+                        result = await adapter.safe_invoke(
+                            "sync_status_out",
+                            connector,
+                            auth,
+                            {
+                                "ticket_id": state.external_ticket_id,
+                                "new_status": external_status,
+                            },
+                        )
+                    verdict, cause = credential_verdict(connector.kind, result, answers)
+                    heard.append((connector.id, verdict, cause, earlier_failures))
                     if result.ok:
                         await TicketSyncStateRepo.mark_synced(
                             db,
@@ -175,6 +184,11 @@ async def sync_incident_status(
             await db.commit()
     except Exception:
         logger.exception("outbound ticket sync task failed incident=%s", incident_id)
+    finally:
+        for connector_id, verdict, cause, earlier_failures in heard:
+            note_credential(
+                factory, org_id, connector_id, verdict, cause, earlier_failures
+            )
 
 
 def schedule_ticket_status_sync(
@@ -248,6 +262,9 @@ async def provision_incident_tickets(
     sync state are skipped, so a repeated dispatch never opens a duplicate."""
 
     created = 0
+    # As in sync_incident_status: each creation's answer counts toward its
+    # connector's health once this session is closed (M1-199).
+    heard: list[tuple] = []
     try:
         async with factory() as db:
             incident = await IncidentRepo.get_by_id(db, org_id, incident_id)
@@ -296,7 +313,13 @@ async def provision_incident_tickets(
                 action, params = _create_params(connector.kind, incident)
                 try:
                     auth = IntegrationConnectorRepo.decrypt_auth(connector)
-                    result = await adapter.safe_invoke(action, connector, auth, params)
+                    earlier_failures = connector.auth_failures or 0
+                    with provider_answers() as answers:
+                        result = await adapter.safe_invoke(
+                            action, connector, auth, params
+                        )
+                    verdict, cause = credential_verdict(connector.kind, result, answers)
+                    heard.append((connector.id, verdict, cause, earlier_failures))
                 except Exception:
                     logger.exception(
                         "ticket provisioning failed connector=%s incident=%s",
@@ -345,6 +368,11 @@ async def provision_incident_tickets(
     except Exception:
         logger.exception("ticket provisioning task failed incident=%s", incident_id)
         return created
+    finally:
+        for connector_id, verdict, cause, earlier_failures in heard:
+            note_credential(
+                factory, org_id, connector_id, verdict, cause, earlier_failures
+            )
 
     if created:
         # Push the incident's current status onto the freshly opened ticket(s)

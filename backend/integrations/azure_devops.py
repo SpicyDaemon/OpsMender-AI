@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 from typing import Any
 
+import httpx
+
 
 from backend.db.models import IntegrationConnector
 from backend.integrations.base import (
@@ -12,6 +14,7 @@ from backend.integrations.base import (
     IntegrationCapability,
     IntegrationResult,
     allowed_fields,
+    failure_text,
     retargeted,
     unpinned,
 )
@@ -325,18 +328,32 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         path: str,
         project: str | None = None,
         repository: str | None = None,
-        ref: str = "main",
+        ref: str | None = None,
     ):
         project = self._project(connector, project)
         repository = self._repo(connector, repository)
+        # Every argument is checked before any request (M1-202).
+        endpoint = (
+            f"/{path_segment(project, 'project')}/_apis/git/repositories/"
+            f"{path_segment(repository, 'repository')}"
+        )
+        file_path = required(path, "path")
+        if ref is None or not str(ref).strip():
+            # Without a ref, the repository's own default branch, not a
+            # guessed "main", as for Bitbucket (M1-192, M1-202).
+            ref, failure = await self._default_branch(
+                connector, auth, endpoint, f"{project}/{repository}"
+            )
+            if failure:
+                return failure
         response, failure = await self._request(
             connector,
             auth,
             "GET",
-            f"/{path_segment(project, 'project')}/_apis/git/repositories/{path_segment(repository, 'repository')}/items",
+            f"{endpoint}/items",
             params={
                 "api-version": "7.1",
-                "path": required(path, "path"),
+                "path": file_path,
                 "includeContent": "true",
                 "versionDescriptor.version": ref,
                 "versionDescriptor.versionType": "branch",
@@ -351,6 +368,53 @@ class AzureDevOpsAdapter(IntegrationAdapter):
         return IntegrationResult.success(
             file={"path": path, "ref": ref, "content": content}
         )
+
+    async def _default_branch(self, connector, auth, endpoint, scope):
+        """The repository's default branch, as the branch name the items
+        read takes: the repository's ``defaultBranch`` is a full ref name
+        (``refs/heads/trunk``). An empty repository names none.
+
+        A rejected credential (401, or the sign-in page) is reported as
+        every action reports it; any other failure of the read says it was
+        this read. An error raised before anything is sent (no token, an API
+        version that is not valid) or one that is no transport failure is
+        left to read as it does with a ref given."""
+        cause = None
+        try:
+            response, failure = await self._request(
+                connector, auth, "GET", endpoint, params={"api-version": "7.1"}
+            )
+        except httpx.HTTPError as exc:
+            # A timeout, a connection error or a request the library could
+            # not send, said as safe_invoke says it (a credential masked).
+            response, failure = None, None
+            cause = failure_text(exc)
+        if failure:
+            if (failure.error or "").startswith(
+                ("Azure DevOps HTTP 401", "Azure DevOps rejected the credential")
+            ):
+                return None, failure
+            cause = failure.error
+        body = None
+        if response is not None:
+            try:
+                body = response.json()
+            except ValueError:
+                cause = f"it answered {response.status_code} without JSON"
+        if cause:
+            return None, IntegrationResult.failure(
+                f"Azure DevOps could not read the default branch of the "
+                f"repository {scope}: {cause}"
+            )
+        branch = body.get("defaultBranch") if isinstance(body, dict) else None
+        name = str(branch or "").strip().removeprefix("refs/heads/")
+        if not name:
+            return None, IntegrationResult.failure(
+                f"Azure DevOps names no default branch for the repository "
+                f"{scope}: it may have no branch yet. If it has one, give the "
+                "ref to read."
+            )
+        return name, None
 
     async def list_pull_requests(
         self,

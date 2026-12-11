@@ -230,12 +230,17 @@ approved call sends exactly it:
 - `delete_pod` carries the pod's namespace and UID, and Kubernetes refuses
   to delete a new pod that has since taken the name. A pod with no
   controller is not put to anyone: deleting it removes it for good. A pod
-  owned by a ReplicaSet, StatefulSet, DaemonSet or ReplicationController can
-  be deleted. For any other owner, a Job (which replaces a pod only while it
-  is still running) or an operator's own kind such as a database cluster,
-  OpsMender does not know whether the owner replaces the pod, so it is
-  refused until an admin lists that kind, comma-separated, under the
-  connector's **Owners that replace their pods**. Write `Kind` to allow
+  owned by Kubernetes' own ReplicaSet, StatefulSet, DaemonSet or
+  ReplicationController can be deleted: the owner's `apiVersion` must name
+  the `apps` group (or `extensions`, where ReplicaSet and DaemonSet were
+  served before it), or the core group (`v1`) for a ReplicationController.
+  For any other owner, a Job (which replaces a pod only while it is still
+  running) or an operator's own kind such as a database cluster, also one
+  named like a built-in kind in another group
+  (`apps.kruise.io/StatefulSet`), OpsMender does not know whether the owner
+  replaces the pod, so it is refused until an admin lists that kind,
+  comma-separated, under the connector's **Owners that replace their
+  pods**. Write `Kind` to allow
   that kind in any API group (`Cluster` allows every owner kind named
   `Cluster`, as before), or `group/Kind` for one group only
   (`postgresql.cnpg.io/Cluster`). A grace period of 0 or less is a force
@@ -468,7 +473,12 @@ fails and asks for the `ref`, with the cause.
 
 Capabilities cover Repos repository/file and pull-request workflows plus
 Boards work-item read/create/update. Pull-request completion always requires
-approval.
+approval. A file read without a `ref` reads the repository's default branch,
+not a branch named `main`. An empty repository has none, so the read fails
+saying the repository may have no branch yet. If the repository could not be
+read, the error says it was the default branch read, except for a rejected
+credential (401, or the sign-in page), which keeps the message every action
+gives for one.
 
 ### Jira and Confluence
 

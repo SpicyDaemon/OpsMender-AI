@@ -764,10 +764,11 @@ _CONFIG_FIELDS: dict[str, tuple[IntegrationFieldSpec, ...]] = {
             "replacing_owner_kinds",
             "Owners that replace their pods",
             helper=(
-                "Comma-separated owner kinds, besides ReplicaSet, StatefulSet, "
-                "DaemonSet and ReplicationController, whose pods the AI may "
-                "delete because the owner creates a new one. Write Kind for "
-                "that kind in any API group, or group/Kind for one group only."
+                "Comma-separated owner kinds, besides Kubernetes' own "
+                "ReplicaSet, StatefulSet, DaemonSet and ReplicationController, "
+                "whose pods the AI may delete because the owner creates a new "
+                "one. Write Kind for that kind in any API group, or group/Kind "
+                "for one group only."
             ),
             placeholder="postgresql.cnpg.io/Cluster,StrimziPodSet",
         ),

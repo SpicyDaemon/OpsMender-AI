@@ -247,6 +247,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their pods** (`apps.kruise.io/StatefulSet`, or the bare kind for any
   group), and so is a pod whose owner reference has no `apiVersion` of
   the kind's own group (the API server always writes one).
+- An MCP server whose stored token or environment values this server's
+  secret key cannot open is now shown as such. The MCP Servers API marks
+  it with `token_unreadable` and `env_vars_unreadable`, for everyone who
+  sees the server and never with a value. The page says so in its row,
+  and its edit dialog gives the way out: enter the values again, put back
+  the key that saved them, or move them with `opsmender rotate-secrets`.
+  The dialog can remove the stored environment values after a
+  confirmation (the API's `clear_env_vars`), and with them a token that
+  cannot be read either; a readable token stays. `opsmender check` names
+  such a server as failed, with that way out, and exits with 1; before,
+  it left it out and could report "All servers reachable" or "No MCP
+  servers configured". The mcp.json reconcile, at startup and in
+  `opsmender mcp reload`, no longer stops on such a server's token or
+  drops its environment values when the file does not set them: a value
+  the file does not set is kept, the server is left unchanged and
+  reported as an error, and the other servers are applied; a value the
+  file sets replaces it, and the log and `mcp reload` say so (a dry run
+  says it would be).
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,

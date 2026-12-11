@@ -336,9 +336,10 @@ For such a release:
   running) before the new release's server or `api` role starts.
 - Do not edit MCP servers until every process runs the new release. With
   `OPSMENDER_MCP_JSON_SYNC` on, an edit from an earlier process writes
-  `mcp.json` without any server's environment values, and the next start
-  of the new release reads the file back and removes the stored
-  environment values of every server in it.
+  `mcp.json` without any server's environment values. The next start of
+  the new release's single process or `api` role that has the sync on and
+  reads the same file removes the stored environment values of every
+  server in the file whose entry has none; tokens are kept.
 
 If both releases run at once, then until the last process of the earlier
 release stops, MCP servers used from an earlier process connect without
@@ -367,6 +368,8 @@ docker compose -f docker/docker-compose.distributed.yml build
 docker compose -f docker/docker-compose.distributed.yml stop api worker scheduler dispatcher
 docker compose -f docker/docker-compose.distributed.yml up -d
 ```
+
+These Compose steps have not been run as an upgrade.
 
 The standalone binary or a run from source: stop every server process of
 the earlier release and let it exit before starting the new one. With

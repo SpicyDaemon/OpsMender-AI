@@ -118,17 +118,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wrong while both releases run (MCP servers used from an earlier process
   connect without their token and environment values, and an MCP server
   edited meanwhile can lose the edit; with `OPSMENDER_MCP_JSON_SYNC` on,
-  such an edit can remove the stored environment values of every server
-  at the new release's next start; nothing else stored is lost) and gives
+  such an edit can make the new release's next start remove the stored
+  environment values of every server in `mcp.json` whose entry has none,
+  tokens kept; nothing else stored is lost) and gives
   the steps for Docker Compose, the distributed Compose file and the
   binary. The Helm chart's README and each recipe under `deploy/cloud`
   give that platform's way, with a way back: take the Deployment's
   replica count to zero first, scale the ECS service to zero and wait for
   its tasks to stop, deactivate the Container Apps revision and wait for
   its replicas to go, set the Cloud Run instance count to zero, or stop
-  every OCI instance when there are several. The steps for Helm and the
-  cloud recipes have not been tried on a live platform. The Helm chart
-  and the recipes themselves are unchanged.
+  every OCI instance when there are several. The ways back say that once
+  the new release has started, the earlier one finds no MCP token or
+  environment values until `alembic downgrade` is run with the new
+  image, as the Advanced Auth Guide now says for every server. None of
+  the steps has been tried on a live platform. The Helm chart and the
+  recipes themselves are unchanged.
 
 ### Changed
 

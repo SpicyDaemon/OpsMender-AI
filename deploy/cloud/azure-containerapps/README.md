@@ -139,7 +139,8 @@ For such a release, deactivate the running revision first, wait until it
 has no replica left, then roll the image with Option A or B:
 
 ```bash
-# The active revision's name.
+# Note the active revision's name now: once deactivated, the list shows it
+# only with --all.
 az containerapp revision list -g opsmender-prod -n opsmender -o table
 
 az containerapp revision deactivate -g opsmender-prod -n opsmender \
@@ -159,6 +160,14 @@ az containerapp replica list -g opsmender-prod -n opsmender -o table
   ready.
 - If the new revision fails to provision, bring the earlier one back:
   `az containerapp revision activate -g opsmender-prod -n opsmender --revision <ACTIVE_REVISION_NAME>`.
+  If a replica of the new release started even once, it may have migrated
+  the database and encrypted the MCP server values: the earlier release
+  then connects MCP servers without their token and environment until
+  `alembic downgrade` is run with the new release's image (see
+  [MCP server tokens and environment values](../../../docs/wiki/advanced-auth-guide.md#mcp-server-tokens-and-environment-values)).
+- Whether `replica list --revision` on a deactivated revision lists
+  nothing or answers with an error is not documented; either way, check
+  that it no longer lists a running replica.
 - Microsoft's documentation describes deactivating revisions for multiple
   revision mode; deactivating the only active revision in single revision
   mode is not documented. These steps have not been tried with this

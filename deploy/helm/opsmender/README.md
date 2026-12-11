@@ -60,8 +60,11 @@ For such a release, take the app's pods to zero, wait for them to go,
 then upgrade.
 
 Without autoscaling (the default), let Helm set the replica count to zero
-itself, with the chart of the release now running (before you fetch the
-new one), so the release keeps owning that field:
+itself, with the chart of the release now running, so the release keeps
+owning that field. The chart's version does not change between releases,
+so if you have already fetched the new release, check out the earlier
+release's tag for step 1. Using the new chart there by mistake still
+starts no pod, because the count is 0 (reasoned, untried).
 
 ```bash
 # 1. With the chart of the running release:
@@ -99,6 +102,12 @@ kubectl -n opsmender rollout status deployment/opsmender
 - Only the app's pods stop; the bundled Postgres keeps running. The app is
   unavailable until the new pod is ready: `rollout status` waits for it,
   and `.spec.replicas` should then be your `replicaCount`.
+- Step 1 stores `replicaCount=0` in the release's values. Step 2 as shown
+  passes your values file without `--reuse-values`, so the count comes
+  back. If you upgrade with `--reuse-values`, or without a values file,
+  add `--set replicaCount=<n>`; otherwise the Deployment stays at zero and
+  `rollout status` returns at once. If `.spec.replicas` reads 0, run the
+  same upgrade again with `--set replicaCount=<n>`.
 - Without autoscaling, scaling with `kubectl scale` in place of step 1
   works with Helm 3, which sets the count back from `replicaCount`. A
   release installed with Helm 4 uses server-side apply, and its upgrade is
@@ -109,6 +118,11 @@ kubectl -n opsmender rollout status deployment/opsmender
   it (`helm history opsmender -n opsmender` lists them); after a
   `kubectl scale`, scale it back up:
   `kubectl -n opsmender scale deployment/opsmender --replicas=<n>`.
+  If a pod of the new release started even once, it may have migrated the
+  database and encrypted the MCP server values: the earlier release then
+  connects MCP servers without their token and environment until
+  `alembic downgrade` is run with the new release's image (see
+  [MCP server tokens and environment values](../../../docs/wiki/advanced-auth-guide.md#mcp-server-tokens-and-environment-values)).
 - These steps have not been tried with this chart, on Helm 3 or Helm 4.
 
 ## External database

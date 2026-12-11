@@ -186,7 +186,7 @@ gcloud run services update opsmender --region "$REGION" --scaling=auto
 
 # Put the service's minimum of one instance back, and check it.
 gcloud run services update opsmender --region "$REGION" --min=1
-gcloud run services describe opsmender --region "$REGION"
+gcloud run services describe opsmender --region "$REGION" --format=yaml
 ```
 
 - `--scaling` is Cloud Run's
@@ -197,8 +197,9 @@ gcloud run services describe opsmender --region "$REGION"
 - `service.yaml` sets the service-level minimum
   (`run.googleapis.com/minScale` on the service). Cloud Run's
   documentation does not say whether it applies again after
-  `--scaling=auto`, so `--min=1` sets it again; check in the description
-  that the service's minimum is 1 and that it scales automatically.
+  `--scaling=auto`, so `--min=1` sets it again; check that the service's
+  annotations show `run.googleapis.com/minScale: '1'` (that `--min` writes
+  this annotation rests on memory, not on the reference).
 - Roll the image with `services update`, not `services replace`: the
   checked-in YAML does not carry the instance count.
 - These steps follow Cloud Run's documentation and have not been tried

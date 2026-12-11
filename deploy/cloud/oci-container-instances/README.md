@@ -134,16 +134,20 @@ outputs or the console. In each workspace:
 ```bash
 ID=$(terraform output -raw container_instance_id)
 oci container-instances container-instance stop \
-  --container-instance-id "$ID" --wait-for-state SUCCEEDED
-# Should print INACTIVE before you apply any workspace:
+  --container-instance-id "$ID" --wait-for-state SUCCEEDED \
+  --wait-for-state FAILED
+# Check the instance's state before you apply any workspace:
 oci container-instances container-instance get \
   --container-instance-id "$ID" --query 'data."lifecycle-state"' --raw-output
 ```
 
-- `--wait-for-state` on `stop` waits for the stop request to finish, not
-  for the instance's own state, so check the state with `get` as well.
-  The `lifecycle-state` field name rests on the CLI's usual output form
-  and is not confirmed from its reference.
+- `--wait-for-state` on `stop` waits for the stop request to succeed or
+  fail, not for the instance's own state, so check the state with `get`
+  as well, until it reads `INACTIVE`. That a stopped instance reads
+  `INACTIVE` there rests on the Terraform provider's `state` argument
+  (`ACTIVE` or `INACTIVE`), and the `lifecycle-state` field name on the
+  CLI's usual output form; neither is confirmed from the CLI reference.
+  A failed stop request means the instance may still run: do not apply.
 - If an apply fails before it replaces the instance, bring the earlier
   release back:
   `oci container-instances container-instance start --container-instance-id "$ID"`.

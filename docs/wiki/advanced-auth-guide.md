@@ -270,7 +270,9 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   it with the server's configuration, or enter that value again first. A
   value cannot be put back without its key. An older server started on the
   upgraded database without the downgrade finds no token or environment for
-  a server saved since, and connects without them.
+  any server whose values are encrypted, which after one start of the new
+  release is every server, and connects without them. Run the downgrade
+  with the new release's image (or code), which holds the migration.
 
 ---
 

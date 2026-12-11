@@ -141,7 +141,9 @@ S=$(terraform output -raw service_name)
 TASKS=$(aws ecs list-tasks --cluster "$C" --service-name "$S" \
   --query 'taskArns' --output text)
 aws ecs update-service --cluster "$C" --service "$S" --desired-count 0
-aws ecs wait tasks-stopped --cluster "$C" --tasks $TASKS
+if [ -n "$TASKS" ]; then
+  aws ecs wait tasks-stopped --cluster "$C" --tasks $TASKS
+fi
 
 # Update var.container_image in terraform.tfvars, then:
 terraform apply
@@ -152,9 +154,11 @@ terraform apply
   still runs its container while it drains, so it can return while the
   earlier release still runs. `tasks-stopped` polls every 6 seconds and
   gives up after 100 checks (exit code 255); run it again until it
-  returns 0.
+  returns 0. It takes up to 100 tasks; with more, wait in batches of 100
+  (the recipe runs one task by default). With no task running there is
+  nothing to wait for, hence the `if`.
 - `terraform apply` sets the desired count back to `var.desired_count`
-  with the new task definition. The ALB answers 503 until the new task is
+  with the new task definition. Requests fail until the new task is
   healthy.
 - With the out-of-band redeploy above instead of `terraform apply`, give
   the count back yourself:
@@ -166,7 +170,9 @@ terraform apply
   `aws ecs update-service --cluster "$C" --service "$S" --desired-count 1`
 - If you skip the migrations at task start, as the note in `main.tf`
   suggests, run `alembic upgrade head` with the new image before the new
-  task starts.
+  task starts, for example as a one-off `aws ecs run-task` of the new
+  task definition with a container command override of
+  `python -m alembic upgrade head` (untried).
 - These steps follow the AWS CLI reference and have not been tried with
   this recipe.
 

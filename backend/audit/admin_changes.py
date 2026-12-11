@@ -343,6 +343,7 @@ def _audit_direct_mutation(state):  # type: ignore[no-untyped-def]
         str(getattr(key, "key", key)): getattr(value, "value", value)
         for key, value in values.items()
         if str(getattr(key, "key", key)) not in _IGNORED_FIELDS
+        and getattr(key, "info", {}).get("audit", True)
     }
     if state.is_update and not updates:
         return None
@@ -393,6 +394,10 @@ def _audit_config_flush(session: SyncSession, _flush_context: object) -> None:
             for column in state.mapper.column_attrs:
                 name = column.key
                 if name in _IGNORED_FIELDS:
+                    continue
+                # A column marked ``info={"audit": False}``: another column
+                # records the change (an MCP server's values as entered).
+                if not column.columns[0].info.get("audit", True):
                     continue
                 history = state.attrs[name].history
                 if operation == "updated" and not history.has_changes():

@@ -21,6 +21,7 @@ Usage::
 
 from __future__ import annotations
 
+import logging
 import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Sequence
@@ -29,10 +30,13 @@ from mcp import ClientSession
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.config_loader import MCPServerConfig
-from backend.db.models import MCPServer
+from backend.db.models import MCPServer, UnreadableMCPSecret
 from backend.db.repos import MCPServerOAuthTokenRepo, MCPServerRepo
 from backend.mcp.client import connect as mcp_connect, resolve_oauth_access_token
 from backend.mcp.oauth import MCPAuthorizationRequiredError
+
+
+logger = logging.getLogger(__name__)
 
 
 class MCPPoolError(Exception):
@@ -85,9 +89,38 @@ class MCPServerPool:
         try:
             async with self._session_factory() as db:
                 rows = await MCPServerRepo.list_all(db, org_id, active_only=active_only)
-                return [_db_to_runtime(row) for row in rows]
+                servers = []
+                for row in rows:
+                    try:
+                        servers.append(_db_to_runtime(row))
+                    except UnreadableMCPSecret as exc:
+                        # Left out alone; the doctor names it too (M1-205).
+                        logger.warning("mcp: %s", exc)
+                return servers
         except Exception:
             return list(self._env_fallback)
+
+    async def unreadable_servers(
+        self, org_id: uuid.UUID | None, *, active_only: bool = True
+    ) -> list[tuple[str, str, str]]:
+        """The workspace's servers :meth:`list_servers` leaves out because
+        this server's key cannot open their stored token or environment
+        values, as (name, transport, the message naming what), never a
+        value (M1-211). Empty without a workspace or a database to read."""
+        if self._session_factory is None or org_id is None:
+            return []
+        try:
+            async with self._session_factory() as db:
+                rows = await MCPServerRepo.list_all(db, org_id, active_only=active_only)
+                found = []
+                for row in rows:
+                    what = row.unreadable_values()
+                    if what:
+                        error = row.unreadable_error(what)
+                        found.append((row.name, row.transport, str(error)))
+                return found
+        except Exception:
+            return []
 
     async def get_server(
         self, org_id: uuid.UUID | None = None, name: str | None = None
@@ -157,7 +190,14 @@ class MCPServerPool:
                     if row is None:
                         return None, None
 
-                    cfg = _db_to_runtime(row)
+                    try:
+                        cfg = _db_to_runtime(row)
+                    except UnreadableMCPSecret as exc:
+                        await MCPServerRepo.mark_connection_failure(
+                            db, org_id, row.id, error=str(exc)
+                        )
+                        await db.commit()
+                        raise
 
                     if row.transport in ("http", "sse") and row.url:
                         token_row = await MCPServerOAuthTokenRepo.get_for_server(
@@ -192,7 +232,7 @@ class MCPServerPool:
                                 row.id,
                             )
                     return cfg, row.id
-            except MCPAuthorizationRequiredError:
+            except (MCPAuthorizationRequiredError, UnreadableMCPSecret):
                 raise
             except Exception:
                 pass  # DB unreachable - fall through to env fallback

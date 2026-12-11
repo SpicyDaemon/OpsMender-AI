@@ -157,6 +157,21 @@ async def _lifespan(app: FastAPI):
                 "connectors: sealing legacy credentials failed: %s", exc
             )
 
+        # MCP server tokens and environment values saved before M1-205 are
+        # stored as entered; encrypt them with this server's key. The same
+        # best effort: they are read as they are until then.
+        try:
+            from backend.auth.stored_secrets import encrypt_as_entered
+
+            await encrypt_as_entered(factory)
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "stored secrets: encrypting values stored as entered failed: %s",
+                type(exc).__name__,
+            )
+
     if deployment.mode == "monolith":
         # A monolith runs every AI session in this one process, so sessions
         # still marked active were cut off when the last process stopped and

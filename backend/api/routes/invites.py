@@ -30,6 +30,7 @@ from backend.api.auth import (
     require_role,
 )
 from backend.api.deps import get_db
+from backend.auth.secrets import StoredSecretUnreadable
 from backend.auth.signin_throttle import sign_in_attempt
 from backend.api.schemas import (
     InviteAcceptRequest,
@@ -147,7 +148,12 @@ async def _send_invite_email(
     role: str,
     url: str,
 ) -> tuple[bool, str | None]:
-    settings = await resolve_email_settings(db, org_id, config=request.app.state.config)
+    try:
+        settings = await resolve_email_settings(
+            db, org_id, config=request.app.state.config
+        )
+    except StoredSecretUnreadable as exc:
+        return False, str(exc)
     if settings is None:
         return False, None
     attempt = await build_email_channel(settings).send(

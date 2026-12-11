@@ -2320,6 +2320,9 @@ class MCPServerRepo:
         is_active: bool = True,
         inherit_env: bool = False,
     ) -> MCPServer | None:
+        existing = await MCPServerRepo.get_by_id(db, org_id, server_id)
+        if existing is None:
+            return None
         # A save lists what the server needs, so it stops inheriting unless
         # the caller (an mcp.json import) says otherwise (M1-64).
         stmt = (
@@ -2334,8 +2337,8 @@ class MCPServerRepo:
                 command=command,
                 args=args,
                 url=url,
-                token=token,
-                env_vars=env_vars,
+                # Encrypted, as MCPServer.token and env_vars write them (M1-205).
+                **existing.stored_values(token=token, env_vars=env_vars),
                 is_active=is_active,
                 inherit_env=inherit_env,
             )

@@ -114,6 +114,46 @@ oci container-instances container-instance restart \
   --container-instance-id $(terraform output -raw container_instance_id)
 ```
 
+### A release that changes how stored values are read
+
+A release whose CHANGELOG says to stop every process of the earlier release
+first must not run beside it (see [Upgrading](../../../README.md#upgrading)
+for what goes wrong meanwhile). One instance never runs both: the provider
+cannot change an instance's image in place, so Option A destroys the
+instance and then creates the new one (the plan says "must be replaced";
+the recipe sets no `create_before_destroy`), and Option B restarts the same
+instance. The app is unavailable in between.
+
+With several instances (Scaling out below), applying the workspaces one by
+one leaves earlier instances running beside new ones. Stop every instance
+first, then apply each workspace. The commands assume one workspace per
+instance; with the module wrapped in `for_each` there is no single
+`container_instance_id` output, so take each instance's OCID from your own
+outputs or the console. In each workspace:
+
+```bash
+ID=$(terraform output -raw container_instance_id)
+oci container-instances container-instance stop \
+  --container-instance-id "$ID" --wait-for-state SUCCEEDED \
+  --wait-for-state FAILED
+# Check the instance's state before you apply any workspace:
+oci container-instances container-instance get \
+  --container-instance-id "$ID" --query 'data."lifecycle-state"' --raw-output
+```
+
+- `--wait-for-state` on `stop` waits for the stop request to succeed or
+  fail, not for the instance's own state, so check the state with `get`
+  as well, until it reads `INACTIVE`. That a stopped instance reads
+  `INACTIVE` there rests on the Terraform provider's `state` argument
+  (`ACTIVE` or `INACTIVE`), and the `lifecycle-state` field name on the
+  CLI's usual output form; neither is confirmed from the CLI reference.
+  A failed stop request means the instance may still run: do not apply.
+- If an apply fails before it replaces the instance, bring the earlier
+  release back:
+  `oci container-instances container-instance start --container-instance-id "$ID"`.
+- These steps follow the OCI CLI reference and have not been tried with
+  this recipe.
+
 ### Pulling from a private Oracle Container Registry (OCIR)
 
 OCI Container Instances accept image pull credentials via `image_pull_secrets`, referencing a Vault secret in the form `{"username": "<tenancy>/<user>", "password": "<auth-token>"}`. This recipe leaves it out of the baseline because the default image lives on public GHCR. Add the block to the `containers {}` body in `main.tf` when you need it.

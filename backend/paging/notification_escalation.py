@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import backend.bots  # noqa: F401  -- registers built-in connector adapters
 from backend.bots.capabilities import platform_delivers
 from backend.bots.connectors import get_adapter
+from backend.auth.secrets import StoredSecretUnreadable
 from backend.db.models import Incident, User
 from backend.db.repos import (
     BotConnectorRepo,
@@ -125,7 +126,10 @@ def build_notification_sender(
                     resolve_voice_settings,
                 )
 
-                settings = await resolve_voice_settings(db, org_id)
+                try:
+                    settings = await resolve_voice_settings(db, org_id)
+                except StoredSecretUnreadable as exc:
+                    return ("failed", str(exc))
                 if settings is not None:
                     channel = (
                         build_sms_channel(settings)

@@ -50,6 +50,7 @@ from backend.integrations.registry import (
     get_adapter,
     get_kind,
     list_kinds,
+    missing_required_credentials,
     missing_required_settings,
 )
 
@@ -278,18 +279,13 @@ def _reentered_auth(
     entered = {
         key: value for key, value in (body.auth or {}).items() if value is not None
     }
-    fields = credential_fields_by_auth(body.kind)[body.auth_type]
-    missing = [
-        field.label
-        for field in fields
-        if (field.required and not str(entered.get(field.name) or "").strip())
-        or (
-            legacy_headers
-            and field.name == "headers"
-            and not field.required
-            and "headers" not in (body.auth or {})
-        )
-    ]
+    missing = missing_required_credentials(body.kind, body.auth_type, entered)
+    if legacy_headers and "headers" not in (body.auth or {}):
+        missing += [
+            field.label
+            for field in credential_fields_by_auth(body.kind)[body.auth_type]
+            if field.name == "headers" and not field.required
+        ]
     if missing:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -299,6 +295,22 @@ def _reentered_auth(
             ),
         )
     return entered or None
+
+
+def _require_credentials(body: IntegrationConnectorUpsert, auth: dict | None) -> None:
+    """Refuse a connector whose sign-in method requires a credential that
+    ``auth``, what the connector will hold, leaves empty (M1-198). Only the
+    field is named, never a value."""
+    missing = missing_required_credentials(body.kind, body.auth_type, auth)
+    if missing:
+        definition = get_kind(body.kind)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"{definition.label if definition else body.kind} needs these "
+                f"credentials: {', '.join(missing)}."
+            ),
+        )
 
 
 def _new_credentials(row: IntegrationConnector, auth: dict | None | object) -> bool:
@@ -387,6 +399,7 @@ async def create_integration_connector(
     user: User = Depends(require_role("admin")),
 ):
     base_url, config = _validate_body(body)
+    _require_credentials(body, body.auth)
     try:
         row = await IntegrationConnectorRepo.create(
             db,
@@ -454,6 +467,12 @@ async def update_integration_connector(
                 auth[key] = value
     else:
         auth = AUTH_UNSET
+    if (body.kind, body.auth_type) != (row.kind, row.auth_type):
+        # A new kind or sign-in method needs its credentials, judged on
+        # what the connector will hold (M1-198). Left unset here means the
+        # row stores none: stored credentials are entered again above. An
+        # older row missing one can still be renamed, enabled or disabled.
+        _require_credentials(body, auth if isinstance(auth, dict) else None)
     # Health is the tested setup's: another origin, kind, sign-in method or
     # credentials read configured (saved, not tested) until the next Test
     # (M1-190).

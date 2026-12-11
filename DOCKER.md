@@ -100,6 +100,10 @@ This setup:
 3. Automatically applies database migrations on startup.
 4. Uses environment variables from the root `.env` file.
 
+Before an upgrade, read the release's CHANGELOG entries. When one says to
+stop every process of the earlier release first, stop `app` before the new
+one starts, as the README's [Upgrading](README.md#upgrading) section shows.
+
 Behind a reverse proxy, set `FORWARDED_ALLOW_IPS` in `.env` to the proxy's
 address so the app sees each client's real address; sign-in limits count per
 address (see `docs/wiki/auth-guide.md`).

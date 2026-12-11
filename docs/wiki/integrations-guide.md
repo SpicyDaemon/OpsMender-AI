@@ -100,10 +100,21 @@ infrastructure connectors at **Admin → Integrations**.
   sign-in method) is refused the same way when it is empty, an empty JSON
   object included: on a new connector, and on an update that changes the
   kind or the sign-in method, judged on the credentials the connector will
-  hold. The message names the credentials, never a value. Only the names
-  the sign-in method lists count, so an API client sends a token under
-  the method's own name. A connector saved without one can still be
-  renamed, enabled or disabled.
+  hold. The message names the credentials, never a value. Another name
+  the kind's adapter reads in place of a listed credential also counts,
+  for an API client that sends one: for example `access_token` for a
+  GitLab token, `token` for an API key or a Jenkins password, Google's
+  `service_account_email`, a Kubernetes token under the **Custom headers**
+  sign-in method or request headers that carry a credential under the
+  token method, a GitHub App's cached installation token alone, and an
+  Ansible username and password under the token method. Of the names
+  set, the one the adapter reads first is the one it uses, so that one
+  must hold a credential: a token of only spaces is refused even with an
+  `access_token` beside it. The same names count when a move to another
+  address, or a change of kind or sign-in method, asks for the
+  credentials again. The form asks for the listed names, and the message
+  names them. A connector saved without one can still be renamed,
+  enabled or disabled.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
   status, timestamp, and the last error. The probe is a read that needs the
   credential, and it passes only on the provider's own JSON answer: a

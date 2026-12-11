@@ -1207,6 +1207,9 @@ SHOWN_PINS = {
     ("terraform_cloud", "apply", "run_workspace_name"): (
         "the run's workspace id is what is checked; the name is display only"
     ),
+    ("terraform_cloud", "discard_run", "run_workspace_name"): (
+        "the run's workspace id is what is checked; the name is display only"
+    ),
     ("zendesk", "update_ticket", "customer_facing"): (
         "a mark for the approver; the ticket receives only fields"
     ),

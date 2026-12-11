@@ -239,10 +239,16 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
 - `opsmender doctor`'s **Stored credentials** check counts values still
   stored as entered, and names an MCP server whose values the key cannot
   open. Such a server is left out of AI sessions and its **Test** says why.
+  The MCP Servers page marks it (the API's `token_unreadable` and
+  `env_vars_unreadable`), and `opsmender check` names it as failed.
   Saving it asks for its token again, and for its environment values unless
-  you enter them again or save with `clear_env_vars` (the API's flag; the
-  page has no control for it), so a save made for something else does not
-  lose values that putting the old key back would recover.
+  you enter them again or remove them (**Remove the stored environment
+  values** in its edit dialog, or the API's `clear_env_vars`), so a save
+  made for something else does not lose values that putting the old key
+  back would recover. The mcp.json reconcile keeps such a value when the
+  file does not set it, leaving the server unchanged and reporting it, and
+  replaces it with the file's otherwise, which its log and `opsmender mcp
+  reload` report.
 - Stop every process of the earlier release, every role of a distributed
   deployment, before the new release's server or `api` role starts. Once it
   has started, a process of the earlier release still running finds no token

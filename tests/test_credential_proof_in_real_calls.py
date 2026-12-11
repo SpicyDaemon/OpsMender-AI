@@ -112,6 +112,8 @@ def _working(request: httpx.Request) -> httpx.Response:
             # The merge pins the target branch and reads its result (M1-192).
             "targetRefName": "refs/heads/main",
             "status": "completed",
+            # A file read without a ref reads the default branch (M1-202).
+            "defaultBranch": "refs/heads/main",
         },
     )
 
@@ -164,7 +166,10 @@ async def test_a_real_html_file_is_returned_as_the_file():
         return httpx.Response(200, headers={"Content-Type": "text/html"}, content=page)
 
     adapter, connector, requests = _azure("azure_devops", html_file)
-    result = await _call(adapter, connector, "get_file", {"path": "docs/index.html"})
+    # With a ref the file read is the only request (M1-202).
+    result = await _call(
+        adapter, connector, "get_file", {"path": "docs/index.html", "ref": "main"}
+    )
     assert result.ok is True, result.error
     assert result.data["file"]["content"] == page.decode()
     assert requests[0].headers["X-TFS-FedAuthRedirect"] == "Suppress"

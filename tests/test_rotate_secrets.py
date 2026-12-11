@@ -6,7 +6,9 @@ is ever printed.
 Values are written through the product's own writers under the old key and
 read back through its own readers under the new one. The guards at the end
 fail when an encrypted column or an encrypting call site is added without
-teaching the rotation about it.
+teaching the rotation about it; beyond them, every test fails that writes an
+encrypted value where the rotation does not read it (M1-206,
+``tests/encrypted_writes.py``).
 """
 
 from __future__ import annotations
@@ -1179,44 +1181,85 @@ def _python_sources():
             yield path.relative_to(REPO).as_posix(), ast.parse(path.read_text())
 
 
+def _encrypting_calls(sources) -> tuple[dict[str, int], set[str]]:
+    """The encrypting calls per module, and the modules building a cipher."""
+    found: dict[str, int] = {}
+    ciphers: set[str] = set()
+    for module, tree in sources:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = getattr(func, "id", None) or getattr(func, "attr", None)
+                if name in ENCRYPTING_NAMES:
+                    found[module] = found.get(module, 0) + 1
+            if isinstance(node, ast.Name | ast.Attribute):
+                name = getattr(node, "id", None) or getattr(node, "attr", None)
+                if name in {"Fernet", "MultiFernet"}:
+                    ciphers.add(module)
+            if isinstance(node, ast.ImportFrom) and node.module == (
+                "cryptography.fernet"
+            ):
+                ciphers.add(module)
+    return found, ciphers
+
+
+def _named_but_not_listed(entries) -> set[tuple[str, str]]:
+    """The columns named ``*_encrypted`` that *entries* do not list. A listed
+    column of another name, or another sealed JSON column, is held to the
+    rotation by COLUMNS and by tests/encrypted_writes.py (M1-206)."""
+    named = {
+        (table.name, column.name)
+        for table in Base.metadata.sorted_tables
+        for column in table.columns
+        if column.name.endswith("_encrypted")
+    }
+    return named - {(entry.table, entry.column) for entry in entries}
+
+
 class TestInventoryGuards:
     def test_the_inventory_is_every_encrypted_column(self):
         from backend.auth.stored_secrets import ENCRYPTED_COLUMNS
 
         listed = [(entry.table, entry.column) for entry in ENCRYPTED_COLUMNS]
         assert listed == [(table, column) for table, _, column in COLUMNS]
-        named = {
-            (table.name, column.name)
-            for table in Base.metadata.sorted_tables
-            for column in table.columns
-            if column.name.endswith("_encrypted")
+        assert _named_but_not_listed(ENCRYPTED_COLUMNS) == set()
+
+    def test_a_listed_column_of_another_name_is_accepted(self):
+        """M1-206: a column not named ``*_encrypted``, or a second sealed
+        JSON column, may be listed; a named column must still be."""
+        from backend.auth.stored_secrets import ENCRYPTED_COLUMNS, EncryptedColumn
+        from backend.db.models import IntegrationConnector
+
+        others = [
+            EncryptedColumn(IntegrationConnector, "base_url", "x"),
+            EncryptedColumn(IntegrationConnector, "config", "x", sealed=True),
+        ]
+        assert _named_but_not_listed([*ENCRYPTED_COLUMNS, *others]) == set()
+        assert _named_but_not_listed(ENCRYPTED_COLUMNS[1:]) == {
+            ("integration_connectors", "auth_encrypted")
         }
-        assert named == {
-            (entry.table, entry.column)
+        # Also on a table whose other encrypted columns are listed.
+        without_refresh = [
+            entry
             for entry in ENCRYPTED_COLUMNS
-            if not entry.sealed
+            if entry.column != "refresh_token_encrypted"
+        ]
+        assert _named_but_not_listed(without_refresh) == {
+            ("mcp_server_oauth_tokens", "refresh_token_encrypted")
         }
-        assert [
-            (entry.table, entry.column) for entry in ENCRYPTED_COLUMNS if entry.sealed
-        ] == [("bot_connectors", "credentials")]
 
     def test_every_encrypting_call_site_is_known(self):
-        found: dict[str, int] = {}
-        ciphers: set[str] = set()
-        for module, tree in _python_sources():
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    func = node.func
-                    name = getattr(func, "id", None) or getattr(func, "attr", None)
-                    if name in ENCRYPTING_NAMES:
-                        found[module] = found.get(module, 0) + 1
-                if isinstance(node, ast.Name | ast.Attribute):
-                    name = getattr(node, "id", None) or getattr(node, "attr", None)
-                    if name in {"Fernet", "MultiFernet"}:
-                        ciphers.add(module)
-                if isinstance(node, ast.ImportFrom) and node.module == (
-                    "cryptography.fernet"
-                ):
-                    ciphers.add(module)
+        found, ciphers = _encrypting_calls(_python_sources())
         assert found == ENCRYPTING_CALLS
         assert ciphers == FERNET_MODULES
+
+    def test_a_new_call_site_is_caught_until_it_is_counted(self):
+        """M1-206: an encrypting call added to a module, here a new one."""
+        scratch = ("backend/scratch.py", ast.parse("seal(value)\nencrypt_secret(x)"))
+        found, _ = _encrypting_calls([*_python_sources(), scratch])
+        assert found != ENCRYPTING_CALLS
+        # Counted, the guard's comparison holds again.
+        counted = {**ENCRYPTING_CALLS, "backend/scratch.py": 2}
+        assert found == counted
+        found, _ = _encrypting_calls([*_python_sources(), scratch, scratch])
+        assert found != counted

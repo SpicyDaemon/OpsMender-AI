@@ -401,17 +401,17 @@ async def discover_skill_tools(
             detail="MCP server not found",
         )
 
-    runtime_config = MCPServerConfig(
-        name=server.name,
-        transport=server.transport,
-        command=server.command,
-        args=server.args,
-        env=server.env_vars,
-        url=server.url,
-        token=server.token,
-        inherit_env=server.inherit_env,
-    )
     try:
+        runtime_config = MCPServerConfig(
+            name=server.name,
+            transport=server.transport,
+            command=server.command,
+            args=server.args,
+            env=server.env_vars,
+            url=server.url,
+            token=server.token,
+            inherit_env=server.inherit_env,
+        )
         async with connect(runtime_config) as session:
             tools = await list_tools(session)
     except Exception as exc:  # noqa: BLE001

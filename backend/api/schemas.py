@@ -1092,6 +1092,11 @@ class MCPServerUpsert(BaseModel):
     token: Optional[str] = None
     clear_token: bool = False
     env_vars: Optional[dict[str, str]] = None
+    # Clears the stored environment values, as clear_token clears the
+    # token: it wins over env_vars sent with it. Needed for values this
+    # server's key cannot open, where a save that sends none is refused
+    # (M1-205).
+    clear_env_vars: bool = False
     is_active: bool = True
 
 

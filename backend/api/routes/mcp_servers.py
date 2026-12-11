@@ -23,7 +23,7 @@ from backend.api.schemas import (
     MCPServerUpsert,
 )
 from backend.config_loader import MCPServerConfig
-from backend.db.models import MCPServer, User
+from backend.db.models import MCPServer, UnreadableMCPSecret, User
 from backend.db.repos import MCPServerOAuthTokenRepo, MCPServerRepo
 from backend.mcp.client import connect, list_tools
 from backend.mcp.oauth import (
@@ -76,13 +76,22 @@ def _redirect_with(request: Request, params: dict[str, str]) -> RedirectResponse
     return RedirectResponse(target, status_code=status.HTTP_302_FOUND)
 
 
+def _readable_env(server: MCPServer) -> dict[str, str] | None:
+    """The server's environment values, or ``None`` when this server's key
+    cannot open them (M1-205): the Test button and the doctor name that."""
+    try:
+        return server.env_vars
+    except UnreadableMCPSecret:
+        return None
+
+
 def _scopes_from_server(server: MCPServer) -> list[str]:
-    raw = (server.env_vars or {}).get("OPSMENDER_MCP_OAUTH_SCOPES", "")
+    raw = (_readable_env(server) or {}).get("OPSMENDER_MCP_OAUTH_SCOPES", "")
     return [part for part in raw.replace(",", " ").split() if part]
 
 
 def _env_client_registration(server: MCPServer) -> ClientRegistration | None:
-    env = server.env_vars or {}
+    env = _readable_env(server) or {}
     client_id = env.get("OPSMENDER_MCP_OAUTH_CLIENT_ID")
     client_secret = env.get("OPSMENDER_MCP_OAUTH_CLIENT_SECRET")
     if not client_id:
@@ -100,13 +109,14 @@ def _to_runtime_config(
     body: MCPServerUpsert,
     *,
     token: str | None,
+    env: dict[str, str] | None,
 ) -> MCPServerConfig:
     return MCPServerConfig(
         name=body.name,
         transport=body.transport,
         command=body.command,
         args=body.args,
-        env=body.env_vars,
+        env=env,
         url=body.url,
         token=token,
     )
@@ -130,7 +140,9 @@ def _to_response(
     server: MCPServer, token_row=None, *, reveal: bool = True
 ) -> MCPServerResponse:
     """``reveal`` is for admins: command, args, URL and environment values
-    carry the credentials the AI uses, so others get the key names only."""
+    carry the credentials the AI uses, so others get the key names only. The
+    token is never returned."""
+    env = _readable_env(server)
     return MCPServerResponse(
         id=server.id,
         name=server.name,
@@ -138,12 +150,12 @@ def _to_response(
         command=server.command if reveal else None,
         args=server.args if reveal else None,
         url=server.url if reveal else None,
-        env_vars=server.env_vars if reveal else None,
-        env_keys=sorted(server.env_vars or {}),
+        env_vars=env if reveal else None,
+        env_keys=sorted(env or {}),
         inherit_env=server.inherit_env,
         is_active=server.is_active,
         created_at=server.created_at,
-        has_token=bool(server.token),
+        has_token=server.has_token,
         oauth_status=_oauth_status_from_token(token_row),
     )
 
@@ -154,10 +166,40 @@ def _resolve_token(
     if body.clear_token:
         return None
     if body.token is None:
-        return None if existing is None else existing.token
+        if existing is None:
+            return None
+        try:
+            return existing.token
+        except UnreadableMCPSecret as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
     if body.token == "":
         return None
     return body.token
+
+
+def _resolve_env(
+    body: MCPServerUpsert, existing: MCPServer | None = None
+) -> dict[str, str] | None:
+    """As :func:`_resolve_token` for the token: environment values this
+    server's key cannot open are replaced only by values entered again and
+    cleared only with ``clear_env_vars``. A save that sends none (the page
+    shows none for them) is refused, so they are not lost to a save made
+    for something else, and putting the key back still recovers them."""
+    if body.clear_env_vars:
+        return None
+    if existing is not None and not body.env_vars:
+        try:
+            existing.env_vars
+        except UnreadableMCPSecret as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{exc} Putting back the secret key that saved them "
+                "makes them readable again; to remove them, save with "
+                "clear_env_vars.",
+            ) from exc
+    return body.env_vars
 
 
 def _status_from_server(server: MCPServer) -> str:
@@ -412,8 +454,9 @@ async def create_mcp_server(
     user: User = Depends(require_role("admin")),
 ):
     token = _resolve_token(body)
+    env_vars = _resolve_env(body)
     try:
-        _to_runtime_config(body, token=token)
+        _to_runtime_config(body, token=token, env=env_vars)
         server = await MCPServerRepo.create(
             db,
             org_id,
@@ -423,7 +466,7 @@ async def create_mcp_server(
             args=body.args,
             url=body.url,
             token=token,
-            env_vars=body.env_vars,
+            env_vars=env_vars,
             is_active=body.is_active,
         )
         await db.commit()
@@ -461,8 +504,9 @@ async def update_mcp_server(
         )
 
     token = _resolve_token(body, existing)
+    env_vars = _resolve_env(body, existing)
     try:
-        _to_runtime_config(body, token=token)
+        _to_runtime_config(body, token=token, env=env_vars)
         updated = await MCPServerRepo.update(
             db,
             org_id,
@@ -473,7 +517,7 @@ async def update_mcp_server(
             args=body.args,
             url=body.url,
             token=token,
-            env_vars=body.env_vars,
+            env_vars=env_vars,
             is_active=body.is_active,
         )
         await db.commit()
@@ -536,17 +580,17 @@ async def test_mcp_server(
             detail="MCP server not found",
         )
 
-    runtime_config = MCPServerConfig(
-        name=server.name,
-        transport=server.transport,
-        command=server.command,
-        args=server.args,
-        env=server.env_vars,
-        url=server.url,
-        token=server.token,
-        inherit_env=server.inherit_env,
-    )
     try:
+        runtime_config = MCPServerConfig(
+            name=server.name,
+            transport=server.transport,
+            command=server.command,
+            args=server.args,
+            env=server.env_vars,
+            url=server.url,
+            token=server.token,
+            inherit_env=server.inherit_env,
+        )
         async with connect(runtime_config) as session:
             tools = await list_tools(session)
         tool_names = [tool.name for tool in tools]

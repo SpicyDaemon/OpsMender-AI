@@ -995,6 +995,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- An MCP server's token and environment values are now stored encrypted
+  with the server's secret key, like every other stored credential, so
+  they are not readable in the database, and `opsmender rotate-secrets`
+  and the doctor's Stored credentials check cover them. Values saved
+  before stay where they were and keep working as entered, told apart by
+  their column and never by their text; the server encrypts them with the
+  key it reads with when it starts, and a rotation that meets one
+  encrypts it with the current key and counts it as rewritten. The doctor
+  counts values still stored as entered and names an MCP server whose
+  values the key cannot open; such a server is left out of AI sessions,
+  its Test says why, the MCP Servers page shows no environment values for
+  it, and saving it asks for the token again and refuses to drop the
+  environment values unless they are entered again or cleared with the
+  API's new `clear_env_vars`. The token is still never returned; admin
+  audit entries name a changed token or environment as `token_encrypted`
+  or `env_vars_encrypted`, without a value or a key count. Without
+  `OPSMENDER_SECRET_KEY`, changing `OPSMENDER_JWT_SECRET` now makes MCP
+  server tokens and environment values unreadable too (stored as entered,
+  they were not affected before): set the new secret, then run `opsmender
+  rotate-secrets --old-key-env NAME` with the old one in the variable
+  NAME. Stop every process of the earlier release before the
+  new server or `api` role starts: until they are replaced, earlier
+  processes connect MCP servers without their token and environment, and a
+  value cleared from one comes back; do not edit MCP servers during a
+  rolling upgrade. Adds the columns `mcp_servers.token_encrypted` and
+  `env_vars_encrypted` (migration `5a2e9c1d7b40`, columns only, no key
+  needed). Its downgrade puts the values back as entered, opened with the
+  secret key where it runs, and stops with nothing changed when that key
+  cannot open one.
 - A Skill workflow step's output and error text are now redacted like
   every other tool result before they enter the session record, the
   model's context or a ticket. A step whose tool echoed an API key, a

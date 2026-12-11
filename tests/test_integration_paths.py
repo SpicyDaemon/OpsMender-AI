@@ -120,6 +120,8 @@ PINNED = {
     # approval was asked.
     ("statuspage", "update_incident"): {"current_status": "investigating"},
     ("terraform_cloud", "create_run"): {"workspace_name": "api-prod"},
+    # M1-200: the run's workspace, read when the approval was asked.
+    ("terraform_cloud", "discard_run"): {"run_workspace_id": "ws-1"},
     ("jira", "public_comment_issue"): {"issue_id": "10042"},
     ("zendesk", "update_ticket"): {"fields": {"status": "open"}},
     ("freshservice", "update_ticket"): {"fields": {"status": 2}},

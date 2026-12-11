@@ -135,6 +135,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role whose sign-in is answered 401 (no such user, wrong password) is
   listed as NOT RUN and does not fail the audit. The administrator's pass
   is unchanged.
+- Terraform Cloud `discard_run` discards a run that waits for confirmation
+  and is not to be applied, such as one `create_run` queued, so it is
+  never applied. Like `apply`, it is destructive and always asks an
+  operator, and the approval names the run and its workspace by id and
+  name, read before anyone is asked. A run of a workspace outside the
+  connector's organization is refused, and the run is read again before
+  the discard, which is refused for a run of another workspace than the
+  approval showed. Whether a run can be discarded is Terraform's own
+  `is-discardable` flag, read both times: a run Terraform does not report
+  as discardable is refused, naming its status. A run still waiting for
+  its turn may be refused this way; such a run is handled in Terraform
+  itself, as Terraform allows. The comment is text of at most 2,000
+  characters. The result says the discard was queued; a refusal (HTTP
+  401, 403, 404 or 409) says the run was not discarded, and a server
+  error, a timeout or a lost connection says whether it was is not known,
+  to be read with `get_run`.
 
 ### Changed
 

@@ -260,7 +260,8 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   the cloud deployments under `deploy/cloud` (new revisions start beside the
   old) run both releases side by side for the length of the rollout: expect
   MCP servers to connect without their token and environment from the old
-  pods or tasks during it.
+  pods or tasks during it. [Upgrading](../../README.md#upgrading) gives
+  each deployment's way to stop the earlier release first.
 - Without `OPSMENDER_SECRET_KEY`, the key is derived from
   `OPSMENDER_JWT_SECRET`. Changing the JWT secret now makes MCP server tokens
   and environment values unreadable too (before, stored as entered, they were
@@ -275,7 +276,9 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   it with the server's configuration, or enter that value again first. A
   value cannot be put back without its key. An older server started on the
   upgraded database without the downgrade finds no token or environment for
-  a server saved since, and connects without them.
+  any server whose values are encrypted, which after one start of the new
+  release is every server, and connects without them. Run the downgrade
+  with the new release's image (or code), which holds the migration.
 
 ---
 

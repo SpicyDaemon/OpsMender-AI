@@ -95,6 +95,26 @@ infrastructure connectors at **Admin → Integrations**.
   changes the configuration, the address, the kind or the sign-in method;
   a connector saved without one can still be renamed, enabled or
   disabled.
+- A credential the sign-in method requires (a token, a username and
+  password, Custom HTTP's request headers under the **Custom headers**
+  sign-in method) is refused the same way when it is empty, an empty JSON
+  object included: on a new connector, and on an update that changes the
+  kind or the sign-in method, judged on the credentials the connector will
+  hold. The message names the credentials, never a value. Another name
+  the kind's adapter reads in place of a listed credential also counts,
+  for an API client that sends one: for example `access_token` for a
+  GitLab token, `token` for an API key or a Jenkins password, Google's
+  `service_account_email`, a Kubernetes token under the **Custom headers**
+  sign-in method or request headers that carry a credential under the
+  token method, a GitHub App's cached installation token alone, and an
+  Ansible username and password under the token method. Of the names
+  set, the one the adapter reads first is the one it uses, so that one
+  must hold a credential: a token of only spaces is refused even with an
+  `access_token` beside it. The same names count when a move to another
+  address, or a change of kind or sign-in method, asks for the
+  credentials again. The form asks for the listed names, and the message
+  names them. A connector saved without one can still be renamed,
+  enabled or disabled.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
   status, timestamp, and the last error. The probe is a read that needs the
   credential, and it passes only on the provider's own JSON answer: a
@@ -151,15 +171,18 @@ infrastructure connectors at **Admin → Integrations**.
   "scope does not match" say nothing certain about the credential: they
   neither count nor start the count again. A successful
   call after that error sets it back to configured (saved, not tested); an
-  error a **Test** wrote stays until the next Test.
+  error a **Test** wrote stays until the next Test. Real calls are the
+  tool calls of AI sessions, the tickets ticket sync opens and the statuses
+  it pushes, and the reads of an action's target made before an approval
+  is asked; they all count toward the same three. A successful read before
+  an approval changes nothing, since a provider may serve it without the
+  credential; the approved call that follows counts its own answer.
 - What real calls cannot tell: a provider that answers a wrong credential
   with something other than 401 never raises the count (Linear, a failed
   Google token request, a redirect to a sign-in page), and a provider that
   serves a wrong credential as an anonymous caller (Jira on a public
   project, Argo CD with anonymous access) can start the count again with a
-  successful call. Ticket sync and the reads made before an approval is
-  asked do not change health. **Test** remains the check that proves a
-  connector.
+  successful call. **Test** remains the check that proves a connector.
 - Saving another scheme, host or port, kind, sign-in method or other
   credentials (cleared ones included), or enabling a disabled connector
   again, makes the connector read configured, as a new connector does, with
@@ -227,12 +250,17 @@ approved call sends exactly it:
 - `delete_pod` carries the pod's namespace and UID, and Kubernetes refuses
   to delete a new pod that has since taken the name. A pod with no
   controller is not put to anyone: deleting it removes it for good. A pod
-  owned by a ReplicaSet, StatefulSet, DaemonSet or ReplicationController can
-  be deleted. For any other owner, a Job (which replaces a pod only while it
-  is still running) or an operator's own kind such as a database cluster,
-  OpsMender does not know whether the owner replaces the pod, so it is
-  refused until an admin lists that kind, comma-separated, under the
-  connector's **Owners that replace their pods**. Write `Kind` to allow
+  owned by Kubernetes' own ReplicaSet, StatefulSet, DaemonSet or
+  ReplicationController can be deleted: the owner's `apiVersion` must name
+  the `apps` group (or `extensions`, where ReplicaSet and DaemonSet were
+  served before it), or the core group (`v1`) for a ReplicationController.
+  For any other owner, a Job (which replaces a pod only while it is still
+  running) or an operator's own kind such as a database cluster, also one
+  named like a built-in kind in another group
+  (`apps.kruise.io/StatefulSet`), OpsMender does not know whether the owner
+  replaces the pod, so it is refused until an admin lists that kind,
+  comma-separated, under the connector's **Owners that replace their
+  pods**. Write `Kind` to allow
   that kind in any API group (`Cluster` allows every owner kind named
   `Cluster`, as before), or `group/Kind` for one group only
   (`postgresql.cnpg.io/Cluster`). A grace period of 0 or less is a force
@@ -483,7 +511,12 @@ fails and asks for the `ref`, with the cause.
 
 Capabilities cover Repos repository/file and pull-request workflows plus
 Boards work-item read/create/update. Pull-request completion always requires
-approval.
+approval. A file read without a `ref` reads the repository's default branch,
+not a branch named `main`. An empty repository has none, so the read fails
+saying the repository may have no branch yet. If the repository could not be
+read, the error says it was the default branch read, except for a rejected
+credential (401, or the sign-in page), which keeps the message every action
+gives for one.
 
 ### Jira and Confluence
 

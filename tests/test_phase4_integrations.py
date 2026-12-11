@@ -289,7 +289,15 @@ async def test_azure_devops_repos_boards_and_approval_only_merge():
             # The connection test proves the token here first (M1-151).
             return httpx.Response(200, json={"authenticatedUser": {"id": "u1"}})
         if path.endswith("/repositories/api"):
-            return httpx.Response(200, json={"id": "repo-id", "name": "api"})
+            # A file read without a ref reads the default branch (M1-202).
+            return httpx.Response(
+                200,
+                json={
+                    "id": "repo-id",
+                    "name": "api",
+                    "defaultBranch": "refs/heads/main",
+                },
+            )
         if path.endswith("/items"):
             return httpx.Response(
                 200,

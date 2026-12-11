@@ -156,7 +156,7 @@ async def get_model_bootstrap_status(
     user: User = Depends(get_current_user),
 ):
     items = list(await ModelConfigRepo.list_all(db, org_id))
-    default_cfg = next((item for item in items if item.is_default), None)
+    default_cfg = await ModelConfigRepo.get_default(db, org_id)
     return ModelBootstrapStatusResponse(
         needs_setup=default_cfg is None,
         has_configs=bool(items),

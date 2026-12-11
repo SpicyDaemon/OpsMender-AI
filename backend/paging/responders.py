@@ -427,9 +427,13 @@ async def send_request_emails(
     left out without one. Returns how many were sent."""
 
     if channel is None:
+        from backend.auth.secrets import StoredSecretUnreadable
         from backend.reports.email import build_email_channel, resolve_email_settings
 
-        settings = await resolve_email_settings(db, org_id, config=config)
+        try:
+            settings = await resolve_email_settings(db, org_id, config=config)
+        except StoredSecretUnreadable:
+            return 0  # logged where it was found; the requests stand
         if settings is None:
             return 0
         channel = build_email_channel(settings)

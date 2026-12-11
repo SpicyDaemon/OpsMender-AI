@@ -39,6 +39,7 @@ from typing import Callable, ClassVar, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.auth.secrets import StoredSecretUnreadable
 from backend.db.models import Incident, IncidentPage, MaintenanceWindow, User
 from backend.db.repos import (
     IncidentPageRepo,
@@ -418,8 +419,16 @@ async def dispatch_page(
         elif not recipient:
             attempt = DeliveryAttempt(key, "skipped", "no_recipient")
         else:
-            channel = await _resolve_channel(db, org_id, key, channel_factory)
-            if channel is None:
+            unreadable: str | None = None
+            try:
+                channel = await _resolve_channel(db, org_id, key, channel_factory)
+            except StoredSecretUnreadable as exc:
+                # Logged where it was found; a failed delivery, not a
+                # fallback to other credentials.
+                channel, unreadable = None, str(exc)
+            if unreadable is not None:
+                attempt = DeliveryAttempt(key, "failed", unreadable)
+            elif channel is None:
                 attempt = DeliveryAttempt(key, "skipped", "channel_unconfigured")
             else:
                 blocks: list[dict] | None = None

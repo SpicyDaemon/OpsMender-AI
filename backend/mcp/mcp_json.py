@@ -39,6 +39,10 @@ Conflict semantics:
   only in the DB are not deleted** (additive reconciliation). Use
   ``opsmender mcp reload --prune`` (Step 7) when a destructive sync is
   intended.
+* A stored token or environment values this server's secret key cannot
+  open (M1-211) are replaced when the file sets them, and that is logged
+  and reported; when the file does not set them, the server is left
+  unchanged and reported as an error. The other servers are applied.
 """
 
 from __future__ import annotations
@@ -53,10 +57,13 @@ from typing import Any, Iterable
 
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from backend.db.models import MCPServer
+from backend.db.models import MCPServer, UnreadableMCPSecret
 from backend.db.repos import MCPServerRepo
 
 logger = logging.getLogger(__name__)
+
+# The repo keyword that carries each value MCPServer.unreadable_values names.
+_KWARG = {"token": "token", "environment values": "env_vars"}
 
 
 def default_path() -> Path:
@@ -229,6 +236,9 @@ class ReconcileResult:
     db_only: list[str] = field(default_factory=list)
     deleted: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # Updated servers whose stored token or environment values this server's
+    # key could not open, replaced by the file's (M1-211).
+    replaced_unreadable: list[str] = field(default_factory=list)
 
 
 class MCPJSONSyncer:
@@ -337,6 +347,21 @@ class MCPJSONSyncer:
                         "mcp_json: reconcile created server=%r org=%s", name, org_id
                     )
                 else:
+                    # A stored value this server's key cannot open (M1-211):
+                    # the file's replaces it, and that is said; one the file
+                    # does not set is kept, with the whole server, and named.
+                    unreadable = row.unreadable_values()
+                    kept = [what for what in unreadable if kwargs[_KWARG[what]] is None]
+                    if kept:
+                        them = "them" if kept[-1].endswith("s") else "it"
+                        message = (
+                            f"{name}: {row.unreadable_error(kept)} The file "
+                            f"does not set {them}, so the server was left "
+                            f"unchanged. {UnreadableMCPSecret.REMEDY}"
+                        )
+                        logger.warning("mcp_json: %s", message)
+                        result.errors.append(message)
+                        continue
                     # Preserve DB-only token when file omits it.
                     if kwargs.get("token") is None:
                         kwargs["token"] = row.token
@@ -345,6 +370,17 @@ class MCPJSONSyncer:
                     logger.info(
                         "mcp_json: reconcile updated server=%r org=%s", name, org_id
                     )
+                    if unreadable:
+                        result.replaced_unreadable.append(name)
+                        plural = unreadable[-1].endswith("s")
+                        logger.warning(
+                            "mcp_json: the stored %s of server %r could not be "
+                            "read with this server's secret key and %s "
+                            "replaced by the file's",
+                            " and ".join(unreadable),
+                            name,
+                            ("would be" if dry_run else "were" if plural else "was"),
+                        )
 
             for name, row in existing_by_name.items():
                 if name in file_entries:

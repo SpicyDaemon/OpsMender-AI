@@ -52,7 +52,7 @@ from backend.db.models import (
     Team,
     User,
 )
-from backend.db.repos import OrganizationRepo, UserRepo
+from backend.db.repos import ModelConfigRepo, OrganizationRepo, UserRepo
 from backend.skills.template import build_skill_from_tools
 
 
@@ -348,6 +348,9 @@ async def main():
         await db.flush()
         # The demo's running and awaiting-approval sessions point at this config.
         default_model = next(c for c in model_configs if c.is_default)
+        # A server started before the seed made its own config the default;
+        # the seed's takes its place, so the workspace keeps one.
+        await ModelConfigRepo.set_default(db, oid, default_model.id)
 
         mcp_servers = {}
         for name, transport, cmd, args, url_, active in [

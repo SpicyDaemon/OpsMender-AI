@@ -27,6 +27,7 @@ from backend.api.auth import (
 )
 from backend.api.deps import get_db
 from backend.auth.roles import request_role
+from backend.auth.secrets import StoredSecretUnreadable
 from backend.api.schemas import (
     ChainWhereUsedItem,
     ChainWhereUsedResponse,
@@ -2158,7 +2159,11 @@ async def test_my_notification_preferences(
                 resolve_voice_settings,
             )
 
-            settings = await resolve_voice_settings(db, org_id)
+            try:
+                settings = await resolve_voice_settings(db, org_id)
+            except StoredSecretUnreadable as exc:
+                results.append({"channel": key, "status": "failed", "detail": str(exc)})
+                continue
             if settings is not None:
                 channel = (
                     build_sms_channel(settings)

@@ -848,6 +848,22 @@ class MCPServer(Base):
         """Whether a token is stored, without opening it."""
         return bool(self.token_as_entered or self.token_encrypted)
 
+    def unreadable_values(self) -> list[str]:
+        """What of the stored values this server's key cannot open: "token",
+        "environment values", both or neither. Opens them to find out and
+        returns no value (M1-211)."""
+        found = []
+        for what, name in (("token", "token"), ("environment values", "env_vars")):
+            try:
+                getattr(self, name)
+            except UnreadableMCPSecret:
+                found.append(what)
+        return found
+
+    def unreadable_error(self, found: list[str]) -> UnreadableMCPSecret:
+        """The error naming *found* (from :meth:`unreadable_values`)."""
+        return self._unreadable(" and ".join(found))
+
     def stored_values(self, *, token: str | None, env_vars: dict | None) -> dict:
         """The columns to write for saving *token* and *env_vars* over this
         row: encrypted, leaving out a value that is unchanged (encrypting it
@@ -894,6 +910,14 @@ class MCPServer(Base):
 class UnreadableMCPSecret(ValueError):
     """An MCP server's stored token or environment values that this server's
     secret key cannot open. The message names the server, never a value."""
+
+    # The way out besides entering them again, for the commands (M1-211).
+    REMEDY = (
+        "The secret key that saved the values makes them readable again, and "
+        "`opsmender rotate-secrets --old-key-env NAME` moves them to the key "
+        "in force; `opsmender doctor` lists every stored value the key "
+        "cannot open."
+    )
 
 
 class MCPServerOAuthToken(Base):

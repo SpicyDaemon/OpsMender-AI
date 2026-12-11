@@ -239,10 +239,16 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
 - `opsmender doctor`'s **Stored credentials** check counts values still
   stored as entered, and names an MCP server whose values the key cannot
   open. Such a server is left out of AI sessions and its **Test** says why.
+  The MCP Servers page marks it (the API's `token_unreadable` and
+  `env_vars_unreadable`), and `opsmender check` names it as failed.
   Saving it asks for its token again, and for its environment values unless
-  you enter them again or save with `clear_env_vars` (the API's flag; the
-  page has no control for it), so a save made for something else does not
-  lose values that putting the old key back would recover.
+  you enter them again or remove them (**Remove the stored environment
+  values** in its edit dialog, or the API's `clear_env_vars`), so a save
+  made for something else does not lose values that putting the old key
+  back would recover. The mcp.json reconcile keeps such a value when the
+  file does not set it, leaving the server unchanged and reporting it, and
+  replaces it with the file's otherwise, which its log and `opsmender mcp
+  reload` report.
 - Stop every process of the earlier release, every role of a distributed
   deployment, before the new release's server or `api` role starts. Once it
   has started, a process of the earlier release still running finds no token
@@ -254,7 +260,8 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   the cloud deployments under `deploy/cloud` (new revisions start beside the
   old) run both releases side by side for the length of the rollout: expect
   MCP servers to connect without their token and environment from the old
-  pods or tasks during it.
+  pods or tasks during it. [Upgrading](../../README.md#upgrading) gives
+  each deployment's way to stop the earlier release first.
 - Without `OPSMENDER_SECRET_KEY`, the key is derived from
   `OPSMENDER_JWT_SECRET`. Changing the JWT secret now makes MCP server tokens
   and environment values unreadable too (before, stored as entered, they were
@@ -269,7 +276,9 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   it with the server's configuration, or enter that value again first. A
   value cannot be put back without its key. An older server started on the
   upgraded database without the downgrade finds no token or environment for
-  a server saved since, and connects without them.
+  any server whose values are encrypted, which after one start of the new
+  release is every server, and connects without them. Run the downgrade
+  with the new release's image (or code), which holds the migration.
 
 ---
 

@@ -180,6 +180,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   secret can be read. A value under the earlier key is exactly as exposed
   as before the upgrade until that rotation. Nothing changes where the
   key is set in the process environment.
+- MFA no longer fails with HTTP 500 when the server's secret key cannot
+  open a user's stored authenticator secret, as after a key change before
+  `opsmender rotate-secrets`. Signing in or turning MFA off with an
+  authenticator code now answers 503 with "Your authenticator secret
+  cannot be read with this server's secret key", which asks the user for
+  a recovery code or an administrator. The same answer is given whatever
+  the code, nobody is signed in, and it is not counted as a wrong code,
+  since no code was checked; wrong codes still count toward the sign-in
+  lockout as before. Recovery codes, which the key does not protect,
+  still work. Confirming a setup whose pending secret cannot be read
+  answers 409 and asks to start the setup again, and the MFA settings
+  panel then offers a new setup instead of the old QR code. Turning MFA
+  off and enrolling again takes two unused recovery codes; a user with
+  fewer needs the old key back or a rotation. The server log names
+  the user, the cause and the way out (`opsmender doctor`, then
+  `opsmender rotate-secrets`), never the secret.
 - A connector's health now follows its real calls, not only its **Test**. A
   connector whose calls the provider refused with 401 kept reading healthy
   until an admin pressed Test, and one moved to another address or given

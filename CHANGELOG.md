@@ -1098,6 +1098,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   published in December 2026 and the dependency audit caught them on a pull
   request. filelock reaches the lock only through the audit tool itself; it
   is not part of the shipped image. Nothing else changes.
+- orjson is no longer installed. Three advisories on orjson 3.11.9 that no
+  orjson release fixes (GHSA-8w9h-qcf8-jg86, colliding object keys in
+  `orjson.loads()`; GHSA-xx49-6mph-j9xm, a released `memoryview` read
+  after it is freed; GHSA-x24x-6cph-g679, a heap overflow in
+  `orjson.dumps()` on nested arrays) failed the dependency audit on every
+  run. orjson came only through langgraph-sdk and LangSmith; they move to
+  0.4.16 and 0.16.12, which use meteorjson instead (Trail of Bits' fork of
+  orjson that fixes all three, maintained until May 2027), and their floors
+  (0.4.16 and 0.16.11) are kept as uv constraints. The lock adds
+  meteorjson 3.13.0, httpx2 2.18.1 and httpcore2 2.18.1 (the HTTP client
+  LangSmith now uses), truststore 0.10.5 and httpx2-jsfetch 1.0 (installed
+  only on Emscripten). OpsMender's own code never imported orjson, and only
+  LangSmith tracing, which OpsMender does not turn on, ever called it. No
+  audit ignore was added.
 
 ## [1.3.0] - 2026-11-01
 

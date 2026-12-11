@@ -1984,6 +1984,13 @@ class ModelConfigRepo:
         max_concurrent_sessions: int | None = None,
         is_default: bool = False,
     ) -> ModelConfig:
+        # One default per workspace: a new default clears the others.
+        if is_default:
+            await db.execute(
+                update(ModelConfig)
+                .where(ModelConfig.org_id == org_id)
+                .values(is_default=False)
+            )
         cfg = ModelConfig(
             org_id=org_id,
             name=name,
@@ -2031,16 +2038,31 @@ class ModelConfigRepo:
         return result.scalar_one_or_none()
 
     @staticmethod
-    async def get_default(db: AsyncSession, org_id: uuid.UUID) -> ModelConfig | None:
+    async def list_defaults(
+        db: AsyncSession, org_id: uuid.UUID
+    ) -> Sequence[ModelConfig]:
+        """The workspace's configs marked default, the one in use first.
+
+        The writers keep one default per workspace, but a database written
+        another way can hold more. An enabled config wins, then the earliest
+        created, then the lowest id, which PostgreSQL and SQLite order
+        alike. A single default is returned even when it is disabled.
+        """
         stmt = (
             select(ModelConfig)
             .where(ModelConfig.org_id == org_id)
-            .where(ModelConfig.org_id == org_id)
-            .where(ModelConfig.org_id == org_id)
             .where(ModelConfig.is_default)
+            .order_by(
+                ModelConfig.is_active.desc(), ModelConfig.created_at, ModelConfig.id
+            )
         )
         result = await db.execute(stmt)
-        return result.scalar_one_or_none()
+        return result.scalars().all()
+
+    @staticmethod
+    async def get_default(db: AsyncSession, org_id: uuid.UUID) -> ModelConfig | None:
+        defaults = await ModelConfigRepo.list_defaults(db, org_id)
+        return defaults[0] if defaults else None
 
     @staticmethod
     async def list_all(db: AsyncSession, org_id: uuid.UUID) -> Sequence[ModelConfig]:
@@ -2171,6 +2193,13 @@ class ModelConfigRepo:
                 temperature=temperature,
                 max_concurrent_sessions=max_concurrent_sessions,
                 is_default=is_default,
+            )
+        if is_default:
+            await db.execute(
+                update(ModelConfig)
+                .where(ModelConfig.org_id == org_id)
+                .where(ModelConfig.id != existing.id)
+                .values(is_default=False)
             )
         stmt = (
             update(ModelConfig)

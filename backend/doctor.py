@@ -636,6 +636,49 @@ def _under_earlier_key(found, keys) -> str:
     )
 
 
+async def check_default_model(factory: async_sessionmaker | None) -> list[CheckResult]:
+    """Name each workspace with more than one model config marked default.
+
+    The server uses the first enabled one, earliest created; nothing here
+    changes a row.
+    """
+    name = "Default model"
+    if factory is None:
+        return [CheckResult(name, "warn", "No DB connection; check skipped.")]
+    try:
+        from backend.db.repos import ModelConfigRepo, OrganizationRepo
+
+        findings: list[tuple[str, list[str]]] = []
+        async with factory() as db:
+            for org in await OrganizationRepo.list_all(db):
+                defaults = await ModelConfigRepo.list_defaults(db, org.id)
+                if len(defaults) > 1:
+                    findings.append((org.name, [cfg.name for cfg in defaults]))
+    except Exception as exc:  # noqa: BLE001 - advisory check never fails the run
+        return [CheckResult(name, "warn", f"Check skipped: {describe_error(exc)}")]
+
+    if not findings:
+        return [
+            CheckResult(
+                name, "ok", "No workspace has more than one default model config."
+            )
+        ]
+    return [
+        CheckResult(
+            f"{name}: {org_name}",
+            "warn",
+            f"{len(names)} model configs are marked default: "
+            + ", ".join(f"'{item}'" for item in names)
+            + f". The server uses '{names[0]}', the earliest created of the "
+            "enabled ones (of all of them when none is enabled). Choosing "
+            "a default clears the others: the Default button of a config not "
+            "marked default on the Models page, or "
+            "POST /models/configs/{id}/set-default for any config.",
+        )
+        for org_name, names in findings
+    ]
+
+
 async def check_paging_chain_age(
     factory: async_sessionmaker | None, *, max_age: timedelta = timedelta(hours=24)
 ) -> CheckResult:
@@ -1007,6 +1050,7 @@ async def run_all_checks(
         results.extend(await check_tool_source_overlaps(factory))
         results.extend(await check_connector_addresses(factory))
         results.extend(await check_stored_credentials(factory))
+        results.extend(await check_default_model(factory))
         results.append(await check_paging_chain_age(factory))
         results.extend(await check_slack_socket_mode(factory))
     else:
@@ -1015,7 +1059,7 @@ async def run_all_checks(
                 "Database checks",
                 "warn",
                 "skipped (schema, MCP servers, tool sources, connector "
-                "addresses, stored credentials, paging chains, "
+                "addresses, stored credentials, default model, paging chains, "
                 "Slack Socket Mode) because the database check failed.",
             )
         )

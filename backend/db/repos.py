@@ -847,12 +847,10 @@ class IncidentRepo:
         return stmt
 
     @staticmethod
-    async def count_all(
+    async def count_by_status_and_severity(
         db: AsyncSession,
         org_id: uuid.UUID,
         *,
-        status: "str | Sequence[str] | None" = None,
-        severity: "str | Sequence[str] | None" = None,
         service_id: uuid.UUID | None = None,
         team_id: "uuid.UUID | Sequence[uuid.UUID] | None" = None,
         source: "str | Sequence[str] | None" = None,
@@ -860,22 +858,30 @@ class IncidentRepo:
         updated_to: datetime | None = None,
         query: str | None = None,
         exclude_statuses: "Sequence[str] | None" = None,
-    ) -> int:
-        filtered = IncidentRepo._filtered_select(
-            org_id,
-            status=status,
-            severity=severity,
-            service_id=service_id,
-            team_id=team_id,
-            source=source,
-            updated_from=updated_from,
-            updated_to=updated_to,
-            query=query,
-            exclude_statuses=exclude_statuses,
-        ).subquery()
-        stmt = select(func.count()).select_from(filtered)
-        result = await db.execute(stmt)
-        return int(result.scalar_one())
+    ) -> dict[str, dict[str, int]]:
+        """``{status: {severity: count}}`` of the incidents ``list_all``
+        holds for these filters without a status or severity filter, in one
+        grouped COUNT. An incident without a severity is under ``"none"``."""
+        stmt = (
+            IncidentRepo._filtered_select(
+                org_id,
+                service_id=service_id,
+                team_id=team_id,
+                source=source,
+                updated_from=updated_from,
+                updated_to=updated_to,
+                query=query,
+                exclude_statuses=exclude_statuses,
+            )
+            .with_only_columns(Incident.status, Incident.severity, func.count())
+            .group_by(Incident.status, Incident.severity)
+        )
+        counts: dict[str, dict[str, int]] = {}
+        for status, severity, count in (await db.execute(stmt)).all():
+            by_severity = counts.setdefault(status, {})
+            key = severity or "none"
+            by_severity[key] = by_severity.get(key, 0) + int(count)
+        return counts
 
     @staticmethod
     async def update_fields(

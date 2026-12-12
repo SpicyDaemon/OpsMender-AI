@@ -49,6 +49,7 @@ import {
 import type {
   ApprovalRequestResponse,
   AuditEntryResponse,
+  IncidentListResponse,
   IncidentResponse,
   RosterResponse,
   ServiceResponse,
@@ -202,6 +203,26 @@ function medianAckTime(
 // An incident the dashboard counts as open.
 const OPEN_STATUSES = ["open", "in_progress"];
 
+function isCriticalOpen(inc: IncidentResponse): boolean {
+  return inc.severity === "critical" && OPEN_STATUSES.includes(inc.status);
+}
+
+// How many incidents the list's counts hold in these statuses, of one
+// severity when one is given.
+function countIncidents(
+  counts: IncidentListResponse["status_severity_counts"],
+  statuses: string[],
+  severity?: string,
+): number {
+  let total = 0;
+  for (const status of statuses) {
+    for (const [level, count] of Object.entries(counts?.[status] ?? {})) {
+      if (severity === undefined || level === severity) total += count ?? 0;
+    }
+  }
+  return total;
+}
+
 export default function DashboardIndex() {
   const toast = useToast();
   const { user } = useAuth();
@@ -216,7 +237,6 @@ export default function DashboardIndex() {
   const [counts, setCounts] = useState({
     criticalOpen: 0,
     openIncidents: 0,
-    criticalIncidents: 0,
     activeSessions: 0,
   });
   const [criticalOpen, setCriticalOpen] = useState<IncidentResponse[]>([]);
@@ -240,9 +260,6 @@ export default function DashboardIndex() {
     try {
       const [
         incRes,
-        criticalOpenRes,
-        openRes,
-        criticalRes,
         apprRes,
         activeRes,
         awaitingRes,
@@ -255,9 +272,6 @@ export default function DashboardIndex() {
         blockedRes,
       ] = await Promise.all([
         listIncidents({ limit: 200 }),
-        listIncidents({ status: OPEN_STATUSES, severity: "critical", limit: 4 }),
-        listIncidents({ status: OPEN_STATUSES, limit: 1 }),
-        listIncidents({ severity: "critical", limit: 1 }),
         canReadSessionWidgets
           ? listApprovals({ status: "pending", limit: 50 }).catch(() => ({
               items: [],
@@ -298,12 +312,28 @@ export default function DashboardIndex() {
           total: 0,
         })),
       ]);
+      const statusSeverity = incRes.status_severity_counts;
+      const criticalOpenCount = countIncidents(statusSeverity, OPEN_STATUSES, "critical");
+      // "Critical, open" lists the four most recently updated. The 200 rows
+      // hold them unless later updates of other incidents pushed them out;
+      // then one small request asks for them. If it fails, the card keeps
+      // its count and lists those among the 200.
+      let criticalOpenRows = incRes.items.filter(isCriticalOpen).slice(0, 4);
+      if (criticalOpenRows.length < Math.min(4, criticalOpenCount)) {
+        const amongRows = criticalOpenRows;
+        criticalOpenRows = await listIncidents({
+          status: OPEN_STATUSES,
+          severity: "critical",
+          limit: 4,
+        })
+          .then((res) => res.items)
+          .catch(() => amongRows);
+      }
       setIncidents(incRes.items);
-      setCriticalOpen(criticalOpenRes.items);
+      setCriticalOpen(criticalOpenRows);
       setCounts({
-        criticalOpen: criticalOpenRes.total,
-        openIncidents: openRes.total,
-        criticalIncidents: criticalRes.total,
+        criticalOpen: criticalOpenCount,
+        openIncidents: countIncidents(statusSeverity, OPEN_STATUSES),
         activeSessions: activeRes.total + awaitingRes.total,
       });
       setApprovals(apprRes.items);
@@ -380,6 +410,7 @@ export default function DashboardIndex() {
     () => new Map(incidents.map((inc) => [inc.id, inc])),
     [incidents],
   );
+  const criticalCount = incidents.filter((i) => i.severity === "critical").length;
   const rostersByTeam = useMemo(() => {
     const m = new Map<string, RosterResponse[]>();
     for (const r of rosters) {
@@ -666,10 +697,10 @@ export default function DashboardIndex() {
         />
         <QuickStat
           label="Critical severity"
-          value={counts.criticalIncidents}
+          value={criticalCount}
           href="/dashboard/incidents"
           icon={ShieldAlert}
-          tone={counts.criticalIncidents > 0 ? "critical" : "default"}
+          tone={criticalCount > 0 ? "critical" : "default"}
         />
         <QuickStat
           label="Resolved last 24h"

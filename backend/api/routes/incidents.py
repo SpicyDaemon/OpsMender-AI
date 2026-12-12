@@ -821,8 +821,6 @@ async def list_incidents(
     status_filter = [
         value for value in (status_filter or []) if value in allowed_statuses
     ] or None
-    if requested_statuses and status_filter is None:
-        return IncidentListResponse(items=[], total=0)
 
     # Drop unknown values so a stray value can't make the result empty.
     allowed_severities = {"critical", "high", "medium", "low"}
@@ -833,6 +831,27 @@ async def list_incidents(
     # Merged (combined) incidents are folded away - hidden from the default list
     # unless the caller explicitly asks for status=merged.
     exclude_statuses = ["merged"]
+
+    # Counted without the status and severity filters, as the approvals list
+    # counts without its status filter, so any page can show every status
+    # and severity (the dashboard reads its open and critical counts here).
+    # Merged incidents are left out unless the status filter names them, as
+    # they are from the rows.
+    counts = await IncidentRepo.count_by_status_and_severity(
+        db,
+        org_id,
+        service_id=service_id,
+        team_id=team_id,
+        source=source,
+        updated_from=updated_from,
+        updated_to=updated_to,
+        query=query,
+        exclude_statuses=[
+            s for s in exclude_statuses if s not in (status_filter or [])
+        ],
+    )
+    if requested_statuses and status_filter is None:
+        return IncidentListResponse(items=[], total=0, status_severity_counts=counts)
 
     items = await IncidentRepo.list_all(
         db,
@@ -849,22 +868,19 @@ async def list_incidents(
         limit=limit,
         offset=offset,
     )
-    total = await IncidentRepo.count_all(
-        db,
-        org_id,
-        status=status_filter,
-        severity=severity,
-        service_id=service_id,
-        team_id=team_id,
-        source=source,
-        updated_from=updated_from,
-        updated_to=updated_to,
-        query=query,
-        exclude_statuses=exclude_statuses,
+    # Every incident the filters match, whatever limit and offset, taken from
+    # the counts: no count query of its own (M1-181).
+    total = sum(
+        count
+        for status_value, by_severity in counts.items()
+        if status_filter is None or status_value in status_filter
+        for level, count in by_severity.items()
+        if severity is None or level in severity
     )
     return IncidentListResponse(
         items=await _to_incident_list_response(db, org_id, items),
         total=total,
+        status_severity_counts=counts,
     )
 
 

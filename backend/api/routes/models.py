@@ -25,7 +25,7 @@ from backend.api.schemas import (
     ProviderModelsListResponse,
 )
 from backend.db.models import User
-from backend.db.repos import ModelConfigRepo, SessionRepo
+from backend.db.repos import DEFAULT_CHANGED_MEANWHILE, ModelConfigRepo, SessionRepo
 from backend.llm import ProviderRegistry
 from backend.llm.factory import create_provider
 from backend.llm.registry import key_setting_is_a_variable_name
@@ -410,7 +410,13 @@ async def set_default_model_config(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Model config not found",
         )
-    await ModelConfigRepo.set_default(db, org_id, config_id)
+    try:
+        await ModelConfigRepo.set_default(db, org_id, config_id)
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=DEFAULT_CHANGED_MEANWHILE
+        ) from exc
     await db.commit()
     refreshed = await ModelConfigRepo.get_by_id(db, org_id, config_id)
     if refreshed is None:

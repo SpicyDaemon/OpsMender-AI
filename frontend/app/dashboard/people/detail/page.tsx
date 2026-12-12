@@ -8,6 +8,7 @@ import {
   ArrowLeft,
   Copy,
   KeyRound,
+  ShieldOff,
   Trash2,
   UserCheck,
   UserX,
@@ -17,6 +18,7 @@ import {
   getUser,
   getUserDeletePreconditions,
   mintPasswordReset,
+  resetUserMfa,
   setTemporaryPassword,
   softDeleteUser,
   getRosterImpact,
@@ -465,7 +467,7 @@ function ActiveToggle({
 
 
 // ---------------------------------------------------------------------------
-// Reset password + soft delete
+// Reset password, reset MFA + soft delete
 // ---------------------------------------------------------------------------
 
 
@@ -486,6 +488,7 @@ function ActionsCard({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [tempPw, setTempPw] = useState<string | null>(null);
   const [tempLoading, setTempLoading] = useState(false);
+  const [mfaResetting, setMfaResetting] = useState(false);
 
   const mint = useCallback(async () => {
     setResetting(true);
@@ -518,6 +521,26 @@ function ActionsCard({
       setTempLoading(false);
     }
   }, [toast, user.id, onChanged]);
+
+  const resetMfa = useCallback(async () => {
+    if (
+      !window.confirm(
+        `Reset MFA for ${user.username}? Their authenticator and recovery codes stop working, and their password alone signs them in until they set MFA up again.`,
+      )
+    ) {
+      return;
+    }
+    setMfaResetting(true);
+    try {
+      await resetUserMfa(user.id);
+      toast.success(`MFA reset for ${user.username}`);
+      await onChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMfaResetting(false);
+    }
+  }, [onChanged, toast, user.id, user.username]);
 
   return (
     <section className="space-y-4 rounded-lg border border-border-default bg-bg-panel p-5">
@@ -566,6 +589,27 @@ function ActionsCard({
           </div>
         )}
       </div>
+
+      {user.mfa_enabled && !isSelf && (
+        <>
+          <hr className="border-border-subtle" />
+
+          <div>
+            <h2 className="text-sm font-semibold text-fg-primary">
+              Multi-factor authentication
+            </h2>
+            <p className="mt-1 text-xs text-fg-muted">
+              MFA is on. If they lost their authenticator, or its codes can&apos;t be checked, reset it: their authenticator and recovery codes stop working, and their password alone signs them in until they set MFA up again. Where MFA is required, they&apos;re asked to at their next sign-in. A reset doesn&apos;t sign them out; setting a new password does.
+            </p>
+            <div className="mt-3">
+              <Button onClick={resetMfa} disabled={mfaResetting} variant="secondary">
+                <ShieldOff className="h-4 w-4" />
+                {mfaResetting ? "Resetting…" : "Reset MFA"}
+              </Button>
+            </div>
+          </div>
+        </>
+      )}
 
       <hr className="border-border-subtle" />
 

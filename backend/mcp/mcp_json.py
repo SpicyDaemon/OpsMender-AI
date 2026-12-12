@@ -33,7 +33,10 @@ Secret-handling rules:
 Conflict semantics:
 
 * **DB→file**: ``export_org`` overwrites the file with the current DB
-  state for the org (UI mutations win).
+  state for the org (UI mutations win). A server whose stored environment
+  values this server's secret key cannot open keeps its entry from the file
+  as it is, or is left out when the file has none, and is named in a
+  warning (M1-223).
 * **File→DB on startup**: ``reconcile_on_startup`` reads the file and
   for each server-by-name applies create-or-update. **Servers present
   only in the DB are not deleted** (additive reconciliation). Use
@@ -43,6 +46,7 @@ Conflict semantics:
   open (M1-211) are replaced when the file sets them, and that is logged
   and reported; when the file does not set them, the server is left
   unchanged and reported as an error. The other servers are applied.
+  ``prune`` never deletes such a server; it is reported as an error.
 """
 
 from __future__ import annotations
@@ -215,9 +219,11 @@ def read_from_disk(path: Path) -> dict[str, dict[str, Any]]:
 
 def write_to_disk(path: Path, servers: Iterable[MCPServer]) -> None:
     """Serialize ``servers`` to ``path``, creating parent dirs as needed."""
-    payload: dict[str, Any] = {
-        "mcpServers": {srv.name: server_to_entry(srv) for srv in servers}
-    }
+    _write_entries(path, {srv.name: server_to_entry(srv) for srv in servers})
+
+
+def _write_entries(path: Path, entries: dict[str, Any]) -> None:
+    payload: dict[str, Any] = {"mcpServers": entries}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -239,6 +245,14 @@ class ReconcileResult:
     # Updated servers whose stored token or environment values this server's
     # key could not open, replaced by the file's (M1-211).
     replaced_unreadable: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ExportResult:
+    written: bool = False
+    # A message naming each server whose stored environment values this
+    # server's key cannot open, and what the export did with it (M1-223).
+    unreadable: list[str] = field(default_factory=list)
 
 
 class MCPJSONSyncer:
@@ -278,25 +292,71 @@ class MCPJSONSyncer:
     def pinned_org_id(self) -> uuid.UUID | None:
         return self._pinned_org_id
 
-    async def export_org(self, org_id: uuid.UUID) -> None:
-        """Write the org's current MCP servers to disk (DB→file)."""
+    async def export_org(
+        self, org_id: uuid.UUID, *, keep_all: bool = False
+    ) -> ExportResult:
+        """Write the org's current MCP servers to disk (DB→file).
+
+        A server whose stored environment values cannot be read keeps its
+        entry from the file as it is, or is left out when the file has none,
+        and is named in a warning (M1-223). That entry may be the only copy
+        of the values a key change made unreadable; the reconcile replaces
+        them with it. Nothing is written when the file cannot be read to
+        find those entries, nor, with ``keep_all`` (``opsmender mcp
+        export``), when one such server has none.
+        """
+        result = ExportResult()
         if not self.enabled:
-            return
+            return result
         if self._pinned_org_id is not None and self._pinned_org_id != org_id:
-            return
+            return result
         assert self._factory is not None  # for type checker
         async with self._factory() as session:
             servers = await MCPServerRepo.list_all(session, org_id)
+        entries: dict[str, Any] = {}
+        unreadable: list[MCPServer] = []
+        for srv in servers:
+            try:
+                entries[srv.name] = server_to_entry(srv)
+            except UnreadableMCPSecret:
+                unreadable.append(srv)
+        write = True
+        if unreadable:
+            try:
+                earlier, problem = read_from_disk(self._path), None
+            except (OSError, ValueError) as exc:
+                earlier, problem = {}, str(exc)
+            write = problem is None and not (
+                keep_all and any(srv.name not in earlier for srv in unreadable)
+            )
+            for srv in unreadable:
+                if srv.name in earlier:
+                    entries[srv.name] = earlier[srv.name]
+                    what = f"Its earlier entry in {self._path} was kept."
+                elif problem is not None:
+                    what = f"Nothing was written: {problem}."
+                else:
+                    what = f"It is not in {self._path}."
+                message = (
+                    f"{srv.unreadable_error(srv.unreadable_values())} {what} "
+                    f"{UnreadableMCPSecret.REMEDY}"
+                )
+                logger.warning("mcp_json: %s", message)
+                result.unreadable.append(message)
+        if not write:
+            return result
         try:
-            write_to_disk(self._path, servers)
+            _write_entries(self._path, entries)
+            result.written = True
             logger.info(
                 "mcp_json: exported %d server(s) for org=%s to %s",
-                len(servers),
+                len(entries),
                 org_id,
                 self._path,
             )
         except OSError as exc:
             logger.warning("mcp_json: export failed (%s): %s", self._path, exc)
+        return result
 
     async def reconcile_on_startup(
         self,
@@ -386,7 +446,18 @@ class MCPJSONSyncer:
                 if name in file_entries:
                     continue
                 result.db_only.append(name)
-                if prune:
+                # Never pruned while its stored values cannot be read: the
+                # file may lack it only for that reason (M1-223).
+                unreadable = row.unreadable_values() if prune else []
+                if unreadable:
+                    message = (
+                        f"{name}: {row.unreadable_error(unreadable)} The file "
+                        "does not list it, and --prune keeps a server whose "
+                        f"stored values cannot be read. {UnreadableMCPSecret.REMEDY}"
+                    )
+                    logger.warning("mcp_json: %s", message)
+                    result.errors.append(message)
+                elif prune:
                     await MCPServerRepo.delete(session, org_id, row.id)
                     result.deleted.append(name)
                     logger.info(

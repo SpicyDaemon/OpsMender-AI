@@ -8,6 +8,7 @@ import {
 } from "@/lib/api";
 import { Button } from "@/components/ui/Button";
 import { Input, Label, Select } from "@/components/ui/Input";
+import { StoredSecretUnreadable } from "@/components/StoredSecretUnreadable";
 
 export function EmailSettingsSection({ orgId }: { orgId: string }) {
   const [form, setForm] = useState({
@@ -20,6 +21,8 @@ export function EmailSettingsSection({ orgId }: { orgId: string }) {
     from_address: "",
   });
   const [hasPassword, setHasPassword] = useState(false);
+  // The saved password cannot be read with this server's secret key.
+  const [passwordUnreadable, setPasswordUnreadable] = useState(false);
   const [recipient, setRecipient] = useState("");
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
@@ -39,6 +42,7 @@ export function EmailSettingsSection({ orgId }: { orgId: string }) {
     from_name: string | null;
     from_address: string;
     has_password: boolean;
+    password_unreadable?: boolean;
     source: "database" | "environment" | null;
   }) {
     setForm({
@@ -51,6 +55,7 @@ export function EmailSettingsSection({ orgId }: { orgId: string }) {
       from_address: settings.from_address,
     });
     setHasPassword(settings.has_password);
+    setPasswordUnreadable(Boolean(settings.password_unreadable));
     setConfigured(settings.configured);
     setSource(settings.source);
     setActiveHost(settings.configured ? settings.host : "");
@@ -101,6 +106,12 @@ export function EmailSettingsSection({ orgId }: { orgId: string }) {
     }
   }
 
+  const passwordHint = passwordUnreadable
+    ? "Cannot be read: enter it again"
+    : hasPassword
+      ? "Saved (leave blank to keep)"
+      : "";
+
   return (
     <section className="space-y-4 rounded-xl border border-border-subtle bg-bg-panel p-5">
       <div>
@@ -137,6 +148,13 @@ export function EmailSettingsSection({ orgId }: { orgId: string }) {
           ) : null}
         </p>
       </div>
+      {passwordUnreadable ? (
+        <StoredSecretUnreadable>
+          The stored SMTP password cannot be read with this server&apos;s
+          secret key (the key changed, or another server saved it). Test
+          fails, and a save needs the password entered again.
+        </StoredSecretUnreadable>
+      ) : null}
       <div className="grid gap-4 md:grid-cols-3">
         <div className="md:col-span-2">
           <Label htmlFor="smtp-host">Host</Label>
@@ -160,7 +178,7 @@ export function EmailSettingsSection({ orgId }: { orgId: string }) {
         </div>
         <div>
           <Label htmlFor="smtp-password">Password</Label>
-          <Input id="smtp-password" type="password" value={form.password} placeholder={hasPassword ? "Saved (leave blank to keep)" : ""} onChange={(e) => setForm({ ...form, password: e.target.value })} />
+          <Input id="smtp-password" type="password" value={form.password} placeholder={passwordHint} onChange={(e) => setForm({ ...form, password: e.target.value })} />
         </div>
         <div>
           <Label htmlFor="smtp-from-name">From name</Label>

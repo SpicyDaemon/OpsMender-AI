@@ -346,6 +346,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names the stored secret, its workspace, `opsmender doctor` and
   `opsmender rotate-secrets --old-key-env NAME`, never the secret. A
   server with no key configured at all still fails as before.
+- The Settings page now says when the saved SMTP password, voice auth
+  token or OIDC client secret cannot be read with this server's secret
+  key, before a **Test** or a save is tried. The settings reads carry
+  `password_unreadable`, `auth_token_unreadable` and
+  `client_secret_unreadable`: true only while a secret is stored and the
+  key cannot open it, with calling or SSO turned off too, never with a
+  value, and only for admins, who alone read these settings. **Email /
+  SMTP**, **Calling and SMS Settings** and the OIDC part of **Single
+  sign-on (SSO)** then show a notice that a **Test** (or SSO sign-in)
+  fails and a save needs the secret entered again, with the way out the
+  MCP Servers page gives: put back the key that saved it, or run
+  `opsmender rotate-secrets --old-key-env NAME`. The password and token
+  fields read "Cannot be read: enter it again" instead of "Saved (leave
+  blank to keep)" and "••• configured", and the client secret's label
+  says so instead of "(saved)". What a save or a **Test** does is
+  unchanged.
 - A workspace with two model configs marked default no longer makes a
   session page answer 500. A database where the server started before
   `scripts/seed_demo.py` ran held two: the config the server made from its

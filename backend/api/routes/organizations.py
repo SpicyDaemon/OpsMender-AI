@@ -28,6 +28,7 @@ from backend.api.schemas import (
 from backend.auth.secrets import (
     StoredSecretUnreadable,
     encrypt_secret,
+    key_cannot_open,
     open_stored_secret,
 )
 from backend.db.repos import (
@@ -220,11 +221,13 @@ async def get_email_settings(
     if await OrganizationRepo.get_by_id(db, org_id) is None:
         raise HTTPException(status_code=404, detail="Organization not found")
     row = await OrgEmailSettingsRepo.get_for_org(db, org_id)
+    password_unreadable = False
     try:
         settings = await resolve_email_settings(db, org_id)
     except StoredSecretUnreadable:
-        # The page still loads; it never shows the password. Test and a
-        # save that keeps it say it cannot be read.
+        # The page still loads and says so; it never shows the password.
+        # Test and a save that keeps it say it cannot be read.
+        password_unreadable = True
         settings = ResolvedEmailSettings(
             host=row.host,
             port=row.port,
@@ -259,6 +262,7 @@ async def get_email_settings(
         has_password=(
             bool(row.password_encrypted) if row is not None else bool(settings.password)
         ),
+        password_unreadable=password_unreadable,
         source="database" if row is not None else "environment",
     )
 
@@ -470,6 +474,7 @@ def _sso_to_response(row) -> dict:
         "discovery_url": row.discovery_url,
         "client_id": row.client_id,
         "has_client_secret": bool(row.client_secret_encrypted),
+        "client_secret_unreadable": key_cannot_open(row.client_secret_encrypted),
         "scopes": row.scopes,
         "email_claim": row.email_claim,
         "name_claim": row.name_claim,

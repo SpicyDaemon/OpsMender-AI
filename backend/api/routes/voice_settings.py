@@ -16,7 +16,11 @@ from backend.api.schemas import (
     VoiceSettingsUpdate,
 )
 from backend.api.routes.organizations import check_kept_secret
-from backend.auth.secrets import StoredSecretUnreadable, encrypt_secret
+from backend.auth.secrets import (
+    StoredSecretUnreadable,
+    encrypt_secret,
+    key_cannot_open,
+)
 from backend.db.models import User
 from backend.db.repos import AuditEntryRepo, OrgVoiceSettingsRepo
 from backend.paging.voice_settings import (
@@ -34,19 +38,26 @@ def _clean(value: str | None) -> str | None:
 
 async def _response(db: AsyncSession, org_id: uuid.UUID) -> VoiceSettingsResponse:
     row = await OrgVoiceSettingsRepo.get_for_org(db, org_id)
+    unreadable = False
     try:
         resolved = await resolve_voice_settings(db, org_id)
         source = resolved.source if resolved is not None else None
     except StoredSecretUnreadable:
         # Saved here with a token the key cannot open: the page still
-        # loads, as configured, so Test says why calls cannot go out.
-        resolved, source = None, "database"
+        # loads, as configured, says so, and Test says why calls cannot go
+        # out.
+        resolved, source, unreadable = None, "database", True
     if row is not None:
         return VoiceSettingsResponse(
             configured=source is not None,
             enabled=bool(row.enabled),
             account_sid=row.account_sid or "",
             auth_token_set=bool(row.auth_token_encrypted),
+            # With calling off, or the settings incomplete, the token is
+            # not opened above, but a save with calling on needs it, so
+            # the page says so then too.
+            auth_token_unreadable=unreadable
+            or key_cannot_open(row.auth_token_encrypted),
             sms_from_number=row.sms_from_number or "",
             voice_from_number=row.voice_from_number,
             source=source,

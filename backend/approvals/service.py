@@ -179,6 +179,10 @@ class ApprovalResolution:
 
     ``guidance`` carries the operator's free-text steering when the request was
     resolved with the Tier 1 ``redirected`` decision; ``None`` otherwise.
+
+    A resolution with a ``block_reason`` is not acted on, whatever the
+    request's status: a wait the session's end cut short carries one also
+    for a request answered approved or redirected (M1-231).
     """
 
     request: ApprovalRequest
@@ -331,7 +335,12 @@ class ApprovalService:
                             "data": self._request_payload(request),
                         },
                     )
-                    if next_status is None and request.status == "expired":
+                    # The session's status was not written: a person ended
+                    # it, or an Override moved a run bound to its tier. An
+                    # answer read after that, approved included, ends the
+                    # wait as the session's end did; the request keeps the
+                    # answer as it was given (M1-231).
+                    if next_status is None:
                         session = await SessionRepo.get_by_id(
                             db, self._org_id, session_id
                         )

@@ -30,7 +30,7 @@ from tests.test_ownership_lifecycle import (
     app as _app_fixture,
     client as _client_fixture,
 )
-from tests.test_streams_follow_account import _session
+from tests.test_streams_follow_account import _open_stream, _session
 
 app = pytest.fixture(_app_fixture.__wrapped__)
 client = pytest.fixture(_client_fixture.__wrapped__)
@@ -76,11 +76,9 @@ def _stream(name: str, socket, app_session: uuid.UUID | None, **kwargs):
     return ws.notifications_stream(socket, **kwargs)
 
 
-async def _run_briefly(coroutine) -> None:
-    task = asyncio.create_task(coroutine)
-    await asyncio.sleep(0.15)
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+async def _run_until_open(coroutine, socket) -> None:
+    async with _open_stream(coroutine, socket):
+        pass
 
 
 @pytest.mark.parametrize("stream", ["session", "notifications"])
@@ -90,7 +88,7 @@ async def test_the_handshake_token_opens_the_stream_without_a_query(
     token = await _viewer_token(app, client)
     socket = _Handshake(ws.STREAM_SUBPROTOCOL, ws.BEARER_SUBPROTOCOL_PREFIX + token)
 
-    await _run_briefly(_stream(stream, socket, await _session(app)))
+    await _run_until_open(_stream(stream, socket, await _session(app)), socket)
 
     assert socket.accepted and socket.closed_code is None
     # The server answers with the plain subprotocol the client offered, never
@@ -142,7 +140,7 @@ async def test_protected_result_is_persisted_and_streamed_by_role(
         for event in (start_event, end_event, {"type": "session_end", "data": {}}):
             queue.put_nowait(event)
         monkeypatch.setattr(ws, "get_channel", lambda _: queue)
-        await asyncio.wait_for(ws.session_stream(socket, session_id), timeout=2)
+        await asyncio.wait_for(ws.session_stream(socket, session_id), timeout=5)
         assert socket.sent[0] == start_event
         data = socket.sent[1]["data"]
         assert data["phase"] == "end" and data["tool_name"] == "get_pods"
@@ -222,8 +220,8 @@ async def test_the_handshake_token_wins_over_a_query_token(app, client: AsyncCli
     token = await _viewer_token(app, client)
     socket = _Handshake(ws.STREAM_SUBPROTOCOL, ws.BEARER_SUBPROTOCOL_PREFIX + token)
 
-    await _run_briefly(
-        ws.notifications_stream(socket, token=API_TOKEN_PREFIX + "ignored")
+    await _run_until_open(
+        ws.notifications_stream(socket, token=API_TOKEN_PREFIX + "ignored"), socket
     )
 
     assert socket.accepted and socket.closed_code is None
@@ -236,7 +234,9 @@ async def test_an_older_client_may_still_send_the_query_token(
     token = await _viewer_token(app, client)
     socket = _Handshake()
 
-    await _run_briefly(_stream(stream, socket, await _session(app), token=token))
+    await _run_until_open(
+        _stream(stream, socket, await _session(app), token=token), socket
+    )
 
     assert socket.accepted and socket.closed_code is None
     assert socket.subprotocol is None

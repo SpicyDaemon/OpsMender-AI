@@ -1183,6 +1183,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing when such a server has no entry to keep, as before. `opsmender
   mcp reload --prune` no longer deletes a server whose stored token or
   environment values cannot be read: it names it and exits with 1.
+- The session and notification stream tests now wait until a stream has
+  sent its second keep-alive (each follows a recheck of the account) or
+  closed, for up to five seconds, instead of judging it after a fixed
+  pause of 0.1 to 0.2 seconds. A stream reads its account from the
+  database before it accepts, and on a slow hosted runner it had not
+  accepted yet, so a test failed with nothing wrong in the product. A
+  stream that raises now fails its test with its own error. Test code
+  only; the streams are unchanged.
 
 ### Security
 

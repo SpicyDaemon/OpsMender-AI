@@ -960,6 +960,10 @@ class VoiceSettingsResponse(BaseModel):
     enabled: bool = True
     account_sid: str = ""
     auth_token_set: bool = False
+    # The stored token cannot be opened with this server's secret key
+    # (M1-219): Test fails and a save with calling on needs it entered
+    # again. Never a value.
+    auth_token_unreadable: bool = False
     sms_from_number: str = ""
     voice_from_number: Optional[str] = None
     source: Optional[str] = None
@@ -1376,6 +1380,9 @@ class OrgEmailSettingsResponse(BaseModel):
     from_name: Optional[str]
     from_address: str
     has_password: bool
+    # The stored password cannot be opened with this server's secret key
+    # (M1-219): Test fails and a save needs it entered again. Never a value.
+    password_unreadable: bool = False
     source: Optional[str] = "database"
 
 
@@ -1514,6 +1521,21 @@ class IntegrationFieldResponse(BaseModel):
     doc_url: Optional[str] = None
     options: list[IntegrationFieldOptionResponse] = Field(default_factory=list)
     default: Any = None
+    # The other names a required credential is taken under (M1-227).
+    read_order: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Each name the required-credential check takes alone for this "
+            "credential, in the order the kind's adapter reads them, this "
+            "field's own name included; empty when only that name counts. "
+            "Names taken only together are not listed. The first of these "
+            "given a non-empty value is the one judged, so it must hold the "
+            "credential: a value of only spaces does not, and request "
+            "headers in another credential's place must carry one. A GitHub "
+            "App's cached installation token alone is accepted, but it "
+            "expires within the hour and is not renewed."
+        ),
+    )
 
 
 class IntegrationKindResponse(BaseModel):
@@ -2353,6 +2375,10 @@ class OrgSSOConfigResponse(BaseModel):
     discovery_url: str
     client_id: str
     has_client_secret: bool
+    # The stored client secret cannot be opened with this server's secret
+    # key (M1-219): sign-in fails and a save with SSO on needs it entered
+    # again. Never a value.
+    client_secret_unreadable: bool = False
     scopes: str
     email_claim: str
     name_claim: str

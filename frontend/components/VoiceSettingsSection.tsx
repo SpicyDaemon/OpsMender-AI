@@ -9,6 +9,7 @@ import {
 import { Button } from "@/components/ui/Button";
 import { Input, Label } from "@/components/ui/Input";
 import { Toggle } from "@/components/ui/Toggle";
+import { StoredSecretUnreadable } from "@/components/StoredSecretUnreadable";
 import type { VoiceSettingsResponse } from "@/lib/types";
 
 type VoiceForm = {
@@ -33,6 +34,8 @@ export function VoiceSettingsSection() {
   const [form, setForm] = useState<VoiceForm>(() => emptyForm());
   const [configured, setConfigured] = useState(false);
   const [authTokenSet, setAuthTokenSet] = useState(false);
+  // The saved token cannot be read with this server's secret key.
+  const [authTokenUnreadable, setAuthTokenUnreadable] = useState(false);
   const [source, setSource] = useState<VoiceSettingsResponse["source"]>(null);
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
@@ -48,6 +51,7 @@ export function VoiceSettingsSection() {
     });
     setConfigured(settings.configured);
     setAuthTokenSet(settings.auth_token_set);
+    setAuthTokenUnreadable(Boolean(settings.auth_token_unreadable));
     setSource(settings.source);
   }
 
@@ -122,6 +126,15 @@ export function VoiceSettingsSection() {
         </p>
       </div>
 
+      {authTokenUnreadable ? (
+        <StoredSecretUnreadable>
+          The stored auth token cannot be read with this server&apos;s secret
+          key (the key changed, or another server saved it). With calling on,
+          Test fails and a save needs the token entered again; turning calling
+          off keeps it as it is.
+        </StoredSecretUnreadable>
+      ) : null}
+
       <div className="flex items-center justify-between gap-4 rounded-lg border border-border-subtle bg-bg-elevated px-4 py-3">
         <div>
           <Label htmlFor="voice-enabled">Calling enabled</Label>
@@ -153,7 +166,13 @@ export function VoiceSettingsSection() {
             id="voice-auth-token"
             type="password"
             value={form.auth_token}
-            placeholder={authTokenSet ? "••• configured" : ""}
+            placeholder={
+              authTokenUnreadable
+                ? "Cannot be read: enter it again"
+                : authTokenSet
+                  ? "••• configured"
+                  : ""
+            }
             onChange={(e) => setForm({ ...form, auth_token: e.target.value })}
           />
         </div>

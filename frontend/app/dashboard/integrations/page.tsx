@@ -687,11 +687,20 @@ export default function IntegrationsPage() {
     setBusy(true);
     setNotice("");
     try {
+      const credentialKeys = new Set(credentialFields.map((field) => field.name));
       const missingCredential = credentialFields.find(
         (field) =>
           field.required &&
           !fieldValue(credentialValues, field).trim() &&
-          !savedCredentialKeys.includes(field.name),
+          // Kept under its own name, or another its adapter reads for it
+          // that the form does not show as a field of its own (a GitHub
+          // App's cached installation token expires within the hour).
+          !(field.read_order?.length ? field.read_order : [field.name]).some(
+            (key) =>
+              (key === field.name || !credentialKeys.has(key)) &&
+              savedCredentialKeys.includes(key) &&
+              !removedCredentialKeys.includes(key),
+          ),
       );
       if (missingCredential) {
         throw new Error(`${missingCredential.label} is required.`);
@@ -723,7 +732,6 @@ export default function IntegrationsPage() {
       // One merged list of extra keys: each row is routed to the encrypted
       // credential bag (Secret) or the plaintext config bag. Structured-field
       // names and same-bag duplicate keys are rejected.
-      const credentialKeys = new Set(credentialFields.map((field) => field.name));
       const configKeys = new Set(configFields.map((field) => field.name));
       const seenSecretKeys = new Set<string>();
       const seenConfigKeys = new Set<string>();

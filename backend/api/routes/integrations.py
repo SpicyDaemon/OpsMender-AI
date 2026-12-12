@@ -47,6 +47,7 @@ from backend.integrations.registry import (
     coerce_config,
     config_fields,
     credential_fields_by_auth,
+    credential_read_order,
     get_adapter,
     get_kind,
     list_kinds,
@@ -62,7 +63,9 @@ UNREADABLE_CREDENTIALS = (
 )
 
 
-def _field_response(field: IntegrationFieldSpec) -> IntegrationFieldResponse:
+def _field_response(
+    field: IntegrationFieldSpec, read_order: tuple[str, ...] = ()
+) -> IntegrationFieldResponse:
     return IntegrationFieldResponse(
         name=field.name,
         label=field.label,
@@ -77,6 +80,7 @@ def _field_response(field: IntegrationFieldSpec) -> IntegrationFieldResponse:
             for value, label in field.options
         ],
         default=field.default,
+        read_order=list(read_order),
     )
 
 
@@ -357,7 +361,15 @@ async def list_integration_kinds(
                     for capability in (() if adapter is None else adapter.capabilities)
                 ],
                 credential_fields={
-                    auth_type: [_field_response(field) for field in fields]
+                    auth_type: [
+                        _field_response(
+                            field,
+                            credential_read_order(
+                                definition.kind, auth_type, field.name
+                            ),
+                        )
+                        for field in fields
+                    ]
                     for auth_type, fields in credential_fields_by_auth(
                         definition.kind
                     ).items()

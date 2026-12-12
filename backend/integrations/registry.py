@@ -1174,3 +1174,18 @@ def _readable(
             )
         return bool(str(value).strip())
     return False
+
+
+def credential_read_order(kind: str, auth_type: str, name: str) -> tuple[str, ...]:
+    """The names the required-credential check takes alone for the
+    credential ``name``, in the adapter's order, the listed one included,
+    read from the table the check uses so the kinds API and the check
+    agree (M1-227). Empty when only the listed name counts. A set of names
+    taken only together ends the list, as it ends the check: no one name
+    stands for it."""
+    names: list[str] = []
+    for option in _CREDENTIAL_READS.get(kind, {}).get(auth_type, {}).get(name, ()):
+        if isinstance(option, tuple):
+            break
+        names.append(option)
+    return tuple(names) if len(names) > 1 else ()

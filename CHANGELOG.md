@@ -191,6 +191,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   someone in their workspace, and not their own MFA (HTTP 400); someone
   without MFA gets HTTP 409 and nothing changes. `GET /auth/users/{id}`
   now says whether MFA is on when an admin asks.
+- The kinds API (`GET /integrations/kinds`) now lists the other names a
+  required credential is taken under, so an API client can find out what
+  the required-credential check accepts. Each credential field carries
+  `read_order`: each name the check takes alone for it, in the order the
+  kind's adapter reads them, the field's own name included, for example
+  `["token", "access_token"]` for GitLab's token and
+  `["access_token", "token"]` for Azure DevOps' token, or an empty list
+  when only its own name counts. It is read from the table the check
+  uses. Of the names set, the first listed is the one judged, so it must
+  hold the credential, and request headers listed in a Kubernetes token's
+  place must carry one. Ansible's username and password, which the check
+  takes together under the token method when no token is set, are not
+  listed. A GitHub App's App ID, Installation ID and Private key each
+  list `installation_token` first: a cached installation token alone is
+  accepted, but it expires within the hour and is not renewed. Nothing
+  else in the answer changes, and only an admin reads it, as before. While
+  a connector's kind, sign-in method and address stay the same, the
+  connector form no longer asks again for a required credential that the
+  connector keeps under another name in that field's `read_order`, unless
+  the form shows that name as a field of its own: a GitHub App kept with
+  only an installation token is still asked for its keys.
 
 ### Changed
 
@@ -305,6 +326,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported as an error, and the other servers are applied; a value the
   file sets replaces it, and the log and `mcp reload` say so (a dry run
   says it would be).
+- The doctor's MCP probe now names each active MCP server whose stored
+  token or environment values this server's secret key cannot open, as
+  `opsmender check` does: a failed line naming the server and what cannot
+  be read, with the same way out, never a value, and without connecting
+  to it. It left such a server out, and said "No active MCP servers
+  configured" when no other active server could be read. Readable servers
+  are probed as before, an inactive server is still left out, and the
+  Stored credentials check still lists the row as a warning.
+
+  Breaking: `opsmender doctor` exits with 1 while an active MCP server's
+  stored values cannot be read, where it exited with 0.
 - A save of an MCP server from the MCP Servers page now keeps its stored
   bearer token. The page has no token field, and every save from it sent
   `clear_token`, so saving any change there removed, without a word, a
@@ -346,6 +378,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names the stored secret, its workspace, `opsmender doctor` and
   `opsmender rotate-secrets --old-key-env NAME`, never the secret. A
   server with no key configured at all still fails as before.
+- The Settings page now says when the saved SMTP password, voice auth
+  token or OIDC client secret cannot be read with this server's secret
+  key, before a **Test** or a save is tried. The settings reads carry
+  `password_unreadable`, `auth_token_unreadable` and
+  `client_secret_unreadable`: true only while a secret is stored and the
+  key cannot open it, with calling or SSO turned off too, never with a
+  value, and only for admins, who alone read these settings. **Email /
+  SMTP**, **Calling and SMS Settings** and the OIDC part of **Single
+  sign-on (SSO)** then show a notice that a **Test** (or SSO sign-in)
+  fails and a save needs the secret entered again, with the way out the
+  MCP Servers page gives: put back the key that saved it, or run
+  `opsmender rotate-secrets --old-key-env NAME`. The password and token
+  fields read "Cannot be read: enter it again" instead of "Saved (leave
+  blank to keep)" and "••• configured", and the client secret's label
+  says so instead of "(saved)". What a save or a **Test** does is
+  unchanged.
 - A workspace with two model configs marked default no longer makes a
   session page answer 500. A database where the server started before
   `scripts/seed_demo.py` ran held two: the config the server made from its

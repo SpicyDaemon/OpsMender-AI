@@ -462,8 +462,13 @@ class ApiTokenRepo:
 
 class UserMFARepo:
     @staticmethod
-    async def get(db: AsyncSession, user_id: uuid.UUID) -> UserMFA | None:
-        return await db.get(UserMFA, user_id)
+    async def get(
+        db: AsyncSession, user_id: uuid.UUID, *, for_update: bool = False
+    ) -> UserMFA | None:
+        # Locked, the row is read again even if the session holds a copy.
+        return await db.get(
+            UserMFA, user_id, with_for_update=for_update, populate_existing=for_update
+        )
 
     @staticmethod
     async def upsert_pending(
@@ -530,6 +535,15 @@ class UserMFARepo:
     async def delete(db: AsyncSession, row: UserMFA) -> None:
         await db.delete(row)
         await db.flush()
+
+    @staticmethod
+    async def delete_pending(db: AsyncSession, user_id: uuid.UUID) -> None:
+        """Remove a setup never confirmed; a confirmed row stays."""
+        await db.execute(
+            delete(UserMFA).where(
+                UserMFA.user_id == user_id, UserMFA.enabled_at.is_(None)
+            )
+        )
 
 
 class PasswordResetTokenRepo:

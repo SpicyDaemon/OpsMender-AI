@@ -83,7 +83,9 @@ async def link_existing_account(
     in the transaction that makes it, and the owner is told in their Inbox
     unless they muted Account.
     """
-    mfa = await UserMFARepo.get(db, user.id)
+    # Locked until the link commits: a confirm of the user's setup either
+    # commits first, and is seen here, or waits for the link.
+    mfa = await UserMFARepo.get(db, user.id, for_update=True)
     if mfa is not None and mfa.enabled_at is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail=MFA_ACCOUNT_NOT_LINKED
@@ -91,7 +93,7 @@ async def link_existing_account(
     if mfa is not None:
         # A setup never confirmed: confirmed later, it would show MFA on for
         # an account no sign-in asks it of.
-        await UserMFARepo.delete(db, mfa)
+        await UserMFARepo.delete_pending(db, user.id)
     before = user.auth_source
     user = await UserRepo.update_fields(db, user.id, auth_source=auth_source) or user
     await AuditEntryRepo.create(

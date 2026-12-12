@@ -15,13 +15,15 @@ owner's Inbox, and an MFA setup it never confirmed is dropped.
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 import pyotp
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.dialects import postgresql
 
 from backend.api.auth import create_access_token, hash_password
 from backend.api.routes import saml as saml_route
@@ -197,6 +199,25 @@ async def _notices(app) -> list[InAppNotification]:
         return list((await db.execute(stmt)).scalars().all())
 
 
+@contextmanager
+def _mfa_statements(app):
+    """The statements sent for the MFA table, as PostgreSQL gets them (SQLite
+    renders no row lock)."""
+    engine = app.state.session_factory.kw["bind"].sync_engine
+    sent: list[str] = []
+
+    def _record(_connection, statement, *_args) -> None:
+        text = str(statement.compile(dialect=postgresql.dialect()))
+        if " user_mfa" in text:
+            sent.append(" ".join(text.split()))
+
+    event.listen(engine, "before_execute", _record)
+    try:
+        yield sent
+    finally:
+        event.remove(engine, "before_execute", _record)
+
+
 def _signed_in(resp) -> bool:
     return resp.status_code == 302 and "/login#sso_token=" in resp.headers.get(
         "location", ""
@@ -298,6 +319,53 @@ async def test_a_setup_begun_before_the_link_cannot_be_confirmed_after_it(
     assert await _mfa_row(app, user_id) is None
     status = await client.get("/auth/mfa/status", headers=session)
     assert status.json()["enabled"] is False
+
+
+async def test_the_link_locks_the_mfa_row_and_removes_only_a_pending_setup(
+    app, client, provider, monkeypatch
+):
+    await _account(app, "ann@acme.com", mfa="pending")
+
+    with _mfa_statements(app) as sent:
+        resp = await _sign_in(client, monkeypatch, provider, "ann@acme.com")
+
+    assert _signed_in(resp), resp.text
+    [read, removal] = sent
+    # A confirm of the setup either commits before this read, and the link
+    # refuses, or waits for the link.
+    assert read.startswith("SELECT ") and read.endswith(" FOR UPDATE")
+    assert removal.startswith("DELETE FROM user_mfa ")
+    assert removal.endswith(" AND user_mfa.enabled_at IS NULL")
+
+
+async def test_removing_a_pending_setup_leaves_a_confirmed_one(app):
+    confirmed = await _account(app, "kit@acme.com", mfa="enabled")
+    pending = await _account(app, "pat@acme.com", mfa="pending")
+
+    async with app.state.session_factory() as db:
+        await UserMFARepo.delete_pending(db, confirmed)
+        await UserMFARepo.delete_pending(db, pending)
+        await db.commit()
+
+    assert (await _mfa_row(app, confirmed)).enabled_at is not None
+    assert await _mfa_row(app, pending) is None
+
+
+async def test_a_confirm_locks_the_setup_it_confirms(app, client):
+    secret = pyotp.random_base32()
+    user_id = await _account(app, "ola@acme.com", mfa="pending", secret=secret)
+    session = {"Authorization": f"Bearer {create_access_token(user_id, 'operator')}"}
+
+    with _mfa_statements(app) as sent:
+        confirm = await client.post(
+            "/auth/mfa/confirm",
+            json={"totp_code": pyotp.TOTP(secret).now()},
+            headers=session,
+        )
+
+    assert confirm.status_code == 200, confirm.text
+    reads = [s for s in sent if s.startswith("SELECT ")]
+    assert len(reads) == 1 and reads[0].endswith(" FOR UPDATE"), reads
 
 
 async def test_an_sso_account_cannot_confirm_a_setup(app, client):

@@ -366,7 +366,9 @@ An unknown email gets a new account with the provider's default role. An
 account that already signs in through single sign-on (an auth method that
 starts with `oidc:` or `saml:`) signs in as before, also through the other
 protocol or after the workspace slug changed; its auth method then names
-the provider it came through.
+the provider it came through, and no entry is written. A sign-in that goes
+ahead, a link or not, also adds an account that isn't a member of the
+workspace to it, as before.
 
 Any other account, in practice a local one, is linked to the provider: it
 keeps its role and its password, and People shows the provider as its auth

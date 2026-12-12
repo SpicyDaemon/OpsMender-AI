@@ -164,7 +164,9 @@ async def confirm_mfa(
     db: AsyncSession = Depends(get_db),
 ):
     _local_accounts_only(user)
-    row = await UserMFARepo.get(db, user.id)
+    # Locked, as an SSO link reads it: a link that removed this setup
+    # first leaves no row here (409), never a confirm of a removed row.
+    row = await UserMFARepo.get(db, user.id, for_update=True)
     if row is None or row.enabled_at is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

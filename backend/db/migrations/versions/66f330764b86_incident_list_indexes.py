@@ -10,8 +10,10 @@ full; ``ix_incidents_org_status_severity`` holds every column the count
 reads, so the count reads the index alone.
 
 The upgrade only creates the two indexes and changes no row. On PostgreSQL
-each ``CREATE INDEX`` holds the table against writes (reads go on) while
-it builds, as the earlier index migrations do.
+the first ``CREATE INDEX`` locks the table against writes (reads go on)
+until the upgrade commits, as the earlier index migrations do: both
+indexes and the revision are written in one transaction. While the
+upgrade waits for that lock, writes that arrive after it wait behind it.
 
 The downgrade drops the two indexes.
 

@@ -26,7 +26,6 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import event
 
-from backend.api.health import migration_head
 from backend.db.models import Base, Incident, Organization
 from tests.test_api import TEST_ORG_ID, app, auth_headers, client  # noqa: F401
 
@@ -124,11 +123,11 @@ def _incidents(engine) -> list[dict]:
         return [dict(row) for row in rows]
 
 
-def test_the_migration_follows_the_last_one_and_is_the_head():
+def test_the_migration_follows_the_release_before():
     module = importlib.import_module(MIGRATION)
 
+    assert module.revision == "66f330764b86"
     assert module.down_revision == "89d04b399d90"
-    assert migration_head() == module.revision == "66f330764b86"
 
 
 def test_the_upgrade_adds_the_indexes_to_a_table_with_rows(before, monkeypatch):

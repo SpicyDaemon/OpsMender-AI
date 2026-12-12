@@ -281,25 +281,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and 2, and a Tier 1 session with no approval service, are unchanged: a
   later round there runs only reads and asks nobody. Adds the nullable
   `approval_requests.evidence` column (migration `b6c7d8e9f0a1`).
-- The incident list no longer reads every incident on each request. Two
-  indexes on the incidents table serve its two statements:
-  `ix_incidents_org_updated_created` (workspace, last update, creation)
-  gives its page in the list's order, and
+- The incident list's default request and its counts by status and
+  severity no longer read every incident. Two indexes on the incidents
+  table serve them: `ix_incidents_org_updated_created` (workspace, last
+  update, creation) gives the list's page in its order, and
   `ix_incidents_org_status_severity` (workspace, status, severity) holds
-  every column of its counts by status and severity, which are read from
-  the index alone. Measured on SQLite with 50,000 incidents in one
-  workspace, the two statements of the dashboard's request took 2.7 ms
-  instead of 35 ms. On SQLite a search, a source, service or team filter,
-  or a report, that matches few of a large workspace's incidents now
-  reads them through an index, and some are slower: a search that
+  every column of the counts, which are read from the index alone.
+  Measured with 50,000 incidents in one workspace, the two statements of
+  the dashboard's request took 4.2 ms instead of 18.7 ms on PostgreSQL,
+  and 2.7 ms instead of 35 ms on SQLite. A filtered request whose few
+  matches are all old, such as the dashboard's request for the "Critical,
+  open" card when one to three critical incidents are open and all are
+  old, can still read every incident of the workspace on PostgreSQL, at
+  about its earlier cost. On SQLite a search, a source, service or team
+  filter, or a report, that matches few of a large workspace's incidents
+  now reads them through an index, and some are slower: a search that
   matches nothing took 182 ms instead of 134 ms, and the response report
   of 30 days 31 ms instead of 16 ms. Each new incident and each change of
   one also writes the two indexes (on PostgreSQL, a change of an
   incident, which always moves its last update, also adds an entry to its
   other indexes). Migration `66f330764b86` creates them and changes no
-  row; on PostgreSQL the incidents table takes no writes while they
-  build, and reads go on. The downgrade drops them. A SQLite evaluation
-  database created before this release does not get them at
+  row; on PostgreSQL the incidents table takes no writes until the
+  upgrade commits, and reads go on. The downgrade drops them. A SQLite
+  evaluation database created before this release does not get them at
   `opsmender serve`.
 
 ### Fixed

@@ -124,11 +124,18 @@ OpsMender uses the Model Context Protocol (MCP) to interact with your infrastruc
    credentials, so only admins see them. Everyone else, including an admin's
    Operator or Viewer API token, sees the server's name, transport, state and
    the environment variable names. The token is never shown again once
-   saved. The page has no token field: the API's `token` or an mcp.json
-   entry's `Authorization: Bearer` header sets it, a save from the page
-   keeps it, and **Remove the stored token** in the server's edit dialog
-   removes it. The token and the environment values are stored encrypted
-   with the server's secret key, which `opsmender rotate-secrets` rotates
+   saved. The page has no token field, and its **Import from JSON** does
+   not read headers. The API sets the token (`token` in
+   `PUT /mcp-servers/{id}`, which replaces the whole server: send its
+   command, arguments, URL, environment values and `is_active` as well,
+   since a field left out is cleared and `is_active` left out turns the
+   server on), and so does an `Authorization: Bearer` header in the
+   mcp.json file, applied at a server start with `OPSMENDER_MCP_JSON_SYNC`
+   on or by `opsmender mcp reload --apply`. A save from the page keeps the
+   token, and after a URL change sends it to the new address; **Remove the
+   stored token** in the server's edit dialog removes it. The token and
+   the environment values are stored encrypted with the server's secret
+   key, which `opsmender rotate-secrets` rotates
    ([Rotating the secret key](advanced-auth-guide.md#rotating-the-secret-key));
    values saved by an earlier release are encrypted when the server starts.
    If the key cannot open them, the server is left out of AI sessions, its

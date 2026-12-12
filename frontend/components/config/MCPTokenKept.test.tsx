@@ -94,8 +94,31 @@ describe("a save of an MCP server from the page", () => {
     renderSection(WITH_TOKEN);
     openEdit();
     expect(
-      screen.getByText(/A bearer token is stored for this server/),
+      screen.getByText(
+        /A bearer token is stored for this server, and a save keeps it\./,
+      ),
     ).toBeTruthy();
+    // A kept token follows a URL change.
+    expect(
+      screen.getByText(
+        /It is sent to the server's URL, so after a URL change it goes to the new address; remove it first if that is not wanted\./,
+      ),
+    ).toBeTruthy();
+    // Where it is set: not by this page's import.
+    expect(
+      screen.getByText(/its Import from JSON does not read headers/),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: REMOVE })).toBeTruthy();
+  });
+
+  it("does not say a save keeps a token it cannot read", () => {
+    renderSection({ ...WITH_TOKEN, token_unreadable: true });
+    openEdit();
+    expect(
+      screen.getByText(/A bearer token is stored for this server\./),
+    ).toBeTruthy();
+    expect(screen.queryByText(/a save keeps it/)).toBeNull();
+    expect(screen.queryByText(/after a URL change/)).toBeNull();
     expect(screen.getByRole("button", { name: REMOVE })).toBeTruthy();
   });
 
@@ -119,6 +142,9 @@ describe("a save of an MCP server from the page", () => {
       ),
     );
     expect(confirm.mock.calls[0][0]).not.toMatch(/cannot be read/);
+    expect(confirm.mock.calls[0][0]).toContain(
+      "This page and its Import from JSON cannot set it again",
+    );
     const payload = updateMCPServerMock.mock.calls[0][1];
     expect(payload.clear_token).toBe(true);
     expect("token" in payload).toBe(false);

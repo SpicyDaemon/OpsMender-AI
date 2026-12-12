@@ -1616,7 +1616,8 @@ function MCPServerModal({
     const unreadable = Boolean(initialServer?.token_unreadable);
     const confirmed = window.confirm(
       `Remove the stored token of MCP server "${initialServer?.name}"? ` +
-        "This page cannot set it again; the API or an mcp.json entry can." +
+        "This page and its Import from JSON cannot set it again; the API " +
+        "and the mcp.json file mirror can." +
         (unreadable
           ? " It cannot be read with this server's secret key, and putting " +
             "the key back will not bring it back once it is removed."
@@ -1739,8 +1740,9 @@ function MCPServerModal({
                   <p>
                     The stored environment values cannot be read with this
                     server&apos;s secret key (the key changed, or another server
-                    saved them). Enter them again below, or remove them. Saving
-                    without either is refused, so they are not lost.
+                    saved them). Enter them again below, or remove them.
+                    Without either, a save or a removal of the token is
+                    refused, so they are not lost.
                   </p>
                 ) : null}
                 {initialServer.token_unreadable ? (
@@ -1748,10 +1750,8 @@ function MCPServerModal({
                     The stored token cannot be read with this server&apos;s
                     secret key, and this page has no token field. A save is
                     refused while it is stored, so it is not lost; remove it
-                    below to save without it, then set it again through the
-                    API (<code>token</code> in{" "}
-                    <code>PUT /mcp-servers/&#123;id&#125;</code>) or an mcp.json
-                    entry&apos;s <code>Authorization: Bearer</code> header.
+                    under Token below to save without it, and set it again
+                    as described there.
                   </p>
                 ) : null}
                 <p>
@@ -1822,10 +1822,20 @@ function MCPServerModal({
             <div>
               <Label>Token</Label>
               <p className="mt-1 text-xs text-fg-muted">
-                A bearer token is stored for this server, and a save keeps it.
-                This page has no token field: the API (<code>token</code> in{" "}
-                <code>PUT /mcp-servers/&#123;id&#125;</code>) or an mcp.json
-                entry&apos;s <code>Authorization: Bearer</code> header sets it.
+                {initialServer.token_unreadable
+                  ? "A bearer token is stored for this server."
+                  : "A bearer token is stored for this server, and a save " +
+                    "keeps it. It is sent to the server's URL, so after a " +
+                    "URL change it goes to the new address; remove it first " +
+                    "if that is not wanted."}{" "}
+                This page has no token field, and its Import from JSON does
+                not read headers. The API sets it (<code>token</code> in{" "}
+                <code>PUT /mcp-servers/&#123;id&#125;</code>, which replaces
+                the whole server, so send all its fields), and so does an{" "}
+                <code>Authorization: Bearer</code> header in the mcp.json
+                file, applied at a server start with{" "}
+                <code>OPSMENDER_MCP_JSON_SYNC</code> on or by{" "}
+                <code>opsmender mcp reload --apply</code>.
               </p>
               <Button
                 type="button"

@@ -144,6 +144,9 @@ export interface IncidentResponse {
 export interface IncidentListResponse {
   items: IncidentResponse[];
   total: number;
+  // {status: {severity: count}} whatever the status and severity filters;
+  // no severity is "none" (M1-181).
+  status_severity_counts?: Partial<Record<string, Partial<Record<string, number>>>>;
 }
 
 export interface RosterImpactItem {

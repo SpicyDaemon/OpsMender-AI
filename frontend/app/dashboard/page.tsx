@@ -49,6 +49,7 @@ import {
 import type {
   ApprovalRequestResponse,
   AuditEntryResponse,
+  IncidentListResponse,
   IncidentResponse,
   RosterResponse,
   ServiceResponse,
@@ -199,6 +200,29 @@ function medianAckTime(
   return { medianMs: median, count: durations.length };
 }
 
+// An incident the dashboard counts as open.
+const OPEN_STATUSES = ["open", "in_progress"];
+
+function isCriticalOpen(inc: IncidentResponse): boolean {
+  return inc.severity === "critical" && OPEN_STATUSES.includes(inc.status);
+}
+
+// How many incidents the list's counts hold in these statuses, of one
+// severity when one is given.
+function countIncidents(
+  counts: NonNullable<IncidentListResponse["status_severity_counts"]>,
+  statuses: string[],
+  severity?: string,
+): number {
+  let total = 0;
+  for (const status of statuses) {
+    for (const [level, count] of Object.entries(counts[status] ?? {})) {
+      if (severity === undefined || level === severity) total += count ?? 0;
+    }
+  }
+  return total;
+}
+
 export default function DashboardIndex() {
   const toast = useToast();
   const { user } = useAuth();
@@ -208,6 +232,14 @@ export default function DashboardIndex() {
   const [approvals, setApprovals] = useState<ApprovalRequestResponse[]>([]);
   // How many requests wait, past the 50 the dashboard asks for.
   const [pendingApprovals, setPendingApprovals] = useState(0);
+  // The counters' totals, counted by the server past the rows the dashboard
+  // asks for (M1-181).
+  const [counts, setCounts] = useState({
+    criticalOpen: 0,
+    openIncidents: 0,
+    activeSessions: 0,
+  });
+  const [criticalOpen, setCriticalOpen] = useState<IncidentResponse[]>([]);
   const [activeSessions, setActiveSessions] = useState<SessionResponse[]>([]);
   const [failedSessions, setFailedSessions] = useState<SessionResponse[]>([]);
   const [teams, setTeams] = useState<TeamResponse[]>([]);
@@ -280,7 +312,37 @@ export default function DashboardIndex() {
           total: 0,
         })),
       ]);
+      // An answer without the counts, from a server of the earlier release
+      // during a rolling update, is counted among its 200 rows, as before.
+      const statusSeverity = incRes.status_severity_counts;
+      const openCount = statusSeverity
+        ? countIncidents(statusSeverity, OPEN_STATUSES)
+        : incRes.items.filter((inc) => OPEN_STATUSES.includes(inc.status)).length;
+      const criticalOpenCount = statusSeverity
+        ? countIncidents(statusSeverity, OPEN_STATUSES, "critical")
+        : incRes.items.filter(isCriticalOpen).length;
+      // "Critical, open" lists the four most recently updated. The 200 rows
+      // hold them unless later updates of other incidents pushed them out;
+      // then one small request asks for them. If it fails, the card keeps
+      // its count and lists those among the 200.
+      let criticalOpenRows = incRes.items.filter(isCriticalOpen).slice(0, 4);
+      if (criticalOpenRows.length < Math.min(4, criticalOpenCount)) {
+        const amongRows = criticalOpenRows;
+        criticalOpenRows = await listIncidents({
+          status: OPEN_STATUSES,
+          severity: "critical",
+          limit: 4,
+        })
+          .then((res) => res.items)
+          .catch(() => amongRows);
+      }
       setIncidents(incRes.items);
+      setCriticalOpen(criticalOpenRows);
+      setCounts({
+        criticalOpen: criticalOpenCount,
+        openIncidents: openCount,
+        activeSessions: activeRes.total + awaitingRes.total,
+      });
       setApprovals(apprRes.items);
       setPendingApprovals(apprRes.total);
       setActiveSessions(
@@ -342,24 +404,6 @@ export default function DashboardIndex() {
       document.removeEventListener("visibilitychange", refreshIfVisible);
     };
   }, [load]);
-
-  const criticalOpen = useMemo(
-    () =>
-      incidents.filter(
-        (inc) =>
-          inc.severity === "critical" &&
-          (inc.status === "open" || inc.status === "in_progress"),
-      ),
-    [incidents],
-  );
-
-  const allOpen = useMemo(
-    () =>
-      incidents.filter(
-        (inc) => inc.status === "open" || inc.status === "in_progress",
-      ),
-    [incidents],
-  );
 
   // Group rosters by team for the On-call coverage panel. Teams without
   // a roster still show - operators need to know they have a coverage
@@ -562,7 +606,7 @@ export default function DashboardIndex() {
           tone="critical"
           icon={AlertOctagon}
           label="Critical, open"
-          count={criticalOpen.length}
+          count={counts.criticalOpen}
           loading={loading}
           loadingHint="Scanning incidents…"
           emptyMessage="Nothing critical is open."
@@ -606,7 +650,7 @@ export default function DashboardIndex() {
               tone="medium"
               icon={Bot}
               label="Active AI sessions"
-              count={activeSessions.length}
+              count={counts.activeSessions}
               loading={loading}
               loadingHint="Polling agent sessions…"
               emptyMessage="No active sessions."
@@ -654,7 +698,7 @@ export default function DashboardIndex() {
       <section className="mt-6 grid gap-4 sm:grid-cols-3">
         <QuickStat
           label="Open incidents"
-          value={allOpen.length}
+          value={counts.openIncidents}
           href="/dashboard/incidents"
           icon={AlertTriangle}
         />

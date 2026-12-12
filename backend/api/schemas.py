@@ -476,7 +476,14 @@ class IncidentCreateResponse(IncidentResponse):
 
 class IncidentListResponse(BaseModel):
     items: list[IncidentResponse]
+    # How many incidents match the list's filters, whatever its limit and
+    # offset.
     total: int
+    # {status: {severity: count}} of the incidents the list's other filters
+    # match, whatever its status and severity filters; an incident without a
+    # severity is under "none", and merged incidents are counted only when
+    # the status filter names them. Empty in the merged-incidents list.
+    status_severity_counts: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
 class IncidentCombineRequest(BaseModel):
@@ -652,6 +659,8 @@ class SessionResponse(BaseModel):
 
 class SessionListResponse(BaseModel):
     items: list[SessionResponse]
+    # How many sessions match the list's filters, whatever its limit and
+    # offset.
     total: int
 
 

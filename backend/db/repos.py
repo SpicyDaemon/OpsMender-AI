@@ -847,12 +847,10 @@ class IncidentRepo:
         return stmt
 
     @staticmethod
-    async def count_all(
+    async def count_by_status_and_severity(
         db: AsyncSession,
         org_id: uuid.UUID,
         *,
-        status: "str | Sequence[str] | None" = None,
-        severity: "str | Sequence[str] | None" = None,
         service_id: uuid.UUID | None = None,
         team_id: "uuid.UUID | Sequence[uuid.UUID] | None" = None,
         source: "str | Sequence[str] | None" = None,
@@ -860,22 +858,30 @@ class IncidentRepo:
         updated_to: datetime | None = None,
         query: str | None = None,
         exclude_statuses: "Sequence[str] | None" = None,
-    ) -> int:
-        filtered = IncidentRepo._filtered_select(
-            org_id,
-            status=status,
-            severity=severity,
-            service_id=service_id,
-            team_id=team_id,
-            source=source,
-            updated_from=updated_from,
-            updated_to=updated_to,
-            query=query,
-            exclude_statuses=exclude_statuses,
-        ).subquery()
-        stmt = select(func.count()).select_from(filtered)
-        result = await db.execute(stmt)
-        return int(result.scalar_one())
+    ) -> dict[str, dict[str, int]]:
+        """``{status: {severity: count}}`` of the incidents ``list_all``
+        holds for these filters without a status or severity filter, in one
+        grouped COUNT. An incident without a severity is under ``"none"``."""
+        stmt = (
+            IncidentRepo._filtered_select(
+                org_id,
+                service_id=service_id,
+                team_id=team_id,
+                source=source,
+                updated_from=updated_from,
+                updated_to=updated_to,
+                query=query,
+                exclude_statuses=exclude_statuses,
+            )
+            .with_only_columns(Incident.status, Incident.severity, func.count())
+            .group_by(Incident.status, Incident.severity)
+        )
+        counts: dict[str, dict[str, int]] = {}
+        for status, severity, count in (await db.execute(stmt)).all():
+            by_severity = counts.setdefault(status, {})
+            key = severity or "none"
+            by_severity[key] = by_severity.get(key, 0) + int(count)
+        return counts
 
     @staticmethod
     async def update_fields(
@@ -1546,6 +1552,15 @@ class SessionRepo:
         return grouped
 
     @staticmethod
+    def _list_filter(org_id: uuid.UUID, status: str | None) -> list:
+        """The sessions the list holds: the workspace's, of one status when
+        one is given. Its rows and its count both read it."""
+        conditions = [Session.org_id == org_id]
+        if status is not None:
+            conditions.append(Session.status == status)
+        return conditions
+
+    @staticmethod
     async def list_all(
         db: AsyncSession,
         org_id: uuid.UUID,
@@ -1556,16 +1571,29 @@ class SessionRepo:
     ) -> Sequence[Session]:
         stmt = (
             select(Session)
-            .where(Session.org_id == org_id)
-            .where(Session.org_id == org_id)
-            .where(Session.org_id == org_id)
+            .where(*SessionRepo._list_filter(org_id, status))
             .order_by(Session.started_at.desc())
+            .limit(limit)
+            .offset(offset)
         )
-        if status is not None:
-            stmt = stmt.where(Session.status == status)
-        stmt = stmt.limit(limit).offset(offset)
         result = await db.execute(stmt)
         return result.scalars().all()
+
+    @staticmethod
+    async def count_all(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        *,
+        status: str | None = None,
+    ) -> int:
+        """How many sessions ``list_all`` holds for ``status``, whatever its
+        limit and offset: one COUNT, no row loaded."""
+        stmt = (
+            select(func.count())
+            .select_from(Session)
+            .where(*SessionRepo._list_filter(org_id, status))
+        )
+        return int(await db.scalar(stmt) or 0)
 
     @staticmethod
     async def end_session(

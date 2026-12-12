@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.approvals.service import session_end_reason, set_waiting_session_status
 from backend.db.models import ApprovalRequest, User
 from backend.db.repos import (
     ApprovalRequestRepo,
@@ -61,9 +62,11 @@ async def decide(
     resolver: User,
     resolution_note: str | None = None,
 ) -> Decision:
-    """Approve or reject a pending request, or expire it if it's too late.
+    """Approve or reject a pending request, or expire it if it's too late
+    or a person ended its session (``expired``).
 
     Someone who may not answer it gets ``forbidden`` and changes nothing.
+    The session's status is written only while it awaits approval (M1-135).
     """
     request = await ApprovalRequestRepo.get_by_id(db, org_id, request_id)
     if request is None:
@@ -74,12 +77,16 @@ async def decide(
         return Decision("forbidden", request)
     resolver_id = resolver.id
 
+    # A Stop or a cancel that did not see the request (its run wrote it as
+    # the Stop committed) left it pending: it expires as the Stop would
+    # have expired it, and is never answered (M1-135).
+    session = await SessionRepo.get_by_id(db, org_id, request.session_id)
     now = datetime.now(timezone.utc)
-    if now >= _as_utc(request.expires_at):
-        await ApprovalRequestRepo.resolve(db, org_id, request.id, status="expired")
-        await SessionRepo.set_status(
-            db, org_id, request.session_id, status="timed_out", ended_at=now
-        )
+    if session_end_reason(session) is not None or now >= _as_utc(request.expires_at):
+        if await ApprovalRequestRepo.resolve(db, org_id, request.id, status="expired"):
+            await set_waiting_session_status(
+                db, org_id, request.session_id, status="timed_out", ended_at=now
+            )
         await db.commit()
         return Decision(
             "expired", await ApprovalRequestRepo.get_by_id(db, org_id, request.id)
@@ -96,8 +103,7 @@ async def decide(
     if not updated:
         return Decision("failed", request)
 
-    await SessionRepo.set_status(db, org_id, request.session_id, status="active")
-    session = await SessionRepo.get_by_id(db, org_id, request.session_id)
+    await set_waiting_session_status(db, org_id, request.session_id, status="active")
     if session is not None and session.incident_id is not None:
         from backend.paging.escalation import record_assignee_activity
 

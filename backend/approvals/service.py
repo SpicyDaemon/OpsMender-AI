@@ -22,6 +22,37 @@ from backend.notifications import (
 # Statuses a person set by stopping or cancelling the session.
 SESSION_ENDED_BY_A_PERSON = frozenset({"stopped", "cancelled"})
 
+# The one status an answered or expired approval moves a session out of.
+# A stopped, cancelled, completed, failed or timed-out session keeps its
+# status and its end time (M1-135).
+SESSION_AWAITING_APPROVAL = "awaiting_approval"
+
+
+async def set_waiting_session_status(
+    db: AsyncSession,
+    org_id: uuid.UUID,
+    session_id: uuid.UUID,
+    *,
+    status: str,
+    ended_at: datetime | None = None,
+) -> None:
+    """Write the status an answer (``active``) or an expiry (``timed_out``
+    and its end time) gives a session, only while it still awaits approval.
+    A single conditional UPDATE, shared by the approvals route and the chat
+    bots (``decide``), ``opsmender approvals`` and the approval-hold sweep,
+    so a Stop, a cancel or the run's end that committed first is never
+    overwritten (M1-135)."""
+    values: dict[str, Any] = {"status": status}
+    if ended_at is not None:
+        values["ended_at"] = ended_at
+    await db.execute(
+        update(Session)
+        .where(Session.org_id == org_id)
+        .where(Session.id == session_id)
+        .where(Session.status == SESSION_AWAITING_APPROVAL)
+        .values(**values)
+    )
+
 
 def session_end_reason(session: Session | None, tier: int | None = None) -> str | None:
     """Why a run may no longer act for *session*, or ``None`` while it may.

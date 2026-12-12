@@ -1077,6 +1077,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one the policy refuses keeps the policy's own reason. The plan prompt for
   such a session now says that an action it lists anyway is recorded and
   nothing runs.
+- Answering or expiring an approval no longer rewrites a session that was
+  stopped, cancelled or has finished. An answer on the Approvals page, in
+  chat or with `opsmender approvals approve|reject` set the session back
+  to active, and a late answer or the approval-hold sweep set it to timed
+  out with a new end time, whatever its status: a stopped session came
+  back as active or timed out, and a completed or failed one changed its
+  outcome. The three now write the session's status only while it awaits
+  approval, in one conditional write. A request whose session a person
+  stopped or cancelled is no longer answered: it expires as the Stop
+  would have expired it, the answer is refused as too late (409 "Approval
+  request expired before it could be resolved" from the API, the same
+  words in chat, exit code 1 from the command), and a run still waiting
+  on it ends its wait as stopped. A request on a session that completed,
+  failed or timed out is answered as before, and the session keeps its
+  status and end time. `opsmender approvals approve|reject` now refuses a
+  request that is no longer pending also past its expiry ("Approval
+  request is already approved"), where it reported it expired and timed
+  out its session.
 
 ### Security
 

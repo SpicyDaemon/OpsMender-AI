@@ -358,14 +358,16 @@ async def list_sessions(
     Optional ``status_filter`` accepts any value the ``Session.status``
     column carries: ``active`` / ``awaiting_approval`` / ``completed``
     / ``failed`` / ``timed_out``. When unset, returns the most-recent
-    sessions across all statuses.
+    sessions across all statuses. ``total`` is how many sessions match,
+    whatever ``limit`` and ``offset`` (M1-181).
     """
 
     items = await SessionRepo.list_all(
         db, org_id, status=status_filter, limit=limit, offset=offset
     )
+    total = await SessionRepo.count_all(db, org_id, status=status_filter)
     rows = [_to_session_response(s) for s in items]
-    return SessionListResponse(items=rows, total=len(rows))
+    return SessionListResponse(items=rows, total=total)
 
 
 @router.get(

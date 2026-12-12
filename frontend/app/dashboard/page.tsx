@@ -199,6 +199,9 @@ function medianAckTime(
   return { medianMs: median, count: durations.length };
 }
 
+// An incident the dashboard counts as open.
+const OPEN_STATUSES = ["open", "in_progress"];
+
 export default function DashboardIndex() {
   const toast = useToast();
   const { user } = useAuth();
@@ -208,6 +211,15 @@ export default function DashboardIndex() {
   const [approvals, setApprovals] = useState<ApprovalRequestResponse[]>([]);
   // How many requests wait, past the 50 the dashboard asks for.
   const [pendingApprovals, setPendingApprovals] = useState(0);
+  // The counters' totals, counted by the server past the rows the dashboard
+  // asks for (M1-181).
+  const [counts, setCounts] = useState({
+    criticalOpen: 0,
+    openIncidents: 0,
+    criticalIncidents: 0,
+    activeSessions: 0,
+  });
+  const [criticalOpen, setCriticalOpen] = useState<IncidentResponse[]>([]);
   const [activeSessions, setActiveSessions] = useState<SessionResponse[]>([]);
   const [failedSessions, setFailedSessions] = useState<SessionResponse[]>([]);
   const [teams, setTeams] = useState<TeamResponse[]>([]);
@@ -228,6 +240,9 @@ export default function DashboardIndex() {
     try {
       const [
         incRes,
+        criticalOpenRes,
+        openRes,
+        criticalRes,
         apprRes,
         activeRes,
         awaitingRes,
@@ -240,6 +255,9 @@ export default function DashboardIndex() {
         blockedRes,
       ] = await Promise.all([
         listIncidents({ limit: 200 }),
+        listIncidents({ status: OPEN_STATUSES, severity: "critical", limit: 4 }),
+        listIncidents({ status: OPEN_STATUSES, limit: 1 }),
+        listIncidents({ severity: "critical", limit: 1 }),
         canReadSessionWidgets
           ? listApprovals({ status: "pending", limit: 50 }).catch(() => ({
               items: [],
@@ -281,6 +299,13 @@ export default function DashboardIndex() {
         })),
       ]);
       setIncidents(incRes.items);
+      setCriticalOpen(criticalOpenRes.items);
+      setCounts({
+        criticalOpen: criticalOpenRes.total,
+        openIncidents: openRes.total,
+        criticalIncidents: criticalRes.total,
+        activeSessions: activeRes.total + awaitingRes.total,
+      });
       setApprovals(apprRes.items);
       setPendingApprovals(apprRes.total);
       setActiveSessions(
@@ -343,24 +368,6 @@ export default function DashboardIndex() {
     };
   }, [load]);
 
-  const criticalOpen = useMemo(
-    () =>
-      incidents.filter(
-        (inc) =>
-          inc.severity === "critical" &&
-          (inc.status === "open" || inc.status === "in_progress"),
-      ),
-    [incidents],
-  );
-
-  const allOpen = useMemo(
-    () =>
-      incidents.filter(
-        (inc) => inc.status === "open" || inc.status === "in_progress",
-      ),
-    [incidents],
-  );
-
   // Group rosters by team for the On-call coverage panel. Teams without
   // a roster still show - operators need to know they have a coverage
   // gap. Username lookups use the loaded users list (best-effort; a
@@ -373,7 +380,6 @@ export default function DashboardIndex() {
     () => new Map(incidents.map((inc) => [inc.id, inc])),
     [incidents],
   );
-  const criticalCount = incidents.filter((i) => i.severity === "critical").length;
   const rostersByTeam = useMemo(() => {
     const m = new Map<string, RosterResponse[]>();
     for (const r of rosters) {
@@ -562,7 +568,7 @@ export default function DashboardIndex() {
           tone="critical"
           icon={AlertOctagon}
           label="Critical, open"
-          count={criticalOpen.length}
+          count={counts.criticalOpen}
           loading={loading}
           loadingHint="Scanning incidents…"
           emptyMessage="Nothing critical is open."
@@ -606,7 +612,7 @@ export default function DashboardIndex() {
               tone="medium"
               icon={Bot}
               label="Active AI sessions"
-              count={activeSessions.length}
+              count={counts.activeSessions}
               loading={loading}
               loadingHint="Polling agent sessions…"
               emptyMessage="No active sessions."
@@ -654,16 +660,16 @@ export default function DashboardIndex() {
       <section className="mt-6 grid gap-4 sm:grid-cols-3">
         <QuickStat
           label="Open incidents"
-          value={allOpen.length}
+          value={counts.openIncidents}
           href="/dashboard/incidents"
           icon={AlertTriangle}
         />
         <QuickStat
           label="Critical severity"
-          value={criticalCount}
+          value={counts.criticalIncidents}
           href="/dashboard/incidents"
           icon={ShieldAlert}
-          tone={criticalCount > 0 ? "critical" : "default"}
+          tone={counts.criticalIncidents > 0 ? "critical" : "default"}
         />
         <QuickStat
           label="Resolved last 24h"

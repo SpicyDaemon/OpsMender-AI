@@ -702,6 +702,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chosen status or of every status: at most 100, and under the Approved,
   Rejected or Expired filter 0 once those rows had loaded, so the banner
   did not show there.
+- The dashboard's "Active AI sessions" count counts every session that is
+  active or waiting for approval. It asked the sessions list for 25 of
+  each and showed how many rows came back, so it stopped at 50, and at 25
+  when none was active: with 132 sessions waiting for approval it said 25.
+  The sessions list's `total` is now the number of sessions that match
+  its status filter in the workspace, whatever `limit` and `offset`,
+  counted in the database with the list's own filter (it was the number
+  of sessions in the answer), and the card adds the two totals. The
+  "Critical, open", "Open incidents" and "Critical severity" counts
+  counted among the 200 most recently updated incidents the dashboard
+  loads; they now read the incidents list's total for their own filter,
+  and "Critical, open" lists the four of its incidents most recently
+  updated. "Recent failures" still counts the 10 newest failed and the 10
+  newest timed-out sessions, and "Resolved last 24h" the resolved
+  incidents among those 200 that were updated in the last 24 hours.
 - A tool name the AI makes up is no longer matched or called where the
   session has its tool source's tool list. A Skill operation given as a
   pattern such as `get_*` matched any name of one plain word that began that

@@ -1546,6 +1546,15 @@ class SessionRepo:
         return grouped
 
     @staticmethod
+    def _list_filter(org_id: uuid.UUID, status: str | None) -> list:
+        """The sessions the list holds: the workspace's, of one status when
+        one is given. Its rows and its count both read it."""
+        conditions = [Session.org_id == org_id]
+        if status is not None:
+            conditions.append(Session.status == status)
+        return conditions
+
+    @staticmethod
     async def list_all(
         db: AsyncSession,
         org_id: uuid.UUID,
@@ -1556,16 +1565,29 @@ class SessionRepo:
     ) -> Sequence[Session]:
         stmt = (
             select(Session)
-            .where(Session.org_id == org_id)
-            .where(Session.org_id == org_id)
-            .where(Session.org_id == org_id)
+            .where(*SessionRepo._list_filter(org_id, status))
             .order_by(Session.started_at.desc())
+            .limit(limit)
+            .offset(offset)
         )
-        if status is not None:
-            stmt = stmt.where(Session.status == status)
-        stmt = stmt.limit(limit).offset(offset)
         result = await db.execute(stmt)
         return result.scalars().all()
+
+    @staticmethod
+    async def count_all(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        *,
+        status: str | None = None,
+    ) -> int:
+        """How many sessions ``list_all`` holds for ``status``, whatever its
+        limit and offset: one COUNT, no row loaded."""
+        stmt = (
+            select(func.count())
+            .select_from(Session)
+            .where(*SessionRepo._list_filter(org_id, status))
+        )
+        return int(await db.scalar(stmt) or 0)
 
     @staticmethod
     async def end_session(

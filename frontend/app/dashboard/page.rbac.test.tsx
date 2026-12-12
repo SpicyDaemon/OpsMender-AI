@@ -55,7 +55,8 @@ describe("Dashboard role-aware loading", () => {
   it("does not fetch or render operator-only widgets for viewers", async () => {
     render(<DashboardIndex />);
 
-    await waitFor(() => expect(apiMocks.listIncidents).toHaveBeenCalledOnce());
+    // The 200 newest incidents and the three incident counters (M1-181).
+    await waitFor(() => expect(apiMocks.listIncidents).toHaveBeenCalledTimes(4));
     expect(apiMocks.listSessions).not.toHaveBeenCalled();
     expect(apiMocks.listApprovals).not.toHaveBeenCalled();
     expect(apiMocks.listUsers).not.toHaveBeenCalled();
@@ -153,4 +154,120 @@ describe("Dashboard role-aware loading", () => {
     );
     expect(apiMocks.listApprovals).toHaveBeenCalledWith({ status: "pending", limit: 50 });
   });
+
+  // M1-181: with no session active and 132 waiting for approval the card
+  // said 25, the rows it had asked for. It adds the two lists' totals.
+  it.each([
+    [0, 132, "132"],
+    [30, 132, "162"],
+  ])(
+    "counts every active or waiting session past its rows (%i active, %i waiting)",
+    async (active, waiting, shown) => {
+      authState.role = "operator";
+      const session = (id: string, status: string) => ({
+        id,
+        incident_id: null,
+        workflow_profile_id: null,
+        model_config_id: null,
+        allowed_model_config_ids: [],
+        tier: 1,
+        model_provider: null,
+        model_id: null,
+        status,
+        summary: `Session ${id}`,
+        queued_at: null,
+        queue_expires_at: null,
+        queue_reason: null,
+        force_started: false,
+        capacity_warning: null,
+        started_at: "2026-07-06T12:00:00Z",
+        ended_at: null,
+        tier0_max_session_seconds: null,
+      });
+      const page = (status: string, total: number) => ({
+        items: Array.from({ length: Math.min(total, 25) }, (_, n) =>
+          session(`${status}-${n}`, status),
+        ),
+        total,
+      });
+      apiMocks.listSessions.mockImplementation(async ({ status }) =>
+        status === "active"
+          ? page("active", active)
+          : status === "awaiting_approval"
+            ? page("awaiting_approval", waiting)
+            : EMPTY,
+      );
+
+      render(<DashboardIndex />);
+
+      await waitFor(() =>
+        expect(cardText("Active AI sessions")).toBe(`Active AI sessions${shown}`),
+      );
+      expect(apiMocks.listSessions).toHaveBeenCalledWith({ status: "active", limit: 25 });
+      expect(apiMocks.listSessions).toHaveBeenCalledWith({
+        status: "awaiting_approval",
+        limit: 25,
+      });
+    },
+  );
+
+  it("counts every open and critical incident, not the 200 it lists", async () => {
+    // M1-181: the counters counted among the 200 most recently updated
+    // incidents. They read the list's totals for their own filters.
+    const incident = (id: string, severity: string, status: string) => ({
+      id,
+      title: `Incident ${id}`,
+      description: "",
+      status,
+      severity,
+      service_id: null,
+      external_id: null,
+      external_source: null,
+      correlated_count: 0,
+      flapping: false,
+      created_at: "2026-07-06T12:00:00Z",
+      updated_at: "2026-07-06T12:00:00Z",
+    });
+    const newest = [
+      incident("n1", "critical", "open"),
+      incident("n2", "high", "in_progress"),
+      incident("n3", "critical", "resolved"),
+    ];
+    const criticalOpen = ["c1", "c2", "c3", "c4"].map((id) =>
+      incident(id, "critical", "open"),
+    );
+    apiMocks.listIncidents.mockImplementation(async (params) => {
+      if (params?.status && params?.severity) return { items: criticalOpen, total: 12 };
+      if (params?.status) return { items: [newest[1]], total: 250 };
+      if (params?.severity) return { items: [newest[0]], total: 37 };
+      return { items: newest, total: 260 };
+    });
+
+    render(<DashboardIndex />);
+
+    await waitFor(() => expect(cardText("Critical, open")).toBe("Critical, open12"));
+    expect(screen.getByText("Incident c4")).toBeTruthy();
+    expect(screen.getByText("Open incidents").parentElement?.textContent).toBe(
+      "Open incidents250",
+    );
+    expect(screen.getByText("Critical severity").parentElement?.textContent).toBe(
+      "Critical severity37",
+    );
+    expect(apiMocks.listIncidents).toHaveBeenCalledWith({ limit: 200 });
+    expect(apiMocks.listIncidents).toHaveBeenCalledWith({
+      status: ["open", "in_progress"],
+      severity: "critical",
+      limit: 4,
+    });
+    expect(apiMocks.listIncidents).toHaveBeenCalledWith({
+      status: ["open", "in_progress"],
+      limit: 1,
+    });
+    expect(apiMocks.listIncidents).toHaveBeenCalledWith({ severity: "critical", limit: 1 });
+  });
 });
+
+// The label and count line of an Attention Queue card.
+function cardText(label: string) {
+  return screen.getByText(label).parentElement?.parentElement?.textContent;
+}

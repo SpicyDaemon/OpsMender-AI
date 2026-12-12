@@ -652,6 +652,8 @@ class SessionResponse(BaseModel):
 
 class SessionListResponse(BaseModel):
     items: list[SessionResponse]
+    # How many sessions match the list's filters, whatever its limit and
+    # offset.
     total: int
 
 

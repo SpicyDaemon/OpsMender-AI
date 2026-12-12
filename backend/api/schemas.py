@@ -1509,13 +1509,15 @@ class IntegrationFieldResponse(BaseModel):
     read_order: list[str] = Field(
         default_factory=list,
         description=(
-            "Every name the required-credential check takes for this "
+            "Each name the required-credential check takes alone for this "
             "credential, in the order the kind's adapter reads them, this "
             "field's own name included; empty when only that name counts. "
-            "The first of these given a non-empty value is the one judged, "
-            "so it must hold the credential: a value of only spaces does "
-            "not, and request headers in another credential's place must "
-            "carry one. Names taken only together are not listed."
+            "Names taken only together are not listed. The first of these "
+            "given a non-empty value is the one judged, so it must hold the "
+            "credential: a value of only spaces does not, and request "
+            "headers in another credential's place must carry one. A GitHub "
+            "App's cached installation token alone is accepted, but it "
+            "expires within the hour and is not renewed."
         ),
     )
 

@@ -1177,10 +1177,10 @@ def _readable(
 
 
 def credential_read_order(kind: str, auth_type: str, name: str) -> tuple[str, ...]:
-    """The names the required-credential check takes for the credential
-    ``name``, in the adapter's order, the listed one included, read from
-    the table the check uses so the kinds API and the check agree
-    (M1-227). Empty when only the listed name counts. A set of names
+    """The names the required-credential check takes alone for the
+    credential ``name``, in the adapter's order, the listed one included,
+    read from the table the check uses so the kinds API and the check
+    agree (M1-227). Empty when only the listed name counts. A set of names
     taken only together ends the list, as it ends the check: no one name
     stands for it."""
     names: list[str] = []

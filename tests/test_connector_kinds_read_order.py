@@ -178,14 +178,16 @@ async def test_each_credential_field_lists_its_read_order(client, auth_headers):
         ("gitlab", "oauth", "access_token"): ["token", "access_token"],
         ("azure_devops", "pat", "token"): ["access_token", "token"],
         ("jenkins", "basic", "password"): ["api_token", "token", "password"],
+        ("jenkins", "pat", "api_token"): ["api_token", "token", "password"],
         ("argocd", "pat", "token"): ["access_token", "token", "api_key"],
+        ("asana", "oauth", "access_token"): ["access_token", "token", "pat"],
         ("jira", "basic", "username"): ["username", "email"],
         ("google_docs", "custom", "client_email"): [
             "client_email",
             "service_account_email",
         ],
         # A cached installation token alone stands for each of the app's
-        # keys.
+        # keys in the check, though it expires within the hour.
         ("github", "app", "app_id"): ["installation_token", "app_id"],
         ("github", "app", "installation_id"): ["installation_token", "installation_id"],
         ("github", "app", "private_key"): ["installation_token", "private_key"],
@@ -195,6 +197,7 @@ async def test_each_credential_field_lists_its_read_order(client, auth_headers):
         # The username and password pair, taken only together, is not listed.
         ("ansible", "pat", "token"): ["access_token", "token"],
         ("ansible", "basic", "username"): ["access_token", "token", "username"],
+        ("ansible", "basic", "password"): ["access_token", "token", "password"],
         # Custom HTTP's request headers do not stand for a token (M1-213).
         ("custom", "pat", "token"): ["token", "access_token"],
         ("custom", "pat", "headers"): [],
@@ -219,10 +222,11 @@ async def test_each_credential_field_lists_its_read_order(client, auth_headers):
 async def test_the_answer_says_what_the_check_accepts(client, auth_headers, kind):
     """For every sign-in method and required credential of the kind, the
     real check behind ``POST /integrations`` accepts exactly what the kinds
-    API lists: each listed name alone in the credential's place; of the
-    listed name and another both set, the one listed first, so a blank one
-    first is refused; no listed name set without a credential; no name the
-    list leaves out."""
+    API lists: each listed name alone in the credential's place; of any two
+    listed names both set, the one listed first, so a blank one first is
+    refused; no other listed name set without a credential; no name the
+    list leaves out. The table itself is checked against the adapters by
+    tests/test_connector_credential_alternatives.py."""
     item = (await _kinds(client, auth_headers))[kind]
     for auth_type, fields in item["credential_fields"].items():
         required = [field["name"] for field in fields if field["required"]]
@@ -242,16 +246,17 @@ async def test_the_answer_says_what_the_check_accepts(client, auth_headers, kind
 
             for option in order:
                 assert await accepted({option: _value(option)}), option
-                if option == name:
-                    continue
-                # Set without a credential, the name is refused.
-                assert not await accepted({option: _blank(option)}), option
-                # Of two names set, the first listed is the one judged.
-                first = order.index(option) < order.index(name)
-                both = {name: _blank(name), option: _value(option)}
-                assert await accepted(both) is first, both
-                both = {name: _value(name), option: _blank(option)}
-                assert await accepted(both) is not first, both
+                if option != name:
+                    # Set without a credential, the name is refused.
+                    assert not await accepted({option: _blank(option)}), option
+            # Of two listed names both set, the one listed first is judged,
+            # two other names included.
+            for index, first in enumerate(order):
+                for later in order[index + 1 :]:
+                    both = {first: _blank(first), later: _value(later)}
+                    assert not await accepted(both), both
+                    both = {first: _value(first), later: _blank(later)}
+                    assert await accepted(both), both
             for unlisted in _UNIVERSE:
                 if unlisted not in order:
                     assert not await accepted({unlisted: _value(unlisted)}), unlisted

@@ -110,20 +110,25 @@ infrastructure connectors at **Admin → Integrations**.
   Ansible username and password under the token method. Of the names
   set, the one the adapter reads first is the one it uses, so that one
   must hold a credential: GitLab reads its token first, so a token of
-  only spaces is refused even with an `access_token` beside it. The kinds
-  API (`GET /integrations/kinds`, for an admin) lists these names: each
-  credential field carries `read_order`, every name that counts for it in
-  the order the adapter reads them, its own name included, or an empty
-  list when only its own name counts (`["token", "access_token"]` for
-  GitLab's token, `["access_token", "token"]` for Azure DevOps'). Request
-  headers listed in a token's place must carry a credential, and
+  only spaces is refused even with an `access_token` beside it. A GitHub
+  App's cached installation token alone is accepted, but it expires
+  within the hour and is not renewed. The kinds API
+  (`GET /integrations/kinds`, for an admin) lists these names: each
+  credential field carries `read_order`, each name that counts alone for
+  it in the order the adapter reads them, its own name included, or an
+  empty list when only its own name counts (`["token", "access_token"]`
+  for GitLab's token, `["access_token", "token"]` for Azure DevOps').
+  Request headers listed in a token's place must carry a credential, and
   Ansible's username and password, taken only together, are not listed.
   The same names count when a move to another address, or a change of
   kind or sign-in method, asks for the credentials again. The form asks
-  for the listed names, and the message names them; editing a connector
-  that keeps a credential under another listed name does not ask for it
-  again. A connector saved without one can still be renamed, enabled or
-  disabled.
+  for the names its fields show, and the message names them. While the
+  kind, sign-in method and address stay the same, editing a connector
+  that keeps a required credential under another name in that field's
+  `read_order` does not ask for it again, unless the form shows that
+  name as a field of its own: a GitHub App kept with only an
+  installation token is still asked for its keys. A connector saved
+  without one can still be renamed, enabled or disabled.
 - **Test** runs the adapter's cheap connection probe and records healthy/error
   status, timestamp, and the last error. The probe is a read that needs the
   credential, and it passes only on the provider's own JSON answer: a

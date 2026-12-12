@@ -835,9 +835,11 @@ export interface IntegrationField {
   options: Array<{ value: string; label: string }>;
   default: unknown;
   /**
-   * Every name the adapter reads for this required credential, in its
-   * order, this field's own name included; empty when only that name
-   * counts. Absent from a server older than this field.
+   * Each name the server's required-credential check takes alone for this
+   * credential, in the order its adapter reads them, this field's own name
+   * included; empty when only that name counts. Names taken only together
+   * (Ansible's username and password) are not in it. Absent from a server
+   * older than this field.
    */
   read_order?: string[];
 }

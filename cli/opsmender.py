@@ -1365,6 +1365,8 @@ async def _run_approvals(cfg: Config, args: argparse.Namespace) -> int:
                 print(f"{expired_message(ended)}: {request_id}", file=sys.stderr)
                 return 1
             if not updated:
+                # Read again what won the race, not the status read above.
+                db.expire(request)
                 request = await ApprovalRequestRepo.get_by_id(db, org_id, request_id)
                 if request is None:
                     print(f"Approval request not found: {request_id}", file=sys.stderr)

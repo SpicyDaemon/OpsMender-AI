@@ -269,6 +269,28 @@ async def test_the_approvals_route_still_moves_a_waiting_session(
     assert ended_at is not None and ended_at >= before - timedelta(seconds=1)
 
 
+async def test_a_stopped_session_does_not_block_another_session_s_answer(
+    client: AsyncClient, app, auth_headers
+):
+    # The answer's check is on the request's own session: a stopped session
+    # with its own pending request elsewhere changes nothing for this one.
+    factory = app.state.session_factory
+    stopped_id, stopped_request_id = await _session_with_request(
+        factory, TEST_ORG_ID, status="stopped"
+    )
+    session_id, request_id = await _session_with_request(
+        factory, TEST_ORG_ID, status="awaiting_approval"
+    )
+
+    resp = await client.post(f"/approvals/{request_id}/approve", headers=auth_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "approved"
+    assert await _row(factory, TEST_ORG_ID, session_id) == ("active", None)
+    assert await _request_status(factory, TEST_ORG_ID, stopped_request_id) == "pending"
+    assert await _row(factory, TEST_ORG_ID, stopped_id) == ("stopped", ENDED_AT)
+
+
 async def test_the_approvals_route_leaves_a_running_session_running(
     client: AsyncClient, app, auth_headers
 ):
@@ -637,6 +659,40 @@ async def test_a_late_opsmender_answer_the_run_beat_keeps_its_wait(
         None,
     )
     assert await _request_status(cli.factory, CLI_ORG_ID, new_ids[0]) == "pending"
+
+
+@pytest.mark.parametrize("answered", ["rejected", "expired"])
+async def test_an_opsmender_answer_that_lost_the_race_names_what_won(
+    cli, capsys, monkeypatch, answered
+):
+    # The command read the request pending; before its answer another
+    # operator rejected it, or the run expired it. The command says which,
+    # not the status it read.
+    session_id, request_id = await _session_with_request(
+        cli.factory, CLI_ORG_ID, status="awaiting_approval"
+    )
+
+    async def someone_else_answers():
+        async with cli.factory() as db:
+            await ApprovalRequestRepo.resolve(
+                db, CLI_ORG_ID, request_id, status=answered
+            )
+            await db.commit()
+
+    monkeypatch.setattr(
+        cli_module,
+        "ApprovalRequestRepo",
+        _after_first_read(ApprovalRequestRepo, someone_else_answers),
+    )
+    assert await cli.answer("approve", request_id) == 1
+
+    err = capsys.readouterr().err
+    assert f"Approval request is already {answered}: {request_id}" in err
+    assert await _request_status(cli.factory, CLI_ORG_ID, request_id) == answered
+    assert await _row(cli.factory, CLI_ORG_ID, session_id) == (
+        "awaiting_approval",
+        None,
+    )
 
 
 # ---------------------------------------------------------------------------

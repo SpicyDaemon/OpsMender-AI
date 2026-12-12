@@ -1085,8 +1085,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back as active or timed out, and a completed or failed one changed its
   outcome. The three now write the session's status only while it awaits
   approval, in one conditional write, and a late answer or the sweep only
-  when its own expiry changed the request, so an old request no longer
-  times out a session that runs or waits on a newer request. An answer is
+  when its own expiry changed the request, so a session that runs is no
+  longer timed out by an old request, nor one that waits on a newer
+  request by an old one the run had already expired. An answer is
   recorded only if its session was not stopped or cancelled when the
   answer is written (one conditional write on the request). Otherwise the
   request expires with the reason as its note, the answer is refused with
@@ -1099,7 +1100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status and end time. `opsmender approvals approve|reject` now refuses a
   request that is no longer pending also past its expiry ("Approval
   request is already approved"), where it reported it expired and timed
-  out its session, a waiting one included.
+  out its session, a waiting one included; when another answer or an
+  expiry lands just before its own, it names that status, where it named
+  its own decision.
 
 ### Security
 

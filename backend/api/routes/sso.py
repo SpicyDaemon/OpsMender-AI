@@ -37,8 +37,15 @@ from backend.auth.oidc import (
     exchange_code,
 )
 from backend.auth.secrets import StoredSecretUnreadable, open_stored_secret
-from backend.db.models import Organization
-from backend.db.repos import OrganizationRepo, OrgSSOConfigRepo, UserRepo
+from backend.db.models import Organization, User
+from backend.db.repos import (
+    AuditEntryRepo,
+    OrganizationRepo,
+    OrgSSOConfigRepo,
+    UserMFARepo,
+    UserRepo,
+)
+from backend.notifications import CATEGORY_ACCOUNT, emit_notification
 
 router = APIRouter(prefix="/auth/sso", tags=["sso"])
 
@@ -46,6 +53,73 @@ router = APIRouter(prefix="/auth/sso", tags=["sso"])
 _STATE_TTL_SECONDS = 300  # 5 minutes
 
 SSO_UNAVAILABLE = "Single sign-on is not available. Contact an administrator."
+MFA_ACCOUNT_NOT_LINKED = (
+    "This account is protected by MFA, so single sign-on can't link it. "
+    "Sign in with your password and turn MFA off under Profile & Settings, "
+    "or ask an admin to reset your MFA from People, then use single sign-on "
+    "again."
+)
+
+
+def is_sso_source(auth_source: str | None) -> bool:
+    """Whether an account signs in through single sign-on. With one
+    workspace per install, any OIDC or SAML source is this workspace's, also
+    under the other protocol or a workspace slug since renamed."""
+    return (auth_source or "").startswith(("oidc:", "saml:"))
+
+
+async def link_existing_account(
+    db: AsyncSession, user: User, org: Organization, auth_source: str
+) -> User:
+    """Have an account found by its email, one that does not sign in through
+    single sign-on yet, sign in through this workspace's OIDC or SAML
+    provider from now on (``auth_source``); both callbacks call this.
+
+    An account with MFA is refused before anything about it changes: whoever
+    can change the provider's settings could otherwise sign in as it without
+    its second factor. Its owner turns MFA off first, or an admin resets it
+    from People, which is audited and told to them. Any other link writes
+    one Activity entry, with the account's earlier and new sign-in method,
+    in the transaction that makes it, and the owner is told in their Inbox
+    unless they muted Account.
+    """
+    # Locked until the link commits: a confirm of the user's setup either
+    # commits first, and is seen here, or waits for the link.
+    mfa = await UserMFARepo.get(db, user.id, for_update=True)
+    if mfa is not None and mfa.enabled_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=MFA_ACCOUNT_NOT_LINKED
+        )
+    if mfa is not None:
+        # A setup never confirmed: confirmed later, it would show MFA on for
+        # an account no sign-in asks it of.
+        await UserMFARepo.delete_pending(db, user.id)
+    before = user.auth_source
+    user = await UserRepo.update_fields(db, user.id, auth_source=auth_source) or user
+    await AuditEntryRepo.create(
+        db,
+        org.id,
+        session_id=None,
+        tier=0,
+        entry_type="sso_account_linked",
+        tool_name="sso_account_linked",
+        tool_parameters={"user_id": str(user.id)},
+        result={"auth_source_before": before, "auth_source_after": auth_source},
+    )
+    await emit_notification(
+        db,
+        org.id,
+        user.id,
+        event_type="account.sso_linked",
+        category=CATEGORY_ACCOUNT,
+        title="Your account was linked to single sign-on",
+        body=(
+            f"Single sign-on ({auth_source.split(':')[0].upper()}) signed you "
+            f"in on {datetime.now(timezone.utc):%Y-%m-%d at %H:%M} UTC and "
+            "linked your account to it. If that wasn't you, tell an admin."
+        ),
+    )
+    return user
 
 
 def _build_redirect_uri(request: Request, slug: str) -> str:
@@ -216,6 +290,8 @@ async def _sso_callback(slug: str, request: Request, db: AsyncSession):
             role=sso.default_role,
             primary_org_id=org.id,
         )
+    elif not is_sso_source(user.auth_source):
+        user = await link_existing_account(db, user, org, auth_source)
     elif user.auth_source != auth_source:
         user = (
             await UserRepo.update_fields(db, user.id, auth_source=auth_source) or user

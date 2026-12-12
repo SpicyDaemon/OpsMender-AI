@@ -6,6 +6,10 @@ defaults (the bootstrap's and the seed's), and GET /sessions/{id} answered
 500. The readers now take an enabled default first, then the earliest
 created, then the lowest id; the doctor names the workspace, and the
 writers (the model config repo and the demo seed) leave one default.
+
+Since M1-220 an index refuses a second default. The readers and the doctor
+stay the defence for a database without it: the tests that write two
+defaults drop the index first to stand for one.
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend import doctor
@@ -71,7 +75,13 @@ def _config(
     )
 
 
+async def _without_the_index(db) -> None:
+    """The database as one the M1-220 migration has not run on."""
+    await db.execute(text("DROP INDEX uq_model_config_default"))
+
+
 async def _two_defaults(db, org_id: uuid.UUID) -> tuple[ModelConfig, ModelConfig]:
+    await _without_the_index(db)
     # The later row's name and id sort first and it is inserted first, so a
     # choice by name, by id or by insertion order would differ.
     first = _config(org_id, "zz-bootstrap", created_at=EARLIER, id=_id(0xFF))
@@ -133,6 +143,7 @@ async def test_starting_a_session_picks_the_earliest_default(factory):
 async def test_the_same_creation_time_is_settled_by_id(factory):
     async with factory() as db:
         org = await OrganizationRepo.create(db, name="Main", slug="main")
+        await _without_the_index(db)
         # The lowest id is inserted last and its name sorts last, so neither
         # insertion order nor the (org_id, name) index can pick it.
         db.add_all(
@@ -157,6 +168,7 @@ async def test_an_enabled_default_wins_over_a_disabled_one(factory, disabled_fir
         late = _config(
             org.id, "late", created_at=LATER, id=_id(2), is_active=disabled_first
         )
+        await _without_the_index(db)
         db.add_all([late, early])
         await db.commit()
         enabled = late if disabled_first else early

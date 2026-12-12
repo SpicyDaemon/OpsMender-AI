@@ -19,16 +19,22 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend.audit.logger import AuditEntry, AuditLogger
 from backend.approvals import ApprovalNotAsked, ApprovalService
-from backend.approvals.service import session_end_reason
+from backend.approvals.decisions import expired_message
+from backend.approvals.service import (
+    answer_approval,
+    session_end_reason,
+    set_waiting_session_status,
+)
 from backend.config_loader import Config, mask_url, masked_settings, using_env_file
 from backend.db.engine import get_engine, get_session_factory, resolve_database_url
 from backend.db.models import Organization
 from backend.db.models import Session as SessionRow
 from backend.db.repos import (
+    DEFAULT_CHANGED_MEANWHILE,
     ApprovalRequestRepo,
     MCPServerRepo,
     ModelConfigRepo,
@@ -1323,17 +1329,28 @@ async def _run_approvals(cfg: Config, args: argparse.Namespace) -> int:
             if request is None:
                 print(f"Approval request not found: {request_id}", file=sys.stderr)
                 return 1
-            if datetime.now(timezone.utc) >= _as_utc(request.expires_at):
-                await ApprovalRequestRepo.resolve(
+            # As decide() does: a request no longer pending is refused, even
+            # past its expiry, and one whose session a person stopped or
+            # cancelled expires unanswered. The session's status is written
+            # only while it awaits approval (M1-135).
+            if request.status != "pending":
+                print(
+                    f"Approval request is already {request.status}: {request_id}",
+                    file=sys.stderr,
+                )
+                return 1
+            now = datetime.now(timezone.utc)
+            if now >= _as_utc(request.expires_at):
+                if await ApprovalRequestRepo.resolve(
                     db, org_id, request_id, status="expired"
-                )
-                await SessionRepo.set_status(
-                    db,
-                    org_id,
-                    request.session_id,
-                    status="timed_out",
-                    ended_at=datetime.now(timezone.utc),
-                )
+                ):
+                    await set_waiting_session_status(
+                        db,
+                        org_id,
+                        request.session_id,
+                        status="timed_out",
+                        ended_at=now,
+                    )
                 await db.commit()
                 print(
                     f"Approval request expired before it could be resolved: {request_id}",
@@ -1341,14 +1358,16 @@ async def _run_approvals(cfg: Config, args: argparse.Namespace) -> int:
                 )
                 return 1
 
-            updated = await ApprovalRequestRepo.resolve(
-                db,
-                org_id,
-                request_id,
-                status=decision,
-                resolved_by=resolved_by,
+            updated, ended = await answer_approval(
+                db, org_id, request, status=decision, resolved_by=resolved_by
             )
+            if ended is not None:
+                await db.commit()
+                print(f"{expired_message(ended)}: {request_id}", file=sys.stderr)
+                return 1
             if not updated:
+                # Read again what won the race, not the status read above.
+                db.expire(request)
                 request = await ApprovalRequestRepo.get_by_id(db, org_id, request_id)
                 if request is None:
                     print(f"Approval request not found: {request_id}", file=sys.stderr)
@@ -1364,18 +1383,9 @@ async def _run_approvals(cfg: Config, args: argparse.Namespace) -> int:
                 print(f"Approval request not found: {request_id}", file=sys.stderr)
                 return 1
 
-            if request.status == "expired":
-                await SessionRepo.set_status(
-                    db,
-                    org_id,
-                    request.session_id,
-                    status="timed_out",
-                    ended_at=datetime.now(timezone.utc),
-                )
-            else:
-                await SessionRepo.set_status(
-                    db, org_id, request.session_id, status="active"
-                )
+            await set_waiting_session_status(
+                db, org_id, request.session_id, status="active"
+            )
             await db.commit()
             await db.refresh(request)
 
@@ -1514,6 +1524,12 @@ async def _run_config_model(cfg: Config, args: argparse.Namespace) -> int:
         saved, warnings = await _persist_model_config(cfg, args)
     except ValueError as exc:
         print(f"Model config validation failed: {exc}", file=sys.stderr)
+        return 1
+    except IntegrityError:
+        # The one-default index refused the choice (M1-220); nothing was saved.
+        print(
+            f"Model config command failed: {DEFAULT_CHANGED_MEANWHILE}", file=sys.stderr
+        )
         return 1
     except (OSError, SQLAlchemyError, RuntimeError) as exc:
         print(

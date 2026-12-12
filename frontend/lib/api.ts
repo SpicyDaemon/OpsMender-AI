@@ -1386,6 +1386,15 @@ export async function setTemporaryPassword(
   return api.post(`/auth/users/${userId}/set-temporary-password`, {});
 }
 
+export async function resetUserMfa(
+  userId: string,
+): Promise<import("./types").UserResponse> {
+  return api.post<import("./types").UserResponse>(
+    `/auth/users/${userId}/reset-mfa`,
+    {},
+  );
+}
+
 export async function consumePasswordReset(
   token: string,
   password: string,

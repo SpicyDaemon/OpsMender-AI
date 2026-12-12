@@ -173,6 +173,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image, as the Advanced Auth Guide now says for every server. None of
   the steps has been tried on a live platform. The Helm chart and the
   recipes themselves are unchanged.
+- An admin can reset a user's MFA, for someone who lost their
+  authenticator, or whose MFA secret the server's key can no longer read,
+  with too few recovery codes to turn MFA off themselves. A person's
+  People page shows **Reset MFA** while their MFA is on, and asks first,
+  naming them (`POST /auth/users/{id}/reset-mfa`). The reset clears the
+  stored secret, readable or not, and every recovery code, so their
+  password alone signs them in and they can set MFA up again; where MFA
+  is required they are asked to at their next sign-in. It does not sign
+  them out or revoke their API tokens. They are told in their Inbox, under
+  Account, who reset it and when. One `mfa_reset` audit entry names the
+  admin and the user by id and records whether MFA was on, whether the
+  secret could be read and how many unused recovery codes were removed,
+  never a secret or a code. Only a signed-in admin can reset: an API
+  token of any role is refused (HTTP 403), since a reset and a temporary
+  password together sign anyone in without their second factor. Only for
+  someone in their workspace, and not their own MFA (HTTP 400); someone
+  without MFA gets HTTP 409 and nothing changes. `GET /auth/users/{id}`
+  now says whether MFA is on when an admin asks.
 
 ### Changed
 
@@ -287,6 +305,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported as an error, and the other servers are applied; a value the
   file sets replaces it, and the log and `mcp reload` say so (a dry run
   says it would be).
+- A save of an MCP server from the MCP Servers page now keeps its stored
+  bearer token. The page has no token field, and every save from it sent
+  `clear_token`, so saving any change there removed, without a word, a
+  token set through the API or by an `Authorization: Bearer` header in
+  the mcp.json file (applied at a server start with
+  `OPSMENDER_MCP_JSON_SYNC` on or by `opsmender mcp reload --apply`; the
+  page's **Import from JSON** does not read headers). A save now sends no
+  token and the server keeps the stored one, so after a URL change it is
+  sent to the new address, as an API save always did. The edit dialog
+  says when a token is stored and offers **Remove the stored token**,
+  which removes it after a confirmation (the API's `clear_token`).
+
+  Breaking: a page save of a server whose stored token the server's key
+  cannot read is now refused (HTTP 400), as the API refuses it, where it
+  removed the token; remove it in the dialog, put back the key that saved
+  it, or set a new one through the API or the mcp.json file.
 - SSO, email and voice no longer fail with HTTP 500 or an uncaught error
   when the server's secret key cannot open their stored secret (the OIDC
   client secret, the SMTP password or the voice auth token), as after a
@@ -332,6 +366,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clears the others: the Default button on the Models page, shown on a
   config not marked default, or `POST /models/configs/{id}/set-default` for
   any config.
+- A workspace can no longer hold two model configs marked default. Two
+  changes of the default at the same moment on PostgreSQL, or a row written
+  by hand, could leave two; a partial unique index on
+  `model_configs (org_id) WHERE is_default` now refuses the second, in a
+  database the new migration `89d04b399d90` upgrades and in one built from
+  the models. The upgrade first keeps, in each workspace holding more than
+  one, the default the server already uses (the one `opsmender doctor`
+  names, so run the doctor before upgrading to see it) and clears the flag
+  on the others. It runs when the server (the `api` role of a distributed
+  deployment) starts and reads the table once; until it commits, writes to
+  the table wait, and so can AI session starts in a workspace it repaired,
+  while plain reads go on. The downgrade drops the index and marks no
+  config default again. Changes of the default in a workspace now take
+  turns: two at the same moment both succeed and the later one stays the
+  default. Choosing a default (the Models page's Default button, saving
+  the default model config, or `opsmender config model set`) is refused
+  with "The default model config was changed at the same time. Try
+  again." (409 from the API) if something that does not take turns, such
+  as SQL by hand or a server of the earlier release still running, added
+  a new config as the default at the same moment. The demo seed adds its
+  configs unmarked, then chooses its default. This change alone does not
+  need the earlier release stopped first, but while both run, a choice of
+  default on an earlier server can answer 500 when a new config is saved
+  as the default at the same moment, by this release or by another
+  earlier server, and the earlier demo seed fails on an upgraded database
+  that already has a default. A SQLite evaluation database created before
+  this release gets no index (`opsmender serve` builds SQLite from the
+  models and adds no index to an existing table); there the writers keep
+  one default as before, and the doctor still names a workspace with two.
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,
@@ -379,7 +442,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers 409 and asks to start the setup again, and the MFA settings
   panel then offers a new setup instead of the old QR code. Turning MFA
   off and enrolling again takes two unused recovery codes; a user with
-  fewer needs the old key back or a rotation. The server log names
+  fewer needs the old key back, a rotation or an admin's MFA reset
+  (under Added). The server log names
   the user, the cause and the way out (`opsmender doctor`, then
   `opsmender rotate-secrets`), never the secret.
 - A connector's health now follows its real calls, not only its **Test**. A
@@ -1077,6 +1141,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one the policy refuses keeps the policy's own reason. The plan prompt for
   such a session now says that an action it lists anyway is recorded and
   nothing runs.
+- Answering or expiring an approval no longer rewrites a session that was
+  stopped, cancelled or has finished. An answer on the Approvals page, in
+  chat or with `opsmender approvals approve|reject` set the session back
+  to active, and a late answer or the approval-hold sweep set it to timed
+  out with a new end time, whatever its status: a stopped session came
+  back as active or timed out, and a completed or failed one changed its
+  outcome. The three now write the session's status only while it awaits
+  approval, in one conditional write, and a late answer or the sweep only
+  when its own expiry changed the request, so a session that runs is no
+  longer timed out by an old request, nor one that waits on a newer
+  request by an old one the run had already expired. An answer is
+  recorded only if its session was not stopped or cancelled when the
+  answer is written (one conditional write on the request). Otherwise the
+  request expires with the reason as its note, the answer is refused with
+  it (409 "Approval request expired because the session was stopped" from
+  the API, the same words in chat, exit code 1 from the command, which
+  exited 0 before), and a run still waiting on the request ends its wait
+  as stopped. A Stop that lands after the answer is written is a Stop
+  after an approval, as before. A request on a session that completed,
+  failed or timed out is answered as before, and the session keeps its
+  status and end time. `opsmender approvals approve|reject` now refuses a
+  request that is no longer pending also past its expiry ("Approval
+  request is already approved"), where it reported it expired and timed
+  out its session, a waiting one included; when another answer or an
+  expiry lands just before its own, it names that status, where it named
+  its own decision.
 - With `OPSMENDER_MCP_JSON_SYNC` on, saving or deleting an MCP server no
   longer leaves `mcp.json` as it was while one server's stored environment
   values cannot be read with this server's secret key. The export failed

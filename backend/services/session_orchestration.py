@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.approvals.service import set_waiting_session_status
 from backend.bots.notifier import schedule_session_chat_event
 from backend.db.models import Incident, ModelConfig, Session
 from backend.db.repos import (
@@ -524,16 +525,19 @@ async def sweep_approval_holds(app) -> int:
                     continue
                 remaining = (expires_at - now).total_seconds()
                 if remaining <= 0:
-                    await ApprovalRequestRepo.resolve(
+                    # A request can outlive its session's Stop or its run's
+                    # end: the session times out only while it still awaits
+                    # approval (M1-135).
+                    if await ApprovalRequestRepo.resolve(
                         db, org.id, request.id, status="expired"
-                    )
-                    await SessionRepo.set_status(
-                        db,
-                        org.id,
-                        request.session_id,
-                        status="timed_out",
-                        ended_at=now,
-                    )
+                    ):
+                        await set_waiting_session_status(
+                            db,
+                            org.id,
+                            request.session_id,
+                            status="timed_out",
+                            ended_at=now,
+                        )
                     expired_count += 1
                     continue
                 if (

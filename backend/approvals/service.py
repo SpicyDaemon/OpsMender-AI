@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
-from sqlalchemy import update
+from sqlalchemy import exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.db.models import ApprovalRequest, Session
@@ -21,6 +21,37 @@ from backend.notifications import (
 
 # Statuses a person set by stopping or cancelling the session.
 SESSION_ENDED_BY_A_PERSON = frozenset({"stopped", "cancelled"})
+
+# The one status an answered or expired approval moves a session out of.
+# A stopped, cancelled, completed, failed or timed-out session keeps its
+# status and its end time (M1-135).
+SESSION_AWAITING_APPROVAL = "awaiting_approval"
+
+
+async def set_waiting_session_status(
+    db: AsyncSession,
+    org_id: uuid.UUID,
+    session_id: uuid.UUID,
+    *,
+    status: str,
+    ended_at: datetime | None = None,
+) -> None:
+    """Write the status an answer (``active``) or an expiry (``timed_out``
+    and its end time) gives a session, only while it still awaits approval.
+    A single conditional UPDATE, shared by the approvals route and the chat
+    bots (``decide``), ``opsmender approvals`` and the approval-hold sweep,
+    so a Stop, a cancel or the run's end that committed first is never
+    overwritten (M1-135)."""
+    values: dict[str, Any] = {"status": status}
+    if ended_at is not None:
+        values["ended_at"] = ended_at
+    await db.execute(
+        update(Session)
+        .where(Session.org_id == org_id)
+        .where(Session.id == session_id)
+        .where(Session.status == SESSION_AWAITING_APPROVAL)
+        .values(**values)
+    )
 
 
 def session_end_reason(session: Session | None, tier: int | None = None) -> str | None:
@@ -36,6 +67,65 @@ def session_end_reason(session: Session | None, tier: int | None = None) -> str 
     if tier is not None and int(session.tier) != tier:
         return f"the session was overridden to Tier {int(session.tier)}"
     return None
+
+
+async def answer_approval(
+    db: AsyncSession,
+    org_id: uuid.UUID,
+    request: ApprovalRequest,
+    *,
+    status: str,
+    resolved_by: uuid.UUID | None = None,
+    resolution_note: str | None = None,
+) -> tuple[bool, str | None]:
+    """Record an answer (approved, rejected or redirected) to a pending
+    request unless a person stopped or cancelled its session, for
+    ``decide`` and ``opsmender approvals``. One UPDATE carries both
+    conditions, so a Stop that committed before it is always seen; a Stop
+    after it is a Stop after the answer (M1-135).
+
+    ``(True, None)``: the answer was recorded. Otherwise nothing was
+    answered: ``(False, reason)`` when a person ended the session, and the
+    request is then expired with the reason as its note; ``(False, None)``
+    when the request was no longer pending."""
+    values: dict[str, Any] = {
+        "status": status,
+        "resolved_at": _utcnow(),
+        "resolved_by": resolved_by,
+    }
+    if resolution_note is not None:
+        values["resolution_note"] = resolution_note
+    ended_by_a_person = exists().where(
+        Session.id == ApprovalRequest.session_id,
+        Session.status.in_(SESSION_ENDED_BY_A_PERSON),
+    )
+    answered = await db.execute(
+        update(ApprovalRequest)
+        .where(ApprovalRequest.org_id == org_id)
+        .where(ApprovalRequest.id == request.id)
+        .where(ApprovalRequest.status == "pending")
+        .where(~ended_by_a_person)
+        .values(**values)
+    )
+    if answered.rowcount:
+        return True, None
+    session = (
+        await db.execute(
+            select(Session)
+            .where(Session.org_id == org_id, Session.id == request.session_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    ended = session_end_reason(session)
+    if ended is not None and await ApprovalRequestRepo.resolve(
+        db,
+        org_id,
+        request.id,
+        status="expired",
+        resolution_note=f"Expired because {ended}.",
+    ):
+        return False, ended
+    return False, None
 
 
 def _utcnow() -> datetime:

@@ -1334,8 +1334,8 @@ type MCPFormState = {
   is_active: boolean;
   // Remove the stored environment values this server's key cannot read.
   clearEnvVars?: boolean;
-  // Leave the stored token as it is (sends no clear_token).
-  keepToken?: boolean;
+  // Remove the stored token (sends clear_token); a save keeps it otherwise.
+  clearToken?: boolean;
 };
 
 // Minimal shlex-like split that handles the common case (whitespace
@@ -1521,15 +1521,12 @@ function buildMCPPayload(form: MCPFormState): {
     url: form.transport === "stdio" ? null : form.url.trim(),
     env_vars: env,
     ...(form.clearEnvVars ? { clear_env_vars: true } : {}),
+    // The form has no token field and sends no token, so the server keeps
+    // the stored one (and refuses the save while it cannot read it). Only
+    // an explicit removal sends clear_token.
+    ...(form.clearToken ? { clear_token: true } : {}),
     is_active: form.is_active,
-    // Bearer tokens + custom HTTP headers were removed from the new
-    // simplified form. Always clear token on save through this path;
-    // OAuth-configured rows keep their tokens via the per-row Connect
-    // action, which doesn't go through this payload.
-    clear_token: true,
   };
-  // Removing unreadable environment values leaves a readable token stored.
-  if (form.keepToken) delete payload.clear_token;
 
   return { payload };
 }
@@ -1610,9 +1607,23 @@ function MCPServerModal({
     );
     if (!confirmed) return;
     await onSubmit(
-      { ...form, envPairs: [], clearEnvVars: true, keepToken: !tokenToo },
+      { ...form, envPairs: [], clearEnvVars: true, clearToken: tokenToo },
       "save",
     );
+  }
+
+  async function removeStoredToken() {
+    const unreadable = Boolean(initialServer?.token_unreadable);
+    const confirmed = window.confirm(
+      `Remove the stored token of MCP server "${initialServer?.name}"? ` +
+        "This page cannot set it again; the API or an mcp.json entry can." +
+        (unreadable
+          ? " It cannot be read with this server's secret key, and putting " +
+            "the key back will not bring it back once it is removed."
+          : ""),
+    );
+    if (!confirmed) return;
+    await onSubmit({ ...form, clearToken: true }, "save");
   }
 
   // Templates are only offered when creating a new server. Hiding the
@@ -1735,9 +1746,10 @@ function MCPServerModal({
                 {initialServer.token_unreadable ? (
                   <p>
                     The stored token cannot be read with this server&apos;s
-                    secret key, and this page has no token field. Saving here
-                    removes it, as every save from this page does; then set it
-                    again through the API (<code>token</code> in{" "}
+                    secret key, and this page has no token field. A save is
+                    refused while it is stored, so it is not lost; remove it
+                    below to save without it, then set it again through the
+                    API (<code>token</code> in{" "}
                     <code>PUT /mcp-servers/&#123;id&#125;</code>) or an mcp.json
                     entry&apos;s <code>Authorization: Bearer</code> header.
                   </p>
@@ -1805,6 +1817,28 @@ function MCPServerModal({
               </div>
             )}
           </div>
+
+          {initialServer?.has_token ? (
+            <div>
+              <Label>Token</Label>
+              <p className="mt-1 text-xs text-fg-muted">
+                A bearer token is stored for this server, and a save keeps it.
+                This page has no token field: the API (<code>token</code> in{" "}
+                <code>PUT /mcp-servers/&#123;id&#125;</code>) or an mcp.json
+                entry&apos;s <code>Authorization: Bearer</code> header sets it.
+              </p>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="mt-2"
+                onClick={removeStoredToken}
+                disabled={saving}
+              >
+                <Trash2 size={12} /> Remove the stored token
+              </Button>
+            </div>
+          ) : null}
 
           <div>
             <label className="inline-flex items-center gap-2 text-sm text-fg-primary">

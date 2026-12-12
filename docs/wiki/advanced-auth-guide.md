@@ -241,9 +241,10 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   open. Such a server is left out of AI sessions and its **Test** says why.
   The MCP Servers page marks it (the API's `token_unreadable` and
   `env_vars_unreadable`), and `opsmender check` names it as failed.
-  Saving it asks for its token again, and for its environment values unless
-  you enter them again or remove them (**Remove the stored environment
-  values** in its edit dialog, or the API's `clear_env_vars`), so a save
+  Saving it, from the page too, asks for the values the key cannot open
+  unless you enter them again or remove them (**Remove the stored token**
+  and **Remove the stored environment values** in its edit dialog, or the
+  API's `clear_token` and `clear_env_vars`), so a save
   made for something else does not lose values that putting the old key
   back would recover. The mcp.json reconcile keeps such a value when the
   file does not set it, leaving the server unchanged and reporting it, and

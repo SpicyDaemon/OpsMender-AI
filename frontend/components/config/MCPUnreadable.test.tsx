@@ -88,7 +88,7 @@ describe("an MCP server whose stored values cannot be read", () => {
     expect(screen.queryByText(/enter (it|them) again/)).toBeNull();
     openEdit();
     expect(screen.getByText(/this page has no token field/)).toBeTruthy();
-    expect(screen.getByText(/Saving here removes it/)).toBeTruthy();
+    expect(screen.getByText(/A save is refused while it is stored/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: REMOVE })).toBeNull();
   });
 

@@ -287,6 +287,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported as an error, and the other servers are applied; a value the
   file sets replaces it, and the log and `mcp reload` say so (a dry run
   says it would be).
+- A save of an MCP server from the MCP Servers page now keeps its stored
+  bearer token. The page has no token field, and every save from it sent
+  `clear_token`, so saving any change there removed a token set through
+  the API or an mcp.json entry, without a word. A save now sends no token
+  and the server keeps the stored one. The edit dialog says when a token
+  is stored and offers **Remove the stored token**, which removes it after
+  a confirmation (the API's `clear_token`).
+
+  Breaking: a page save of a server whose stored token the server's key
+  cannot read is now refused (HTTP 400), as the API refuses it, where it
+  removed the token; remove it in the dialog, put back the key that saved
+  it, or set a new one through the API or an mcp.json entry.
 - SSO, email and voice no longer fail with HTTP 500 or an uncaught error
   when the server's secret key cannot open their stored secret (the OIDC
   client secret, the SMTP password or the voice auth token), as after a

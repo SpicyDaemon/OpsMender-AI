@@ -164,15 +164,16 @@ admin's session: an API token is refused (`403`), whatever its role.
     (`OPSMENDER_JWT_EXPIRE_MINUTES`, 7 days by default), or with an admin
     API token they made: either can make someone else an admin, who signs
     in and resets theirs;
-  - through OIDC or SAML sign-in, where it is set up for their email: it
-    finds the account by email and doesn't ask for MFA;
   - when only the key changed, by putting the old key back, or rotating
     the secrets with it.
 
   With one recovery code left they can sign in with it and do the same.
+  OIDC or SAML sign-in is no way around it: it doesn't link an account
+  with MFA ([Existing accounts](advanced-auth-guide.md#existing-accounts)).
   Without any of these there is no way back in through OpsMender: the
-  bootstrap admin variables act only on an empty database. Keep a second
-  admin account, or your recovery codes.
+  bootstrap admin variables act only on an empty database, and the CLI
+  has no command for MFA or users. Keep a second admin account, or your
+  recovery codes.
 
 ---
 

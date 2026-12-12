@@ -23,6 +23,7 @@ import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.api.deps import get_current_session_factory
@@ -465,3 +466,226 @@ def test_a_cli_default_refused_by_the_index_says_so(tmp_path, monkeypatch, capsy
     # Nothing of the refused save is kept.
     saved = read(lambda db: ModelConfigRepo.get_by_name(db, _org(0), "ollama:qwen3"))
     assert saved is None
+
+
+# ---------------------------------------------------------------------------
+# The order the writers lock in (M1-236)
+# ---------------------------------------------------------------------------
+
+LOCK_IN_ID_ORDER = "ORDER BY model_configs.id FOR NO KEY UPDATE"
+
+
+@pytest.mark.parametrize("writer", ["create", "choose", "save", "save as default"])
+async def test_a_writer_of_the_default_locks_the_configs_in_id_order_first(
+    tmp_path, writer
+):
+    """An AI session start locks a workspace's configs in id order. A writer
+    of the default locks them in that order before it reads or writes one,
+    so on PostgreSQL the two cannot deadlock (run there in
+    tests/test_default_model_config_postgres.py). SQLite renders no lock, so
+    the statements are read as PostgreSQL gets them."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'order.db').as_posix()}"
+    )
+    sent: list[str] = []
+
+    @sa.event.listens_for(engine.sync_engine, "before_execute")
+    def _record(connection, statement, *args) -> None:
+        sent.append(str(statement.compile(dialect=postgresql.dialect())))
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            db.add(Organization(id=_org(0), name="Main", slug="main"))
+            await db.flush()
+            await ModelConfigRepo.create(
+                db,
+                _org(0),
+                name="old",
+                provider="ollama",
+                model_id="m",
+                is_default=True,
+            )
+            other = await ModelConfigRepo.create(
+                db, _org(0), name="other", provider="ollama", model_id="m"
+            )
+            await db.commit()
+            sent.clear()
+
+            if writer == "create":
+                await ModelConfigRepo.create(
+                    db,
+                    _org(0),
+                    name="new",
+                    provider="ollama",
+                    model_id="m",
+                    is_default=True,
+                )
+            elif writer == "choose":
+                await ModelConfigRepo.set_default(db, _org(0), other.id)
+            elif writer == "save":
+                # PUT /config/model and the CLI: the row, then the choice.
+                await ModelConfigRepo.upsert(
+                    db, _org(0), name="other", provider="ollama", model_id="m"
+                )
+                await ModelConfigRepo.set_default(db, _org(0), other.id)
+            else:
+                await ModelConfigRepo.upsert(
+                    db,
+                    _org(0),
+                    name="other",
+                    provider="ollama",
+                    model_id="m",
+                    is_default=True,
+                )
+            await db.commit()
+
+            assert await _default_names(db, _org(0)) == [
+                "new" if writer == "create" else "other"
+            ]
+    finally:
+        await engine.dispose()
+
+    on_configs = [sql for sql in sent if "model_configs" in sql]
+    assert on_configs[0].endswith(LOCK_IN_ID_ORDER), on_configs[0]
+    assert any(sql.startswith(("UPDATE", "INSERT")) for sql in on_configs)
+
+
+class _OnPostgres:
+    """A SQLite session that answers as one on PostgreSQL does, where the
+    database locks rows."""
+
+    def __init__(self, db) -> None:
+        self.db = db
+
+    def get_bind(self):
+        return SimpleNamespace(dialect=postgresql.dialect())
+
+    async def execute(self, statement):
+        return await self.db.execute(statement)
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "sqlite"])
+async def test_the_clear_keeps_to_the_locked_configs_where_rows_are_locked(
+    tmp_path, monkeypatch, dialect
+):
+    """A choice of config 2 in a workspace whose four configs are marked
+    default (no index), where the lock got configs 1 to 3: config 4 stands
+    for one another writer committed after the lock. On PostgreSQL the
+    clear updates only the configs it locked, so it waits for no other row.
+    SQLite locks no row, so there it clears every config of the workspace
+    as it finds them when it writes (the next test shows why)."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'clear.db').as_posix()}"
+    )
+    configs = ModelConfig.__table__
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+            await connection.execute(sa.text(f"DROP INDEX {INDEX}"))
+            await connection.execute(
+                Organization.__table__.insert().values(
+                    id=_org(0), name="Main", slug="main"
+                )
+            )
+            await connection.execute(
+                configs.insert(),
+                [
+                    {
+                        "id": _id(n),
+                        "org_id": _org(0),
+                        "name": f"config-{n}",
+                        "provider": "ollama",
+                        "model_id": "m",
+                        "is_default": True,
+                    }
+                    for n in (1, 2, 3, 4)
+                ],
+            )
+
+        async def take_the_turn(db, org_id):
+            return [SimpleNamespace(id=_id(n)) for n in (1, 2, 3)]
+
+        monkeypatch.setattr(
+            ModelConfigRepo, "_take_default_turn", staticmethod(take_the_turn)
+        )
+        async with async_sessionmaker(engine)() as db:
+            session = _OnPostgres(db) if dialect == "postgresql" else db
+            await ModelConfigRepo._clear_defaults(session, _org(0), but=_id(2))
+            await db.commit()
+            left = await db.scalars(
+                sa.select(configs.c.id)
+                .where(configs.c.is_default)
+                .order_by(configs.c.id)
+            )
+            left = list(left)
+    finally:
+        await engine.dispose()
+
+    if dialect == "postgresql":
+        assert left == [_id(2), _id(4)]
+    else:
+        assert left == [_id(2)]
+
+
+@pytest.mark.parametrize("index", ["dropped", "present"])
+async def test_two_writers_on_sqlite_leave_one_default(tmp_path, index):
+    """Writer B saves a new config as the default (PUT /config/model of a
+    new name) and has not committed. Writer A chooses an existing config
+    meanwhile: it reads the workspace's configs before B commits and writes
+    after. A's clear must cover the configs as it finds them when it writes.
+    Clearing only those it read kept B's default beside A's where the index
+    is dropped (a SQLite database created before M1-220's release has
+    none), and failed A on the index where it is present."""
+    path = (tmp_path / "writers.db").as_posix()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    a_writes = asyncio.Event()
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+            if index == "dropped":
+                await connection.execute(sa.text(f"DROP INDEX {INDEX}"))
+        async with factory() as db:
+            db.add(Organization(id=_org(0), name="Main", slug="main"))
+            await db.flush()
+            await ModelConfigRepo.create(
+                db,
+                _org(0),
+                name="old",
+                provider="ollama",
+                model_id="m",
+                is_default=True,
+            )
+            chosen = await ModelConfigRepo.create(
+                db, _org(0), name="chosen", provider="ollama", model_id="m"
+            )
+            await db.commit()
+
+        async with factory() as b, factory() as a:
+            saved = await ModelConfigRepo.upsert(
+                b, _org(0), name="saved", provider="ollama", model_id="m"
+            )
+            await ModelConfigRepo.set_default(b, _org(0), saved.id)
+            a_connection = await a.connection()
+
+            @sa.event.listens_for(a_connection.sync_connection, "before_cursor_execute")
+            def _a_writes(connection, cursor, statement, *args) -> None:
+                if statement.startswith("UPDATE model_configs"):
+                    a_writes.set()
+
+            async def choose() -> None:
+                await ModelConfigRepo.set_default(a, _org(0), chosen.id)
+                await a.commit()
+
+            task = asyncio.create_task(choose())
+            # A has read the configs; its first write waits for B's.
+            await asyncio.wait_for(a_writes.wait(), 10)
+            await b.commit()
+            await asyncio.wait_for(task, 10)
+
+        async with factory() as db:
+            assert await _default_names(db, _org(0)) == ["chosen"]
+    finally:
+        await engine.dispose()

@@ -140,7 +140,7 @@ async def test_protected_result_is_persisted_and_streamed_by_role(
         for event in (start_event, end_event, {"type": "session_end", "data": {}}):
             queue.put_nowait(event)
         monkeypatch.setattr(ws, "get_channel", lambda _: queue)
-        await asyncio.wait_for(ws.session_stream(socket, session_id), timeout=2)
+        await asyncio.wait_for(ws.session_stream(socket, session_id), timeout=5)
         assert socket.sent[0] == start_event
         data = socket.sent[1]["data"]
         assert data["phase"] == "end" and data["tool_name"] == "get_pods"

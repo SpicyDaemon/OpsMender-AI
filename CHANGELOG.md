@@ -1094,11 +1094,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such a session now says that an action it lists anyway is recorded and
   nothing runs.
 - The session and notification stream tests now wait until a stream has
-  sent its first keep-alive or closed, for up to five seconds, instead of
-  judging it after a fixed pause of 0.1 to 0.2 seconds. A stream reads its
-  account from the database before it accepts, and on a slow hosted
-  runner it had not accepted yet, so a test failed with nothing wrong in
-  the product. Test code only; the streams are unchanged.
+  sent its second keep-alive (each follows a recheck of the account) or
+  closed, for up to five seconds, instead of judging it after a fixed
+  pause of 0.1 to 0.2 seconds. A stream reads its account from the
+  database before it accepts, and on a slow hosted runner it had not
+  accepted yet, so a test failed with nothing wrong in the product. A
+  stream that raises now fails its test with its own error. Test code
+  only; the streams are unchanged.
 
 ### Security
 

@@ -56,26 +56,29 @@ def _fast_recheck(monkeypatch):
 async def _open_stream(coroutine, socket, within: float = 5.0):
     """Run a stream until it is open, closes or ends, then stop it.
 
-    Open means it has sent its first keep-alive, which it does only after
-    accepting and rechecking the account. A stream reads the database
-    before it accepts, so no fixed pause is long enough on a slow runner;
-    ``within`` only bounds a stream that does none of these.
+    Open means it has sent its second keep-alive. A stream sends each one
+    only after rechecking the account, so by then it has accepted and
+    stayed open through two rechecks. A stream reads the database before
+    it accepts, so no fixed pause is long enough on a slow runner;
+    ``within`` only bounds a stream that does none of these. A stream
+    that raised fails the test with its own error.
     """
     task = asyncio.create_task(coroutine)
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + within
-        while (
-            {"type": "ping", "data": {}} not in socket.sent
-            and socket.closed_code is None
-            and not task.done()
-        ):
+        while socket.closed_code is None and not task.done():
+            pings = socket.sent.count({"type": "ping", "data": {}})
+            if pings >= 2:
+                break
             if loop.time() > deadline:
                 pytest.fail(
-                    f"the stream sent no keep-alive and did not close within "
-                    f"{within} s (accepted: {socket.accepted})"
+                    f"the stream sent {pings} of two keep-alives and did not "
+                    f"close within {within} s (accepted: {socket.accepted})"
                 )
             await asyncio.sleep(0.01)
+        if task.done() and not task.cancelled():
+            task.result()  # raises what the stream raised
         yield task
     finally:
         task.cancel()

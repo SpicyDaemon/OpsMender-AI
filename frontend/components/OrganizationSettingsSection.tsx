@@ -26,6 +26,7 @@ import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { FormAlert, Input, Label, Select, Textarea } from "@/components/ui/Input";
 import { useToast } from "@/components/ui/Toast";
+import { StoredSecretUnreadable } from "@/components/StoredSecretUnreadable";
 
 type Role = "admin" | "operator" | "viewer";
 type SsoMethod = "disabled" | "oidc" | "saml";
@@ -415,6 +416,14 @@ export function OrganizationSettingsSection({ orgId }: { orgId: string }) {
                 {sso?.is_active ? "Active" : "Not saved"}
               </Badge>
             </div>
+            {sso?.client_secret_unreadable ? (
+              <StoredSecretUnreadable>
+                The stored client secret cannot be read with this server&apos;s
+                secret key (the key changed, or another server saved it). SSO
+                sign-in fails while it is on, and a save needs the client
+                secret entered again.
+              </StoredSecretUnreadable>
+            ) : null}
             <AuthFields
               idPrefix="oidc"
               defaultRole={ssoForm.default_role}
@@ -446,7 +455,12 @@ export function OrganizationSettingsSection({ orgId }: { orgId: string }) {
               </div>
               <div>
                 <Label htmlFor="oidc-client-secret">
-                  Client secret{sso?.has_client_secret ? " (saved)" : ""}
+                  Client secret
+                  {sso?.client_secret_unreadable
+                    ? " (cannot be read: enter it again)"
+                    : sso?.has_client_secret
+                      ? " (saved)"
+                      : ""}
                 </Label>
                 <Input
                   id="oidc-client-secret"

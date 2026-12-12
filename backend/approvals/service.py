@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
-from sqlalchemy import update
+from sqlalchemy import exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.db.models import ApprovalRequest, Session
@@ -67,6 +67,65 @@ def session_end_reason(session: Session | None, tier: int | None = None) -> str 
     if tier is not None and int(session.tier) != tier:
         return f"the session was overridden to Tier {int(session.tier)}"
     return None
+
+
+async def answer_approval(
+    db: AsyncSession,
+    org_id: uuid.UUID,
+    request: ApprovalRequest,
+    *,
+    status: str,
+    resolved_by: uuid.UUID | None = None,
+    resolution_note: str | None = None,
+) -> tuple[bool, str | None]:
+    """Record an answer (approved, rejected or redirected) to a pending
+    request unless a person stopped or cancelled its session, for
+    ``decide`` and ``opsmender approvals``. One UPDATE carries both
+    conditions, so a Stop that committed before it is always seen; a Stop
+    after it is a Stop after the answer (M1-135).
+
+    ``(True, None)``: the answer was recorded. Otherwise nothing was
+    answered: ``(False, reason)`` when a person ended the session, and the
+    request is then expired with the reason as its note; ``(False, None)``
+    when the request was no longer pending."""
+    values: dict[str, Any] = {
+        "status": status,
+        "resolved_at": _utcnow(),
+        "resolved_by": resolved_by,
+    }
+    if resolution_note is not None:
+        values["resolution_note"] = resolution_note
+    ended_by_a_person = exists().where(
+        Session.id == ApprovalRequest.session_id,
+        Session.status.in_(SESSION_ENDED_BY_A_PERSON),
+    )
+    answered = await db.execute(
+        update(ApprovalRequest)
+        .where(ApprovalRequest.org_id == org_id)
+        .where(ApprovalRequest.id == request.id)
+        .where(ApprovalRequest.status == "pending")
+        .where(~ended_by_a_person)
+        .values(**values)
+    )
+    if answered.rowcount:
+        return True, None
+    session = (
+        await db.execute(
+            select(Session)
+            .where(Session.org_id == org_id, Session.id == request.session_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    ended = session_end_reason(session)
+    if ended is not None and await ApprovalRequestRepo.resolve(
+        db,
+        org_id,
+        request.id,
+        status="expired",
+        resolution_note=f"Expired because {ended}.",
+    ):
+        return False, ended
+    return False, None
 
 
 def _utcnow() -> datetime:

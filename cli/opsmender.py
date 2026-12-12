@@ -23,7 +23,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.audit.logger import AuditEntry, AuditLogger
 from backend.approvals import ApprovalNotAsked, ApprovalService
-from backend.approvals.service import session_end_reason, set_waiting_session_status
+from backend.approvals.decisions import expired_message
+from backend.approvals.service import (
+    answer_approval,
+    session_end_reason,
+    set_waiting_session_status,
+)
 from backend.config_loader import Config, mask_url, masked_settings, using_env_file
 from backend.db.engine import get_engine, get_session_factory, resolve_database_url
 from backend.db.models import Organization
@@ -1324,20 +1329,17 @@ async def _run_approvals(cfg: Config, args: argparse.Namespace) -> int:
                 print(f"Approval request not found: {request_id}", file=sys.stderr)
                 return 1
             # As decide() does: a request no longer pending is refused, even
-            # past its expiry, and one whose session a person ended expires
-            # unanswered. The session's status is written only while it
-            # awaits approval (M1-135).
+            # past its expiry, and one whose session a person stopped or
+            # cancelled expires unanswered. The session's status is written
+            # only while it awaits approval (M1-135).
             if request.status != "pending":
                 print(
                     f"Approval request is already {request.status}: {request_id}",
                     file=sys.stderr,
                 )
                 return 1
-            session = await SessionRepo.get_by_id(db, org_id, request.session_id)
             now = datetime.now(timezone.utc)
-            if session_end_reason(session) is not None or now >= _as_utc(
-                request.expires_at
-            ):
+            if now >= _as_utc(request.expires_at):
                 if await ApprovalRequestRepo.resolve(
                     db, org_id, request_id, status="expired"
                 ):
@@ -1355,13 +1357,13 @@ async def _run_approvals(cfg: Config, args: argparse.Namespace) -> int:
                 )
                 return 1
 
-            updated = await ApprovalRequestRepo.resolve(
-                db,
-                org_id,
-                request_id,
-                status=decision,
-                resolved_by=resolved_by,
+            updated, ended = await answer_approval(
+                db, org_id, request, status=decision, resolved_by=resolved_by
             )
+            if ended is not None:
+                await db.commit()
+                print(f"{expired_message(ended)}: {request_id}", file=sys.stderr)
+                return 1
             if not updated:
                 request = await ApprovalRequestRepo.get_by_id(db, org_id, request_id)
                 if request is None:

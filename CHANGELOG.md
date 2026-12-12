@@ -1084,17 +1084,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out with a new end time, whatever its status: a stopped session came
   back as active or timed out, and a completed or failed one changed its
   outcome. The three now write the session's status only while it awaits
-  approval, in one conditional write. A request whose session a person
-  stopped or cancelled is no longer answered: it expires as the Stop
-  would have expired it, the answer is refused as too late (409 "Approval
-  request expired before it could be resolved" from the API, the same
-  words in chat, exit code 1 from the command), and a run still waiting
-  on it ends its wait as stopped. A request on a session that completed,
+  approval, in one conditional write, and a late answer or the sweep only
+  when its own expiry changed the request, so an old request no longer
+  times out a session that runs or waits on a newer request. An answer is
+  recorded only if its session was not stopped or cancelled when the
+  answer is written (one conditional write on the request). Otherwise the
+  request expires with the reason as its note, the answer is refused with
+  it (409 "Approval request expired because the session was stopped" from
+  the API, the same words in chat, exit code 1 from the command, which
+  exited 0 before), and a run still waiting on the request ends its wait
+  as stopped. A Stop that lands after the answer is written is a Stop
+  after an approval, as before. A request on a session that completed,
   failed or timed out is answered as before, and the session keeps its
   status and end time. `opsmender approvals approve|reject` now refuses a
   request that is no longer pending also past its expiry ("Approval
   request is already approved"), where it reported it expired and timed
-  out its session.
+  out its session, a waiting one included.
 
 ### Security
 

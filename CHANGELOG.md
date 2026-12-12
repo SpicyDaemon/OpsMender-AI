@@ -305,6 +305,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported as an error, and the other servers are applied; a value the
   file sets replaces it, and the log and `mcp reload` say so (a dry run
   says it would be).
+- The doctor's MCP probe now names each active MCP server whose stored
+  token or environment values this server's secret key cannot open, as
+  `opsmender check` does: a failed line naming the server and what cannot
+  be read, with the same way out, never a value, and without connecting
+  to it. It left such a server out, and said "No active MCP servers
+  configured" when no other active server could be read. Readable servers
+  are probed as before, an inactive server is still left out, and the
+  Stored credentials check still lists the row as a warning.
+
+  Breaking: `opsmender doctor` exits with 1 while an active MCP server's
+  stored values cannot be read, where it exited with 0.
 - A save of an MCP server from the MCP Servers page now keeps its stored
   bearer token. The page has no token field, and every save from it sent
   `clear_token`, so saving any change there removed, without a word, a

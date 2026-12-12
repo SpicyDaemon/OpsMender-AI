@@ -311,7 +311,11 @@ async def _probe_mcp_server(server_cfg) -> tuple[bool, str]:
 
 
 async def check_mcp_servers(factory: async_sessionmaker | None) -> list[CheckResult]:
-    """Probe every active MCP server registered in the pool."""
+    """Probe every active MCP server registered in the pool. One whose
+    stored token or environment values this server's key cannot open is
+    named as failed, as ``opsmender check`` names it, and not probed
+    (M1-222)."""
+    from backend.db.models import UnreadableMCPSecret
     from backend.mcp.pool import MCPServerPool
 
     pool = MCPServerPool(factory, env_fallback=[])
@@ -346,8 +350,10 @@ async def check_mcp_servers(factory: async_sessionmaker | None) -> list[CheckRes
                 "MCP servers", "fail", f"Pool query failed: {describe_error(exc)}"
             )
         ]
+    # Left out of the list, as a session leaves them out, but named.
+    unreadable = await pool.unreadable_servers(org_id, active_only=True)
 
-    if not servers:
+    if not servers and not unreadable:
         integrations = []
         if factory is not None:
             try:
@@ -394,6 +400,14 @@ async def check_mcp_servers(factory: async_sessionmaker | None) -> list[CheckRes
                 f"({server.transport}) {detail}",
             )
         )
+    results.extend(
+        CheckResult(
+            f"MCP: {name}",
+            "fail",
+            f"({transport}) {detail} {UnreadableMCPSecret.REMEDY}",
+        )
+        for name, transport, detail in unreadable
+    )
     return results
 
 

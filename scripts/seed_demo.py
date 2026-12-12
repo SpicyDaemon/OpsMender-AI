@@ -334,22 +334,22 @@ async def main():
                 api_key_env_var=f"{provider.upper()}_API_KEY"
                 if provider != "ollama"
                 else None,
-                is_default=default,
                 max_tokens=4096,
                 temperature=0.0,
             )
-            for name, provider, mid, default in [
-                ("Claude Sonnet (default)", "anthropic", "claude-sonnet-4-6", True),
-                ("GPT-4o", "openai", "gpt-4o", False),
-                ("Local Llama", "ollama", "llama3.2", False),
+            for name, provider, mid in [
+                ("Claude Sonnet (default)", "anthropic", "claude-sonnet-4-6"),
+                ("GPT-4o", "openai", "gpt-4o"),
+                ("Local Llama", "ollama", "llama3.2"),
             ]
         ]
         db.add_all(model_configs)
         await db.flush()
         # The demo's running and awaiting-approval sessions point at this config.
-        default_model = next(c for c in model_configs if c.is_default)
+        default_model = model_configs[0]
         # A server started before the seed made its own config the default;
-        # the seed's takes its place, so the workspace keeps one.
+        # the seed's takes its place, so the workspace keeps one. The configs
+        # are added as not default: a second default is refused (M1-220).
         await ModelConfigRepo.set_default(db, oid, default_model.id)
 
         mcp_servers = {}

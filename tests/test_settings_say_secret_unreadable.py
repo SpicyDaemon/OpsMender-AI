@@ -179,6 +179,56 @@ async def test_calling_or_sso_turned_off_still_says_the_secret_cannot_be_read(
         _nothing_secret_in(stored, read.text, saved.text, saved_sso.text)
 
 
+async def test_values_only_the_earlier_key_opens_read_as_readable(
+    app, client, auth_headers, monkeypatch, tmp_path
+):
+    """Values stored before OPSMENDER_SECRET_KEY was read from the env file
+    are under the key derived from the JWT secret, which the server still
+    reads with (M1-203). They are not flagged, and the Test and a save
+    without the secret go through, as the server can read them."""
+    from cryptography.fernet import Fernet, InvalidToken
+
+    from backend.auth.secrets import secret_keys
+
+    monkeypatch.delenv("OPSMENDER_SECRET_KEY", raising=False)
+    for kind in SETTINGS:
+        await _save(client, auth_headers, kind)
+    stored = await _stored_values(app)
+    # The env file the app fixture loads gains the key, as on an upgrade.
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        env_file.read_text() + "OPSMENDER_SECRET_KEY=fake-settings-file-key\n"
+    )
+    keys = secret_keys()
+    assert keys.earlier is not None
+    for value in stored:  # only the earlier key opens them
+        with pytest.raises(InvalidToken):
+            Fernet(keys.key).decrypt(value.encode("ascii"))
+        Fernet(keys.earlier).decrypt(value.encode("ascii"))
+
+    for kind, flag in FLAGS.items():
+        assert (await _read(client, auth_headers, kind)).json()[flag] is False, kind
+
+    class SentChannel:
+        async def send(self, **kwargs):
+            from backend.paging.dispatch import DeliveryAttempt
+
+            return DeliveryAttempt("email", "sent")
+
+    monkeypatch.setattr(
+        "backend.api.routes.organizations.build_email_channel",
+        lambda settings: SentChannel(),
+    )
+    test = await client.post(
+        f"{EMAIL_PATH}/test", json={"recipient": "a@example.test"}, headers=auth_headers
+    )
+    assert test.json() == {"success": True, "detail": "Test email sent."}
+    for kind, (_, flag, saved, field, _) in SETTINGS.items():
+        kept = {k: v for k, v in saved.items() if k != field}
+        assert (await _save(client, auth_headers, kind, kept)).json()[flag] is False
+    assert await _stored_values(app) == stored
+
+
 async def test_a_corrupt_stored_secret_reads_as_unreadable(
     app, client, auth_headers, key_a
 ):

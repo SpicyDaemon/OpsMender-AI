@@ -40,6 +40,21 @@ log = logging.getLogger(__name__)
 
 INTERRUPTED_SUMMARY = "Stopped: the app restarted while this session was running."
 
+# The incident timeline note for each status a restart stops a session in.
+INTERRUPTED_NOTES = {
+    "active": (
+        "The app restarted while an AI session was working on this "
+        "incident, so the session was stopped. Nothing it was doing "
+        "was retried."
+    ),
+    "awaiting_approval": (
+        "The app restarted while an AI session on this incident was "
+        "waiting for an approval, so the session was stopped and its "
+        "approval request can no longer be answered. The action it asked "
+        "for was not run."
+    ),
+}
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -579,25 +594,38 @@ async def sweep_approval_holds(app) -> int:
 
 
 async def release_interrupted_sessions(factory) -> int:
-    """Stop the sessions a stopped process left ``active``.
+    """Stop the sessions a stopped process left ``active`` or
+    ``awaiting_approval``.
 
     Monolith startup only, before any scheduler runs. A monolith runs every
-    AI session in its one process, so at startup no ``active`` session is
-    still running: each one is an orphan that keeps a slot against its
-    model's concurrency cap. It is stopped with ``ended_at`` and a summary,
-    its pending approvals expire, and its incident gets a timeline note.
-    Nothing it was doing is retried. Queued and approval-held sessions stay
-    as they are; the queue drain and the approval hold sweep handle them.
-    Returns how many sessions were stopped.
+    AI session in its one process, so at startup none of them is still
+    running. A run that waited for an approval died with the process too,
+    and nothing resumes it once the request is answered (M1-239). Each one
+    is an orphan that keeps a slot against its model's concurrency cap. It
+    is stopped with ``ended_at`` and a summary, its pending approvals
+    expire, so they can no longer be answered, and its incident gets a
+    timeline note. Nothing it was doing is retried. Queued sessions stay as
+    they are; the queue drain handles them. Returns how many sessions were
+    stopped.
     """
     now = _utcnow()
     async with factory() as db:
         orphans = (
-            (await db.execute(select(Session).where(Session.status == "active")))
+            (
+                await db.execute(
+                    select(Session).where(Session.status.in_(tuple(INTERRUPTED_NOTES)))
+                )
+            )
             .scalars()
             .all()
         )
+        waiting = 0
         for session in orphans:
+            # Read before the status is written: the update below can
+            # refresh this object.
+            note = INTERRUPTED_NOTES[session.status]
+            if session.status == "awaiting_approval":
+                waiting += 1
             for request in await ApprovalRequestRepo.list_pending(
                 db, session.org_id, session_id=session.id
             ):
@@ -613,18 +641,16 @@ async def release_interrupted_sessions(factory) -> int:
                 ended_at=now,
             )
             await record_lifecycle_comment(
-                db,
-                session.org_id,
-                incident_id=session.incident_id,
-                body=(
-                    "The app restarted while an AI session was working on this "
-                    "incident, so the session was stopped. Nothing it was doing "
-                    "was retried."
-                ),
+                db, session.org_id, incident_id=session.incident_id, body=note
             )
         await db.commit()
     if orphans:
-        log.warning("session.startup_release stopped=%s", len(orphans))
+        log.warning(
+            "session.startup_release stopped=%s active=%s awaiting_approval=%s",
+            len(orphans),
+            len(orphans) - waiting,
+            waiting,
+        )
     return len(orphans)
 
 

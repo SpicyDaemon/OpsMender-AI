@@ -174,10 +174,11 @@ async def _lifespan(app: FastAPI):
 
     if deployment.mode == "monolith":
         # A monolith runs every AI session in this one process, so sessions
-        # still marked active were cut off when the last process stopped and
-        # keep holding their model slots. Release them before the queue drain
-        # starts. In distributed mode sessions run on workers that may still
-        # be up, so nothing is released here.
+        # still marked active or waiting for an approval were cut off when
+        # the last process stopped and keep holding their model slots.
+        # Release them before the queue drain starts. In distributed mode
+        # sessions run on workers that may still be up, so nothing is
+        # released here.
         try:
             from backend.services.session_orchestration import (
                 release_interrupted_sessions,

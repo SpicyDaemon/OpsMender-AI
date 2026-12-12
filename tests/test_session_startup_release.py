@@ -1,12 +1,18 @@
-"""Startup stops AI sessions a stopped process left running (EC-D05)."""
+"""Startup stops AI sessions a stopped process left running or waiting for
+an approval (EC-D05, M1-239)."""
+
+# The app, client and auth fixtures come from the API tests.
+# ruff: noqa: F811
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -20,12 +26,40 @@ from backend.db.models import (
     Service,
     Session,
 )
+from backend.db.repos import ApprovalRequestRepo, SessionRepo
 from backend.services.session_orchestration import (
     admit_session,
     drain_session_queue,
 )
+from tests.test_api import TEST_ORG_ID, app, auth_headers, client  # noqa: F401
 
 ORG_ID = uuid.UUID("10000000-0000-0000-0000-000000000023")
+
+# The incident timeline note for each kind of session the restart stopped.
+RUNNING_NOTE = (
+    "The app restarted while an AI session was working on this incident, "
+    "so the session was stopped. Nothing it was doing was retried."
+)
+APPROVAL_NOTE = (
+    "The app restarted while an AI session on this incident was waiting for "
+    "an approval, so the session was stopped and its approval request can no "
+    "longer be answered. The action it asked for was not run."
+)
+
+
+async def _notes(db, incident_id) -> list[str]:
+    return list(
+        (
+            await db.execute(
+                select(IncidentComment.body).where(
+                    IncidentComment.incident_id == incident_id,
+                    IncidentComment.source == "lifecycle",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
 
 
 @pytest.fixture
@@ -159,34 +193,21 @@ async def test_startup_stops_an_orphan_and_frees_its_slot(factory, monkeypatch):
     # Before the release the orphan blocks the queue.
     assert await drain_session_queue(app, org_id=ORG_ID) == 0
 
-    assert await release_interrupted_sessions(factory) == 1
+    # The running session and the one waiting for an approval (M1-239).
+    assert await release_interrupted_sessions(factory) == 2
     assert dispatched == []  # nothing is replayed or started
     # Running it again changes nothing and adds no second note.
     assert await release_interrupted_sessions(factory) == 0
     async with factory() as db:
-        stopped = await db.get(Session, orphan.id)
-        assert stopped.status == "stopped"
-        assert stopped.summary == INTERRUPTED_SUMMARY
-        assert stopped.ended_at is not None
-        notes = (
-            (
-                await db.execute(
-                    select(IncidentComment.body).where(
-                        IncidentComment.incident_id == cut_off.id,
-                        IncidentComment.source == "lifecycle",
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        assert notes == [
-            "The app restarted while an AI session was working on this incident, "
-            "so the session was stopped. Nothing it was doing was retried."
-        ]
-        # Approval holds and queued work are left alone.
-        assert (await db.get(Session, held.id)).status == "awaiting_approval"
-        assert (await db.get(ApprovalRequest, approval.id)).status == "pending"
+        for session_id in (orphan.id, held.id):
+            stopped = await db.get(Session, session_id)
+            assert stopped.status == "stopped"
+            assert stopped.summary == INTERRUPTED_SUMMARY
+            assert stopped.ended_at is not None
+        assert await _notes(db, cut_off.id) == [RUNNING_NOTE]
+        assert await _notes(db, approval_incident.id) == [APPROVAL_NOTE]
+        assert (await db.get(ApprovalRequest, approval.id)).status == "expired"
+        # Queued work is left alone.
         assert (await db.get(Session, queued.session.id)).status == "queued"
 
     assert await drain_session_queue(app, org_id=ORG_ID) == 1
@@ -217,6 +238,166 @@ async def test_an_orphans_pending_approval_expires_with_it(factory):
         assert (await db.get(ApprovalRequest, approval.id)).status == "expired"
 
 
+async def test_an_approval_held_session_is_stopped_and_frees_its_slot(
+    factory, monkeypatch, caplog
+):
+    """The run that waited for the answer died with the process and nothing
+    resumes it: answered, the session would be active with no run, holding
+    its slot until the next restart (M1-239)."""
+    from backend.services.session_orchestration import (
+        INTERRUPTED_SUMMARY,
+        release_interrupted_sessions,
+    )
+
+    dispatched: list[uuid.UUID] = []
+
+    async def capture_dispatch(_app, session_id):
+        dispatched.append(session_id)
+
+    monkeypatch.setattr(
+        "backend.services.session_orchestration.dispatch_session_ready",
+        capture_dispatch,
+    )
+    monkeypatch.setattr(
+        "backend.services.session_orchestration.schedule_session_chat_event",
+        lambda *args, **kwargs: None,
+    )
+    async with factory() as db:
+        model, service = await _model(db, "main")
+        held_incident = await _incident(db, service, "Waiting for approval")
+        waiting = await _incident(db, service, "Waiting for capacity")
+        held = Session(
+            org_id=ORG_ID,
+            tier=1,
+            status="awaiting_approval",
+            incident_id=held_incident.id,
+            model_config_id=model.id,
+            model_provider=model.provider,
+            model_id=model.model_id,
+        )
+        db.add(held)
+        await db.flush()
+        approval = ApprovalRequest(
+            org_id=ORG_ID,
+            session_id=held.id,
+            action={"tool": "restart_service"},
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        )
+        db.add(approval)
+        queued = await admit_session(
+            db, ORG_ID, incident=waiting, tier=0, queue_ttl_seconds=900
+        )
+        assert queued.queued
+        await db.commit()
+
+    app = _app(factory)
+    # Before the release the held session keeps the model's only slot.
+    assert await drain_session_queue(app, org_id=ORG_ID) == 0
+
+    with caplog.at_level(
+        logging.WARNING, logger="backend.services.session_orchestration"
+    ):
+        assert await release_interrupted_sessions(factory) == 1
+    assert (
+        "session.startup_release stopped=1 active=0 awaiting_approval=1" in caplog.text
+    )
+    async with factory() as db:
+        row = await db.get(Session, held.id)
+        assert (row.status, row.summary) == ("stopped", INTERRUPTED_SUMMARY)
+        assert row.ended_at is not None
+        assert (await db.get(ApprovalRequest, approval.id)).status == "expired"
+        assert await _notes(db, held_incident.id) == [APPROVAL_NOTE]
+        assert (await db.get(Session, queued.session.id)).status == "queued"
+
+    assert await drain_session_queue(app, org_id=ORG_ID) == 1
+    assert dispatched == [queued.session.id]
+
+
+async def test_the_log_line_counts_both_kinds(factory, caplog):
+    from backend.services.session_orchestration import release_interrupted_sessions
+
+    async with factory() as db:
+        db.add_all(
+            [
+                Session(org_id=ORG_ID, tier=0, status="active"),
+                Session(org_id=ORG_ID, tier=0, status="active"),
+                Session(org_id=ORG_ID, tier=1, status="awaiting_approval"),
+                Session(org_id=ORG_ID, tier=0, status="queued"),
+            ]
+        )
+        await db.commit()
+
+    with caplog.at_level(
+        logging.WARNING, logger="backend.services.session_orchestration"
+    ):
+        assert await release_interrupted_sessions(factory) == 3
+    assert (
+        "session.startup_release stopped=3 active=2 awaiting_approval=1" in caplog.text
+    )
+
+
+async def _waiting_session(factory) -> tuple[uuid.UUID, uuid.UUID]:
+    """A session waiting for an approval, with its pending request."""
+    async with factory() as db:
+        session = await SessionRepo.create(
+            db, TEST_ORG_ID, tier=1, status="awaiting_approval"
+        )
+        request = await ApprovalRequestRepo.create(
+            db,
+            TEST_ORG_ID,
+            session_id=session.id,
+            action={"tool_name": "restart_pod", "tool_parameters": {"pod": "api"}},
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
+        )
+        await db.commit()
+        return session.id, request.id
+
+
+async def test_an_answer_after_the_restart_is_refused_as_after_a_stop(
+    client: AsyncClient, app, auth_headers
+):
+    """An answer to the request is refused as one to a request a person's
+    Stop expired, and the session stays stopped (M1-135, M1-239)."""
+    from backend.services.session_orchestration import release_interrupted_sessions
+
+    factory = app.state.session_factory
+    restarted_session, restarted_request = await _waiting_session(factory)
+    stopped_session, stopped_request = await _waiting_session(factory)
+    resp = await client.post(f"/sessions/{stopped_session}/stop", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+
+    assert await release_interrupted_sessions(factory) == 1
+    async with factory() as db:
+        ended_at = (
+            await SessionRepo.get_by_id(db, TEST_ORG_ID, restarted_session)
+        ).ended_at
+
+    for action, body in (
+        ("approve", None),
+        ("reject", None),
+        ("redirect", {"guidance": "drain the node first"}),
+    ):
+        after_restart = await client.post(
+            f"/approvals/{restarted_request}/{action}", json=body, headers=auth_headers
+        )
+        after_stop = await client.post(
+            f"/approvals/{stopped_request}/{action}", json=body, headers=auth_headers
+        )
+        assert after_restart.status_code == after_stop.status_code == 409
+        assert (
+            after_restart.json()["detail"]
+            == after_stop.json()["detail"]
+            == "Approval request is already expired"
+        )
+    async with factory() as db:
+        row = await SessionRepo.get_by_id(db, TEST_ORG_ID, restarted_session)
+        assert (row.status, row.ended_at) == ("stopped", ended_at)
+        request = await ApprovalRequestRepo.get_by_id(
+            db, TEST_ORG_ID, restarted_request
+        )
+        assert (request.status, request.resolved_by) == ("expired", None)
+
+
 @pytest.mark.parametrize(
     ("mode", "role", "released"),
     [("development", None, True), ("distributed", "scheduler", False)],
@@ -237,7 +418,8 @@ async def test_only_a_monolith_startup_releases_orphans(
     async with maker() as db:
         db.add(Organization(id=ORG_ID, name="Restart", slug="restart"))
         orphan = Session(org_id=ORG_ID, tier=1, status="active")
-        db.add(orphan)
+        held = Session(org_id=ORG_ID, tier=1, status="awaiting_approval")
+        db.add_all([orphan, held])
         await db.commit()
 
     monkeypatch.setenv("OPSMENDER_DEPLOYMENT_MODE", mode)
@@ -266,4 +448,6 @@ async def test_only_a_monolith_startup_releases_orphans(
     async with maker() as db:
         row = await db.get(Session, orphan.id)
         assert row.status == ("stopped" if released else "active")
+        row = await db.get(Session, held.id)
+        assert row.status == ("stopped" if released else "awaiting_approval")
     await engine.dispose()

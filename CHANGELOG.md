@@ -1212,6 +1212,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one the policy refuses keeps the policy's own reason. The plan prompt for
   such a session now says that an action it lists anyway is recorded and
   nothing runs.
+- A restart of a single-process install now stops a session that was
+  waiting for an approval, as it stops a running one. The run that waited
+  for the answer ended with the process and nothing resumes it, but the
+  session stayed waiting: its request could still be answered, and an
+  answer moved the session to active, where nothing ran and it held its
+  model slot until the next restart; unanswered, it held the slot until
+  the request expired. At startup such a session is now marked stopped
+  with the same summary, its pending approval requests expire, its slot is
+  freed for queued sessions, and the incident timeline says it was waiting
+  for an approval that can no longer be answered and that the action was
+  not run. An answer is refused with 409 "Approval request is already
+  expired", as after a Stop. The startup log line `session.startup_release`
+  now also counts the active and the waiting sessions it stopped. Queued
+  sessions and distributed deployments are unchanged.
+
+  Breaking: such a session can no longer be overridden after the restart
+  (409 "Session is not running (status=stopped)", as for any stopped
+  session), where an Override converted it in place and started a new
+  run; start a new session instead.
 - Answering or expiring an approval no longer rewrites a session that was
   stopped, cancelled or has finished. An answer on the Approvals page, in
   chat or with `opsmender approvals approve|reject` set the session back

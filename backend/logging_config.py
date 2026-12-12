@@ -33,7 +33,7 @@ from pathlib import Path
 
 # The field masker tool output goes through; reused so a quoted JSON field is
 # masked the same way in the log.
-from backend.agent.hygiene import _REDACTED, _redact_text_fields
+from backend.agent.hygiene import _LOG_PATTERNS, _REDACTED, _redact_text_fields
 
 VALID_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -214,7 +214,7 @@ def redact_log_text(text: str) -> str:
     text = _USERINFO.sub(r"\1[masked]@", text)
     text = _URL.sub(_cut_url, text)
     text = redact_access_secrets(text)
-    text = _redact_text_fields(text)[0]
+    text = _redact_text_fields(text, _LOG_PATTERNS)[0]
     text = _HEADER_LINE.sub(rf"\1\2{_REDACTED}", text)
     text = _KEY_VALUE.sub(_mask_value, text)
     text = _BEARER.sub(rf"\1 {_REDACTED}", text)

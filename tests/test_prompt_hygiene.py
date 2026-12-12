@@ -4,6 +4,7 @@ text addresses the assistant is flagged at intake and never acted on."""
 
 from __future__ import annotations
 
+import random
 import re
 import time
 import uuid
@@ -13,6 +14,7 @@ import pytest
 from sqlalchemy import select
 
 from backend.agent.hygiene import (
+    _LOG_PATTERNS,
     UNTRUSTED_RULE,
     addressed_to_assistant,
     redact_secrets,
@@ -25,7 +27,9 @@ from backend.agent.nodes import (
     _build_summarize,
     _build_verify,
 )
+from backend.audit.tool_results import protect_tool_result
 from backend.db.models import AuditEntry, IncidentComment
+from backend.logging_config import redact_log_text
 from backend.skills.parser import SkillDefinition
 from tests.skill_policy_helpers import explicit_operation
 from tests.test_ingest import (
@@ -100,6 +104,10 @@ def test_bare_provider_tokens_and_basic_auth_are_redacted():
         ('env: ["DB_PASSWORD=fixture-pw-0019"]', "fixture-pw-0019"),
         # A bare name still reads its value past a line break, as before.
         ("password:\n  fixture-pw-0020", "fixture-pw-0020"),
+        ("DB_PASSWD=fixture-pw-0021", "fixture-pw-0021"),
+        ("DB_PASSWORD=abcdefgh", "abcdefgh"),
+        ('password="alphabravo charlie"', "alphabravo charlie"),
+        ('password="it\'s my passphrase"', "it's my passphrase"),
     ],
 )
 def test_a_secret_after_a_longer_name_is_masked(line, secret):
@@ -137,14 +145,234 @@ def test_a_secret_after_a_longer_name_is_masked(line, secret):
         "the bearer token was rejected",
         "DB_PASSWORD=[redacted secret]",
         'password="[redacted secret]"',
+        # Under 8 characters, quoted or not, as for a bare name.
+        "DB_PASSWORD=abcdefg",
+        'DB_PASSWORD="abc def"',
+        "DB_PASSWORD='abc def'",
     ],
 )
 def test_names_and_values_that_are_not_secrets_are_kept(line):
     """M1-163: a name that goes on past a secret's name (``password_policy``,
     ``DB_PASSWORD_FILE``), ``OLDPWD``, a name with no value, a longer name's
-    value on the next line and text already masked stay as written."""
+    value on the next line, a short value and text already masked stay as
+    written."""
     assert redact_secrets(line) == (line, 0)
     assert redact_value(line) == (line, 0)
+
+
+@pytest.mark.parametrize(
+    "line,masked",
+    [
+        # No closing quote on the line: the first run is masked, as before.
+        ('DB_PASSWORD="alphabravo1 charlie', 'DB_PASSWORD="[redacted secret] charlie'),
+        (
+            'DB_PASSWORD="alphabravo1 charlie\nlog line ends" here',
+            'DB_PASSWORD="[redacted secret] charlie\nlog line ends" here',
+        ),
+    ],
+)
+def test_a_quoted_value_is_masked_whole_only_to_a_quote_on_its_line(line, masked):
+    assert redact_value(line) == (masked, 1)
+
+
+@pytest.mark.parametrize(
+    "line,masked,secrets",
+    [
+        (
+            'password="abc def token="ijklmnop1234"',
+            'password="abc def token="[redacted secret]"',
+            ["ijklmnop1234"],
+        ),
+        (
+            'password="abcdefgh x token="ijklmnop1234"',
+            'password="[redacted secret] x token="[redacted secret]"',
+            ["abcdefgh", "ijklmnop1234"],
+        ),
+        (
+            "+ env PASSWORD='S3cr3tP@ss\\' TOKEN='abcdefgh1234' ./run",
+            "+ env PASSWORD='[redacted secret]' TOKEN='[redacted secret]' ./run",
+            ["S3cr3tP@ss", "abcdefgh1234"],
+        ),
+        (
+            '[PASSWORD="abcdefghij TOKEN="ijklmnopq"]',
+            '[PASSWORD="[redacted secret] TOKEN="[redacted secret]"]',
+            ["abcdefghij", "ijklmnopq"],
+        ),
+    ],
+)
+def test_a_quoted_value_never_takes_the_next_field(line, masked, secrets):
+    """M1-163 review: a quoted value not closed before the next field's
+    opening quote stops there, so the next field keeps its name and its value
+    is masked, in tool text and in the log file, as before the card."""
+    assert redact_value(line)[0] == masked
+    logged = redact_log_text(line)
+    for secret in secrets:
+        assert secret not in logged, logged
+
+
+def test_a_longer_name_never_leaves_the_next_value_showing():
+    """M1-163 review: before the card neither value was masked; neither
+    may be masked while the other shows. (The log file masks the first only,
+    on main as well.)"""
+    line = 'DB_PASSWORD="abcdefgh x API_TOKEN="ijklmnop1234"'
+    assert redact_value(line)[0] == (
+        'DB_PASSWORD="[redacted secret] x API_TOKEN="[redacted secret]"'
+    )
+
+
+@pytest.mark.parametrize(
+    "line,secret",
+    [
+        ("MYSQL_PWD= &passwd:'ab cdefghij kl'; ", "cdefghij"),
+        ("DB_PASSWORD=x&DB_PASSWORD: 'ab cdefghij'", "cdefghij"),
+    ],
+)
+def test_the_log_file_masks_as_before(line, secret):
+    """M1-163 review: the log file's own rule masks these values after the
+    tool text rule as it was; the newer rule first would leave it the value
+    without its name."""
+    assert secret not in redact_log_text(line)
+
+
+@pytest.mark.parametrize(
+    "line,masked",
+    [
+        ("?app_token=abc&password=abcdefgh123", "?app_token=[redacted secret]"),
+        ("DB_PASSWORD=x-AKIA0000000000000000", "DB_PASSWORD=[redacted secret]"),
+    ],
+)
+def test_a_mask_already_made_is_never_cut(line, masked):
+    """M1-163 review: a value that runs into a mask takes it in whole;
+    no ``secret]`` is left behind."""
+    assert redact_value(line)[0] == masked
+
+
+@pytest.mark.parametrize(
+    "line,masked",
+    [
+        (
+            'token="note: DB_PASSWORD=abcdefgh\\" end',
+            'token="note: DB_PASSWORD=[redacted secret]" end',
+        ),
+        (
+            'password="abc def DB_PASSWORD=abcdefgh\\" x',
+            'password="abc def DB_PASSWORD=[redacted secret]" x',
+        ),
+        (
+            "secret='see API_TOKEN=abcdefghij\\' here",
+            "secret='see API_TOKEN=[redacted secret]' here",
+        ),
+    ],
+)
+def test_masking_masked_text_changes_nothing(line, masked):
+    """M1-163 review: Activity and the audit API mask stored results again
+    on read, so a second masking must give the stored text back."""
+    assert redact_value(line)[0] == masked
+    assert redact_value(masked) == (masked, 0)
+    stored = protect_tool_result({"content": [{"type": "text", "text": line}]})
+    assert protect_tool_result(stored) == stored
+
+
+def _fields(rng: random.Random) -> tuple[str, list[str]]:
+    """Text of one to five fields (a name, a separator, maybe a quote, a
+    value, a closing quote of either kind or none, a delimiter), each secret
+    value marked so it can be found."""
+    names = [
+        "password",
+        "PASSWORD",
+        "token",
+        "secret",
+        "pwd",
+        "passwd",
+        "api_key",
+        "api-key",
+        "DB_PASSWORD",
+        "x_token",
+        "secretKey",
+        "AWS_SECRET_ACCESS_KEY",
+        "MYSQL_PWD",
+        "DB_PASSWD",
+        "user",
+        "msg",
+        "password_policy",
+        "-Dpassword",
+        "db-password",
+        "access_token",
+        "OLDPWD",
+    ]
+    separators = ["=", ": ", " = ", ":", "=>", "\t=\t", ":\n  ", "= "]
+    delimiters = [
+        " ",
+        ", ",
+        "; ",
+        "\n",
+        "&",
+        "\t",
+        "",
+        " -e ",
+        '" ',
+        "' ",
+        '\\" ',
+        "\r\n",
+        ")",
+        "]",
+    ]
+    filler = [
+        "",
+        "abc def",
+        "it's",
+        'say "hi"',
+        "x",
+        "[redacted secret]",
+        "\\",
+        "a,b",
+        "#$%",
+        " lead",
+    ]
+    secrets: list[str] = []
+    parts: list[str] = []
+    for _ in range(rng.randint(1, 5)):
+        quote = rng.choice(["", "", '"', "'"])
+        if rng.random() < 0.6:
+            secrets.append(f"Q{len(secrets):03d}zzzzz")
+            value = (
+                rng.choice(["", "", "ab ", "x'", 'x"', "[", "a,", ")", " ", "\\"])
+                + secrets[-1]
+                + rng.choice(
+                    ["", "", " cd", "'s", '"x', "\\", ",z", "[redacted secret]"]
+                )
+            )
+        else:
+            value = rng.choice(filler)
+        close = rng.choice([quote, quote, quote, "", '"', "'"])
+        parts.append(
+            rng.choice(names)
+            + rng.choice(separators)
+            + quote
+            + value
+            + close
+            + rng.choice(delimiters)
+        )
+        if rng.random() < 0.3:
+            parts.append(rng.choice(filler) + rng.choice(delimiters))
+    return "".join(parts), secrets
+
+
+def test_masking_keeps_every_earlier_mask_and_masks_once():
+    """M1-163 review: over 100,000 generated field lists, every value the
+    rule before the card masks (kept for the log file as ``_LOG_PATTERNS``)
+    is masked now, and masking the result again changes nothing."""
+    rng = random.Random(163)
+    lost, unstable = [], []
+    for _ in range(100_000):
+        text, secrets = _fields(rng)
+        before = redact_secrets(text, _LOG_PATTERNS)[0]
+        once = redact_value(text)[0]
+        if any(s not in before and s in once for s in secrets):
+            lost.append(text)
+        if redact_value(once)[0] != once:
+            unstable.append(text)
+    assert lost == [] and unstable == [], (lost[:3], unstable[:3])
 
 
 @pytest.mark.parametrize(
@@ -162,6 +390,11 @@ def test_names_and_values_that_are_not_secrets_are_kept(line):
         pytest.param(("a_token=\"x b_token='y ") * 5_000, id="mixed-quotes"),
         pytest.param("x_token: " * 11_000, id="names-without-values"),
         pytest.param(("DB_PASSWORD=" + "a" * 7 + ",") * 5_000, id="values-one-short"),
+        pytest.param(('k_token="' + "b" * 40 + " ") * 2_000, id="unclosed-per-name"),
+        pytest.param(
+            ("DB_PASSWORD=x" + "[redacted secret]") * 3_300, id="runs-into-masks"
+        ),
+        pytest.param(('password="abc ' + "\\x" * 20) * 2_000, id="escapes-no-close"),
     ],
 )
 def test_masking_a_long_line_takes_linear_time(text):

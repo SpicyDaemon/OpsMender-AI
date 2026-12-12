@@ -240,7 +240,8 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   stored as entered, and names an MCP server whose values the key cannot
   open. Such a server is left out of AI sessions and its **Test** says why.
   The MCP Servers page marks it (the API's `token_unreadable` and
-  `env_vars_unreadable`), and `opsmender check` names it as failed.
+  `env_vars_unreadable`). While it is active, `opsmender check` and the
+  doctor's MCP probe each name it as failed and exit with 1.
   Saving it, from the page too, asks for the values the key cannot open
   unless you enter them again or remove them (**Remove the stored token**
   and **Remove the stored environment values** in its edit dialog, or the

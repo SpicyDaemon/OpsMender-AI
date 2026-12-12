@@ -452,8 +452,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transaction held, such as an edit of it, each could then wait for the
   other, and PostgreSQL cancelled one of them: the change failed (500 from
   the API) or the session start did. A change of the default now locks the
-  workspace's configs in id order before it writes any. SQLite takes no
-  row locks; nothing changes there.
+  workspace's configs in id order before it writes any, and on PostgreSQL
+  clears only the configs it locked. SQLite takes no row locks, so there
+  it still clears every config of the workspace as it finds them when it
+  writes, as before.
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,

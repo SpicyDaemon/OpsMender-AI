@@ -2032,21 +2032,25 @@ class ModelConfigRepo:
         db: AsyncSession, org_id: uuid.UUID, *, but: uuid.UUID | None = None
     ) -> None:
         """Take the workspace's turn and lock its configs, then clear the flag
-        on those (all but ``but``), before the caller sets the new default.
-        Every config, not only those marked default: one that a writer that
-        does not take turns marks meanwhile is locked once that writer
-        commits, and cleared too (a row it inserts meanwhile is not, and the
-        index refuses the new default instead). Only the locked ones, so the
-        update waits for no row.
+        on its configs (all but ``but``), before the caller sets the new
+        default. Every config, not only those marked default.
+
+        On PostgreSQL only the configs it locked, so the update waits for no
+        other row: one that a writer that does not take turns marks meanwhile
+        is locked once that writer commits, and cleared too (a row it inserts
+        meanwhile is not, and the index refuses the new default instead).
+        SQLite takes no row lock, so the lock is a plain read, and another
+        writer can commit between it and the update; there the update covers
+        every config of the workspace as it finds them when it writes, as
+        before (M1-236).
         """
         locked = await ModelConfigRepo._take_default_turn(db, org_id)
-        others = [cfg.id for cfg in locked if cfg.id != but]
-        if others:
-            await db.execute(
-                update(ModelConfig)
-                .where(ModelConfig.org_id == org_id, ModelConfig.id.in_(others))
-                .values(is_default=False)
-            )
+        stmt = update(ModelConfig).where(ModelConfig.org_id == org_id)
+        if db.get_bind().dialect.name == "postgresql":
+            stmt = stmt.where(ModelConfig.id.in_([cfg.id for cfg in locked]))
+        if but is not None:
+            stmt = stmt.where(ModelConfig.id != but)
+        await db.execute(stmt.values(is_default=False))
 
     @staticmethod
     async def create(

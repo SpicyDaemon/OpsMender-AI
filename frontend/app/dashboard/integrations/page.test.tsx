@@ -44,6 +44,36 @@ const connector = {
   updated_at: "2026-06-19T12:00:00Z",
 };
 
+const githubConnector = {
+  ...connector,
+  id: "github-1",
+  kind: "github",
+  name: "Deploy bot",
+  base_url: "https://api.github.com",
+};
+
+function showConnectors(...items: Array<typeof connector>) {
+  apiMocks.listIntegrationConnectors.mockResolvedValue({
+    items,
+    total: items.length,
+  });
+}
+
+/** Give one credential field the list the server sends for it. */
+async function setReadOrder(
+  kind: string,
+  authType: string,
+  name: string,
+  readOrder: string[],
+) {
+  const { items } = await apiMocks.listIntegrationKinds();
+  const definition = items.find((item: { kind: string }) => item.kind === kind);
+  const target = definition.credential_fields[authType].find(
+    (item: { name: string }) => item.name === name,
+  );
+  target.read_order = readOrder;
+}
+
 function field(
   name: string,
   label: string,
@@ -54,6 +84,7 @@ function field(
     default?: unknown;
     placeholder?: string;
     choices?: Array<{ value: string; label: string }>;
+    readOrder?: string[];
   } = {},
 ) {
   return {
@@ -67,6 +98,8 @@ function field(
     doc_url: null,
     options: options.choices ?? [],
     default: options.default ?? null,
+    // As the server sends it: empty when only the field's own name counts.
+    read_order: options.readOrder ?? [],
   };
 }
 
@@ -91,13 +124,21 @@ beforeEach(() => {
             }),
           ],
           app: [
-            field("app_id", "App ID", "credentials", { required: true }),
+            field("app_id", "App ID", "credentials", {
+              required: true,
+              readOrder: ["installation_token", "app_id"],
+            }),
             field("installation_id", "Installation ID", "credentials", {
               required: true,
+              readOrder: ["installation_token", "installation_id"],
             }),
             field("private_key", "Private key", "credentials", {
               kind: "textarea",
               required: true,
+              readOrder: ["installation_token", "private_key"],
+            }),
+            field("installation_token", "Installation token", "credentials", {
+              kind: "secret",
             }),
           ],
         },
@@ -206,6 +247,7 @@ beforeEach(() => {
             field("token", "Token", "credentials", {
               kind: "secret",
               required: true,
+              readOrder: ["access_token", "token"],
             }),
           ],
         },
@@ -480,6 +522,107 @@ describe("Integrations page", () => {
         expect.not.objectContaining({ auth: expect.anything() }),
       ),
     );
+  });
+
+  it("keeps a token saved under another name its adapter reads", async () => {
+    // Saved through the API as access_token, which the kinds API lists
+    // for Custom HTTP's token (M1-227).
+    await setReadOrder("custom", "pat", "token", ["token", "access_token"]);
+    showConnectors({ ...connector, auth_keys: ["access_token"] });
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Status API")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledWith(
+        connector.id,
+        expect.not.objectContaining({ auth: expect.anything() }),
+      ),
+    );
+
+    // Without that saved name the token is missing again.
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    expect(await screen.findByText("Token is required.")).toBeTruthy();
+    expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts a saved name only when the field's list holds it", async () => {
+    await setReadOrder("custom", "pat", "token", ["token", "access_token"]);
+    // A GitHub token's list is empty: only its own name counts.
+    showConnectors(
+      { ...githubConnector, auth_keys: ["token"] },
+      { ...githubConnector, id: "github-2", name: "Mirror", auth_keys: ["access_token"] },
+      { ...connector, auth_keys: ["api_token"] },
+    );
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Status API")).toBeTruthy();
+    const edit = () => screen.getAllByRole("button", { name: "Edit" });
+
+    await user.click(edit()[0]);
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledWith(
+        githubConnector.id,
+        expect.not.objectContaining({ auth: expect.anything() }),
+      ),
+    );
+
+    await user.click(edit()[1]);
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    expect(
+      await screen.findByText("Personal access token is required."),
+    ).toBeTruthy();
+
+    await user.click(edit()[2]);
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    expect(await screen.findByText("Token is required.")).toBeTruthy();
+    expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts a saved name read before the field's own", async () => {
+    // Azure DevOps reads access_token before the listed token.
+    showConnectors({
+      ...connector,
+      id: "azure-1",
+      kind: "azure_devops",
+      name: "Boards",
+      base_url: "https://dev.azure.com/acme",
+      config: { organization: "acme" },
+      auth_keys: ["access_token"],
+    });
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Boards")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledWith(
+        "azure-1",
+        expect.not.objectContaining({ auth: expect.anything() }),
+      ),
+    );
+  });
+
+  it("asks a GitHub App kept with only an installation token for its keys", async () => {
+    // The check accepts the cached token alone, but it expires within the
+    // hour and is not renewed; the form shows it as a field of its own, so
+    // it does not stand in for the app's keys.
+    showConnectors({
+      ...githubConnector,
+      auth_type: "app",
+      auth_keys: ["installation_token"],
+    });
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Deploy bot")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    expect(await screen.findByText("App ID is required.")).toBeTruthy();
+    expect(apiMocks.updateIntegrationConnector).not.toHaveBeenCalled();
   });
 
   it("leaves request headers out until they are entered", async () => {

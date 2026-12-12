@@ -1393,7 +1393,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the next field (`token="...`) does not end it; before, only a first
   word of 8 or more characters was masked. Masking a result again, as
   Activity and the audit API do when they read a stored one, changes
-  nothing. A name already masked as a JSON field, such as a Helm
+  nothing except in rare shapes where a masked value sits before a
+  colon and a quoted string, where it masks that string too, as it could
+  before. A name already masked as a JSON field, such as a Helm
   `existingSecret` or a `nextToken` page marker, is now masked in text
   too, so its value there also reads `[redacted secret]`. A name that goes
   on past the secret's name (`password_policy`, `DB_PASSWORD_FILE`,

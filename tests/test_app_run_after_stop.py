@@ -6,8 +6,9 @@ read the session before a tool call: a call after the Stop was sent, an
 approved Tier 1 action included (a CLI run reads its row before every
 call). The runner now gives the graph a tool caller that reads the
 session's row before every call, at every tier, and refuses the call once
-a person stopped or cancelled the session, as a CLI run's does; the audit
-log records the call's end as not sent.
+a person stopped or cancelled the session, or deleted it, as a CLI run's
+does; the audit log records the call's end as not sent, and no rollback, the
+Tier 0 automatic one or an administrator's, undoes a call that was not sent.
 
 These run the real runner and graph with only the model, the MCP server and
 the publisher faked, and never cancel the run, as on a worker.
@@ -21,26 +22,38 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from mcp.types import CallToolResult, TextContent, Tool
 from sqlalchemy import event, select, update
 
 from backend.api import session_runner
+from backend.api.deps import get_mcp_pool
 from backend.approvals.service import SessionStoppedError, answer_approval
 from backend.db.models import AuditEntry, Session
 from backend.db.repos import (
     IncidentRepo,
+    IntegrationConnectorRepo,
     MCPServerRepo,
     ServiceRepo,
     SessionRepo,
     SkillRepo,
     TeamRepo,
 )
-from tests.test_tool_source_overlap import TEST_ORG_ID, _FakePool, app  # noqa: F401
+from backend.integrations import tools as integration_tools
+from backend.integrations.atlassian import JiraAdapter
+from tests.test_tool_source_overlap import (  # noqa: F401
+    TEST_ORG_ID,
+    _FakePool,
+    admin_headers,
+    app,
+    client,
+)
 
 NOT_SENT = "the session was stopped; the call was not sent"
 READS = [
@@ -48,6 +61,12 @@ READS = [
     {"tool_name": "get_logs", "tool_parameters": {"pod": "api"}},
 ]
 RESTART = [{"tool_name": "restart_pod", "tool_parameters": {"pod": "api"}}]
+# Two changes a rollback undoes: cordon_node by uncordon_node, restart_pod by
+# itself.
+CHANGES = [
+    {"tool_name": "cordon_node", "tool_parameters": {"node": "n1"}},
+    {"tool_name": "restart_pod", "tool_parameters": {"pod": "api"}},
+]
 
 _AUTONOMOUS = """    tiers:
       T0: {enabled: true, mode: autonomous}
@@ -66,6 +85,22 @@ operations:
     classification: caution
     reversible: true
     compensating_inverse: restart_pod
+    tiers:
+      T0: {{enabled: true, mode: autonomous, require_reversible: true}}
+      T1: {{enabled: true, mode: approval}}
+      T2: {{enabled: false, mode: blocked}}
+  - tool: cordon_node
+    classification: caution
+    reversible: true
+    compensating_inverse: uncordon_node
+    tiers:
+      T0: {{enabled: true, mode: autonomous, require_reversible: true}}
+      T1: {{enabled: true, mode: approval}}
+      T2: {{enabled: false, mode: blocked}}
+  - tool: uncordon_node
+    classification: caution
+    reversible: true
+    compensating_inverse: cordon_node
     tiers:
       T0: {{enabled: true, mode: autonomous, require_reversible: true}}
       T1: {{enabled: true, mode: approval}}
@@ -100,7 +135,13 @@ class _Server:
         return SimpleNamespace(
             tools=[
                 Tool(name=name, description=name, inputSchema={"type": "object"})
-                for name in ("get_pods", "get_logs", "restart_pod")
+                for name in (
+                    "get_pods",
+                    "get_logs",
+                    "restart_pod",
+                    "cordon_node",
+                    "uncordon_node",
+                )
             ]
         )
 
@@ -126,6 +167,17 @@ class _Planner:
             self.planned = True
             return self.plan
         return "[]"
+
+
+class _SlowVerifier(_Planner):
+    """A planner whose answer to the verify prompt takes longer than the
+    Tier 0 node clock (one second here), so the run ends timed out and the
+    automatic rollback runs."""
+
+    def invoke(self, prompt: str) -> str:
+        if "verifying incident remediation" in prompt:
+            time.sleep(1.5)
+        return super().invoke(prompt)
 
 
 async def _stop(factory, session_id) -> None:
@@ -173,9 +225,11 @@ async def _session(app, *, tier, skill=SKILL):
         return session.id
 
 
-async def _run(app, monkeypatch, session_id, *, plan, server, on_publish=None):
+async def _run(
+    app, monkeypatch, session_id, *, plan, server, on_publish=None, planner=None
+):
     """Run the session to its end with the real runner and graph."""
-    planner = _Planner(plan)
+    planner = planner or _Planner(plan)
 
     async def _llm(_factory, _session):
         return planner
@@ -207,6 +261,16 @@ async def _ends(factory, session_id) -> dict[str, str]:
             .all()
         )
     return {row.tool_name: json.dumps(row.result) for row in rows}
+
+
+def _stop_after(factory, session_id, tool_name):
+    """A server hook: the Stop lands once ``tool_name`` has been called."""
+
+    async def hook(name):
+        if name == tool_name:
+            await _stop(factory, session_id)
+
+    return hook
 
 
 @pytest.mark.parametrize("tier", [0, 1, 2])
@@ -371,3 +435,183 @@ async def test_only_a_session_a_person_ended_is_refused(app, status):
             await caller(object(), "get_logs", {})
         assert str(exc_info.value) == f"the session was {ended}; the call was not sent"
     assert sent == ["get_pods"]
+
+
+async def test_a_session_whose_row_is_gone_is_refused(app):
+    # The incident was deleted with its session while a worker's run went
+    # on: the read finds no row, so the call is not sent.
+    sent: list[str] = []
+
+    async def inner(_active, tool_name, _params):
+        sent.append(tool_name)
+
+    caller = session_runner._refused_once_ended(
+        inner, app.state.session_factory, TEST_ORG_ID, uuid.uuid4()
+    )
+    with pytest.raises(SessionStoppedError) as exc_info:
+        await caller(object(), "get_pods", {})
+    assert str(exc_info.value) == (
+        "the session no longer exists; the call was not sent"
+    )
+    assert sent == []
+
+
+async def test_a_connector_call_after_a_stop_is_not_sent(app, monkeypatch):
+    # A session whose service has connectors and no MCP server.
+    factory = app.state.session_factory
+    async with factory() as db:
+        team = await TeamRepo.create(db, TEST_ORG_ID, name="Team", slug="team")
+        jira = await IntegrationConnectorRepo.create(
+            db,
+            TEST_ORG_ID,
+            kind="jira",
+            name="Jira",
+            base_url="https://jira.example.test",
+            auth_type="pat",
+            auth={"token": "fixture-token"},
+            config={"project_key": "DOT"},
+            is_enabled=True,
+        )
+        service = await ServiceRepo.create(
+            db,
+            TEST_ORG_ID,
+            team_id=team.id,
+            name="svc",
+            slug="svc",
+            mcp_server_ids=[],
+            allowed_integration_connector_ids=[str(jira.id)],
+        )
+        incident = await IncidentRepo.create(
+            db,
+            TEST_ORG_ID,
+            title="Checkout 500s",
+            description="d",
+            service_id=service.id,
+        )
+        session = await SessionRepo.create(
+            db, TEST_ORG_ID, tier=1, incident_id=incident.id
+        )
+        await db.commit()
+        session_id, connector_id = session.id, jira.id
+
+    requests: list[str] = []
+
+    async def jira_api(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        await _stop(factory, session_id)
+        return httpx.Response(200, json={"key": "DOT-1"})
+
+    adapter = JiraAdapter(
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(jira_api)
+        )
+    )
+    monkeypatch.setattr(
+        integration_tools,
+        "get_adapter",
+        lambda kind: adapter if kind == "jira" else None,
+    )
+    get_issue = f"integration__jira__get_issue__{connector_id.hex}"
+    plan = [
+        {"tool_name": get_issue, "tool_parameters": {"issue_key": "DOT-1"}},
+        {"tool_name": get_issue, "tool_parameters": {"issue_key": "DOT-2"}},
+    ]
+    await _run(app, monkeypatch, session_id, plan=plan, server=_Server())
+
+    assert len(requests) == 1 and requests[0].endswith("/issue/DOT-1"), requests
+    async with factory() as db:
+        ends = (
+            (
+                await db.execute(
+                    select(AuditEntry)
+                    .where(AuditEntry.session_id == session_id)
+                    .where(AuditEntry.entry_type == "tool_call_end")
+                    .where(AuditEntry.tool_name == get_issue)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert sorted(NOT_SENT in json.dumps(end.result) for end in ends) == [False, True]
+
+
+# ---------------------------------------------------------------------------
+# A rollback undoes only the calls that were sent
+# ---------------------------------------------------------------------------
+
+
+def _tier0_clock(app) -> None:
+    app.state.config.tier0.max_node_seconds = 1
+    app.state.config.tier0.max_session_seconds = 60
+
+
+async def test_the_tier0_rollback_after_a_stop_undoes_only_what_was_sent(
+    app, monkeypatch
+):
+    # Stopped after cordon_node; restart_pod is not sent. The run then times
+    # out, and the automatic rollback undoes cordon_node only: restart_pod's
+    # undo (restart_pod again) would act on a pod the run never touched.
+    factory = app.state.session_factory
+    _tier0_clock(app)
+    session_id = await _session(app, tier=0)
+    server = _Server(_stop_after(factory, session_id, "cordon_node"))
+    await _run(
+        app,
+        monkeypatch,
+        session_id,
+        plan=CHANGES,
+        server=server,
+        planner=_SlowVerifier(CHANGES),
+    )
+
+    assert server.calls == ["cordon_node", "uncordon_node"]
+    assert NOT_SENT in (await _ends(factory, session_id))["restart_pod"]
+
+
+async def test_the_tier0_rollback_with_no_stop_undoes_every_call(app, monkeypatch):
+    # As before: each call that was sent is undone, in reverse order.
+    _tier0_clock(app)
+    session_id = await _session(app, tier=0)
+    server = _Server()
+    await _run(
+        app,
+        monkeypatch,
+        session_id,
+        plan=CHANGES,
+        server=server,
+        planner=_SlowVerifier(CHANGES),
+    )
+
+    assert server.calls == [
+        "cordon_node",
+        "restart_pod",
+        "restart_pod",
+        "uncordon_node",
+    ]
+
+
+async def test_the_rollback_route_after_a_stop_undoes_only_what_was_sent(
+    app, client, admin_headers, monkeypatch
+):
+    factory = app.state.session_factory
+    session_id = await _session(app, tier=0)
+    server = _Server(_stop_after(factory, session_id, "cordon_node"))
+    await _run(app, monkeypatch, session_id, plan=CHANGES, server=server)
+    assert server.calls == ["cordon_node"]
+
+    app.dependency_overrides[get_mcp_pool] = lambda: _FakePool(server, "lab")
+    dry = await client.post(
+        f"/sessions/{session_id}/rollback",
+        json={"dry_run": True, "mcp_server": "lab"},
+        headers=admin_headers,
+    )
+    assert dry.status_code == 200, dry.text
+    assert [step["original_tool"] for step in dry.json()["steps"]] == ["cordon_node"]
+    live = await client.post(
+        f"/sessions/{session_id}/rollback",
+        json={"dry_run": False, "mcp_server": "lab"},
+        headers=admin_headers,
+    )
+    assert live.status_code == 200, live.text
+    assert live.json()["attempted"] == 1
+    assert server.calls == ["cordon_node", "uncordon_node"]

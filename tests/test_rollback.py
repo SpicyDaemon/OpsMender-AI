@@ -6,6 +6,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from backend.approvals.service import SessionStoppedError
+from backend.audit.executor import audited_tool_call
+from backend.audit.logger import AuditLogger
 from backend.skills.parser import SkillDefinition
 from tests.skill_policy_helpers import explicit_operation
 from backend.workflow.rollback import (
@@ -257,3 +260,33 @@ class TestReconstructToolCalls:
                 "error": None,
             }
         ]
+
+    async def test_a_call_held_back_after_a_stop_is_not_reconstructed(
+        self, tmp_path, skill_def
+    ):
+        # M1-231: once a person stopped the session, a run's tool caller
+        # raises SessionStoppedError after audited_tool_call wrote the call's
+        # start. Its end is marked not sent, so the call is no candidate; one
+        # of the same tool that was sent before it still is.
+        logger = AuditLogger(tmp_path / "audit.jsonl")
+
+        async def sent(_session, _tool, _params):
+            return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        async def held_back(_session, _tool, _params):
+            raise SessionStoppedError("the session was stopped; the call was not sent")
+
+        for node, caller in (("n1", sent), ("n2", held_back)):
+            await audited_tool_call(
+                session=None,
+                tool_name="cordon_node",
+                tool_parameters={"node": node},
+                session_id="s1",
+                tier=0,
+                skill_def=skill_def,
+                logger=logger,
+                tool_caller=caller,
+            )
+
+        tool_calls = reconstruct_tool_calls(logger.read_by_session("s1"))
+        assert [call["tool_parameters"] for call in tool_calls] == [{"node": "n1"}]

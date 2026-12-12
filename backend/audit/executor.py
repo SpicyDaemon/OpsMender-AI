@@ -21,6 +21,7 @@ import inspect
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional
 
+from backend.approvals.service import NOT_SENT_FIELD, SessionStoppedError
 from backend.audit.logger import AuditLogger
 from backend.audit.tool_results import protect_tool_result
 from backend.mcp.client import call_tool
@@ -150,7 +151,12 @@ async def audited_tool_call(
             }
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - start) * 1000)
-        audit_result = protect_tool_result({"error": str(exc) or "Tool call failed."})
+        failure: dict[str, Any] = {"error": str(exc) or "Tool call failed."}
+        if isinstance(exc, SessionStoppedError):
+            # The run held the call back: its end says so, so a rollback
+            # does not undo a call that was never sent (M1-231).
+            failure[NOT_SENT_FIELD] = True
+        audit_result = protect_tool_result(failure)
         result_dict = None
         error = audit_result.get("error") or audit_result["content"][0]["text"]
     else:

@@ -29,6 +29,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Any, Iterable, Protocol
 
+from backend.approvals.service import NOT_SENT_FIELD
 from backend.skills.parser import SkillDefinition
 
 
@@ -90,13 +91,22 @@ def _entry_value(entry: Any, key: str) -> Any:
     return getattr(entry, key, None)
 
 
+def _not_sent(entry: Any) -> bool:
+    """Whether a ``tool_call_end`` records a call the run held back once its
+    session was stopped, which never reached the tool (M1-231)."""
+    result = _entry_value(entry, "result")
+    return isinstance(result, dict) and result.get(NOT_SENT_FIELD) is True
+
+
 def reconstruct_tool_calls(entries: Iterable[Any]) -> list[dict[str, Any]]:
     """Rebuild successful tool calls from an audit trail.
 
     Accepts either ORM rows / dataclass entries with attributes or plain
     dicts. A rollback candidate is a ``tool_call_start`` entry with
     ``permitted=True`` that has a matching ``tool_call_end`` later in the
-    same session history.
+    same session history. An end that records the call as not sent (the
+    run held it back after a Stop) matches no start, so a call that never
+    reached the tool is never undone (M1-231).
     """
     ends_by_tool: dict[str, int] = {}
     entries_list = list(entries)
@@ -105,7 +115,7 @@ def reconstruct_tool_calls(entries: Iterable[Any]) -> list[dict[str, Any]]:
         tool_name = _entry_value(entry, "tool_name")
         if hasattr(entry_type, "value"):
             entry_type = entry_type.value
-        if entry_type == "tool_call_end" and tool_name:
+        if entry_type == "tool_call_end" and tool_name and not _not_sent(entry):
             ends_by_tool[str(tool_name)] = ends_by_tool.get(str(tool_name), 0) + 1
 
     tool_calls: list[dict[str, Any]] = []

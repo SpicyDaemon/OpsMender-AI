@@ -57,6 +57,9 @@ async def set_waiting_session_status(
 # The end of a run's error for a tool call it held back because the session
 # ended (a CLI run's and an app run's, M1-231).
 NOT_SENT = "the call was not sent"
+# The field ``audited_tool_call`` sets (to True) in the recorded end of such a
+# call, so a rollback never undoes a call that was not sent (M1-231).
+NOT_SENT_FIELD = "not_sent"
 
 
 class SessionStoppedError(Exception):

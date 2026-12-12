@@ -376,12 +376,14 @@ def _refused_once_ended(
     (M1-231). The Stop cancels the run on a single-process install, but not
     a run on a distributed worker, which otherwise went on calling tools.
 
-    One read of the session's row before each call. A refused call raises
-    ``SessionStoppedError``, which ``audited_tool_call`` records as the
-    call's end with "not sent". A read that fails lets the call run as
-    before, with a warning in the log: a database error does not turn every
-    call into a refusal (a CLI run's read lets the call run too). An
-    Override is not seen here: the app's run is not bound to a tier."""
+    One read of the session's row before each call. A call is refused too
+    when the read finds no row: the session was deleted with its incident.
+    A refused call raises ``SessionStoppedError``, which
+    ``audited_tool_call`` records as the call's end, marked not sent, so no
+    rollback undoes it. A read that fails lets the call run as before, with
+    a warning in the log: a database error does not turn every call into a
+    refusal (a CLI run's read lets the call run too). An Override is not
+    seen here: the app's run is not bound to a tier."""
 
     async def call(active_session, tool_name: str, params: dict[str, Any]):
         try:
@@ -394,7 +396,11 @@ def _refused_once_ended(
                 exc_info=True,
             )
         else:
-            ended = session_end_reason(row)
+            ended = (
+                "the session no longer exists"
+                if row is None
+                else session_end_reason(row)
+            )
             if ended is not None:
                 raise SessionStoppedError(f"{ended}; {NOT_SENT}")
         return await caller(active_session, tool_name, params)

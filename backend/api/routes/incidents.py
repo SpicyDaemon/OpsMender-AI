@@ -31,6 +31,7 @@ from backend.api.schemas import (
     FireTestIncidentRequest,
     FireTestIncidentResponse,
     IncidentListResponse,
+    IncidentStatusSeverityCount,
     IncidentPageResponse,
     IncidentPostmortemResponse,
     IncidentPostmortemUpdate,
@@ -821,8 +822,6 @@ async def list_incidents(
     status_filter = [
         value for value in (status_filter or []) if value in allowed_statuses
     ] or None
-    if requested_statuses and status_filter is None:
-        return IncidentListResponse(items=[], total=0)
 
     # Drop unknown values so a stray value can't make the result empty.
     allowed_severities = {"critical", "high", "medium", "low"}
@@ -833,6 +832,32 @@ async def list_incidents(
     # Merged (combined) incidents are folded away - hidden from the default list
     # unless the caller explicitly asks for status=merged.
     exclude_statuses = ["merged"]
+
+    # One grouped query counts the incidents by status and severity, so a
+    # caller reads "open" or "critical and open" from this request and need
+    # not ask again for each number. The counts follow every filter but
+    # status and severity, and never include a merged incident.
+    counts = await IncidentRepo.count_by_status_and_severity(
+        db,
+        org_id,
+        service_id=service_id,
+        team_id=team_id,
+        source=source,
+        updated_from=updated_from,
+        updated_to=updated_to,
+        query=query,
+        exclude_statuses=exclude_statuses,
+    )
+    status_severity_counts = [
+        IncidentStatusSeverityCount(status=status, severity=sev, count=count)
+        for (status, sev), count in sorted(
+            counts.items(), key=lambda item: (item[0][0], item[0][1] or "")
+        )
+    ]
+    if requested_statuses and status_filter is None:
+        return IncidentListResponse(
+            items=[], total=0, status_severity_counts=status_severity_counts
+        )
 
     items = await IncidentRepo.list_all(
         db,
@@ -865,6 +890,7 @@ async def list_incidents(
     return IncidentListResponse(
         items=await _to_incident_list_response(db, org_id, items),
         total=total,
+        status_severity_counts=status_severity_counts,
     )
 
 

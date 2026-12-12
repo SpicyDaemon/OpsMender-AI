@@ -191,6 +191,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   someone in their workspace, and not their own MFA (HTTP 400); someone
   without MFA gets HTTP 409 and nothing changes. `GET /auth/users/{id}`
   now says whether MFA is on when an admin asks.
+- `GET /incidents` now also answers `status_severity_counts`: one row for
+  each status and severity that has incidents, with how many there are,
+  counted by one grouped query. Merged incidents are left out, as they
+  are from the list. The rows follow the service, team, source, date and
+  search filters, and are the same whatever the status and severity
+  filters, the limit and the offset, so a client reads "open" or
+  "critical and open" for the whole workspace from the request it already
+  makes and need not ask the list again for each number. With no status
+  or severity filter the counts add up to `total`.
 
 ### Changed
 

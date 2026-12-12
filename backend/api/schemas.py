@@ -474,9 +474,28 @@ class IncidentCreateResponse(IncidentResponse):
     auto_start_message: str
 
 
+class IncidentStatusSeverityCount(BaseModel):
+    """How many incidents have this status and this severity."""
+
+    status: str
+    # None counts the incidents that have no severity set.
+    severity: Optional[str] = None
+    count: int
+
+
 class IncidentListResponse(BaseModel):
     items: list[IncidentResponse]
     total: int
+    # One row for each status and severity that has incidents, merged
+    # incidents left out, ordered by status and then severity. The rows
+    # follow the service, team, source, date and search filters, and are
+    # the same whatever the status and severity filters, the limit and the
+    # offset: a caller reads any count by status or severity from one
+    # request. With no status or severity filter they add up to total.
+    # Only GET /incidents fills it.
+    status_severity_counts: list[IncidentStatusSeverityCount] = Field(
+        default_factory=list
+    )
 
 
 class IncidentCombineRequest(BaseModel):

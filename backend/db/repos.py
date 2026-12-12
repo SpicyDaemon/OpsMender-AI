@@ -878,6 +878,41 @@ class IncidentRepo:
         return int(result.scalar_one())
 
     @staticmethod
+    async def count_by_status_and_severity(
+        db: AsyncSession,
+        org_id: uuid.UUID,
+        *,
+        service_id: uuid.UUID | None = None,
+        team_id: "uuid.UUID | Sequence[uuid.UUID] | None" = None,
+        source: "str | Sequence[str] | None" = None,
+        updated_from: datetime | None = None,
+        updated_to: datetime | None = None,
+        query: str | None = None,
+        exclude_statuses: "Sequence[str] | None" = None,
+    ) -> dict[tuple[str, str | None], int]:
+        """Return ``{(status, severity): count}`` for the org's incidents that
+        match these filters, in one grouped query. It takes no status or
+        severity filter: the counts are the same whichever of those the list
+        beside them was asked for."""
+        filtered = IncidentRepo._filtered_select(
+            org_id,
+            service_id=service_id,
+            team_id=team_id,
+            source=source,
+            updated_from=updated_from,
+            updated_to=updated_to,
+            query=query,
+            exclude_statuses=exclude_statuses,
+        ).subquery()
+        stmt = select(filtered.c.status, filtered.c.severity, func.count()).group_by(
+            filtered.c.status, filtered.c.severity
+        )
+        result = await db.execute(stmt)
+        return {
+            (status, severity): int(count) for status, severity, count in result.all()
+        }
+
+    @staticmethod
     async def update_fields(
         db: AsyncSession,
         org_id: uuid.UUID,

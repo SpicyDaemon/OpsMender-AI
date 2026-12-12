@@ -394,7 +394,7 @@ async def _resolve_approval_from_bot(
     """The same decision path as the web: expiry, approver, lock activity."""
     from backend.api.routes.approvals import _to_ws_message
     from backend.api.routes.ws import publish
-    from backend.approvals.decisions import decide
+    from backend.approvals.decisions import decide, expired_message
 
     result = await decide(
         db,
@@ -420,9 +420,7 @@ async def _resolve_approval_from_bot(
         return ApprovalReply(APPROVAL_FORBIDDEN, "role_denied", decision)
     if result.outcome == "expired":
         return ApprovalReply(
-            "Approval request expired before it could be resolved.",
-            "noop",
-            f"{decision}: expired",
+            f"{expired_message(result.ended)}.", "noop", f"{decision}: expired"
         )
     if result.outcome == "failed":
         return ApprovalReply(

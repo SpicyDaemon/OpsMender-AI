@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.approvals.service import answer_approval, set_waiting_session_status
 from backend.db.models import ApprovalRequest, User
 from backend.db.repos import (
     ApprovalRequestRepo,
@@ -28,6 +29,17 @@ class Decision:
     # "decided" | "expired" | "not_found" | "not_pending" | "forbidden" | "failed"
     outcome: str
     request: ApprovalRequest | None
+    # For ``expired``: why a person ended the session ("the session was
+    # stopped"), or None when the request's time ran out (M1-135).
+    ended: str | None = None
+
+
+def expired_message(ended: str | None) -> str:
+    """What an answer to an ``expired`` request is told: the session a
+    person ended, or that the time ran out."""
+    if ended is not None:
+        return f"Approval request expired because {ended}"
+    return "Approval request expired before it could be resolved"
 
 
 async def can_decide(
@@ -61,9 +73,11 @@ async def decide(
     resolver: User,
     resolution_note: str | None = None,
 ) -> Decision:
-    """Approve or reject a pending request, or expire it if it's too late.
+    """Approve or reject a pending request, or expire it if it's too late
+    or a person stopped or cancelled its session (``expired``).
 
     Someone who may not answer it gets ``forbidden`` and changes nothing.
+    The session's status is written only while it awaits approval (M1-135).
     """
     request = await ApprovalRequestRepo.get_by_id(db, org_id, request_id)
     if request is None:
@@ -76,27 +90,37 @@ async def decide(
 
     now = datetime.now(timezone.utc)
     if now >= _as_utc(request.expires_at):
-        await ApprovalRequestRepo.resolve(db, org_id, request.id, status="expired")
-        await SessionRepo.set_status(
-            db, org_id, request.session_id, status="timed_out", ended_at=now
-        )
+        if await ApprovalRequestRepo.resolve(db, org_id, request.id, status="expired"):
+            await set_waiting_session_status(
+                db, org_id, request.session_id, status="timed_out", ended_at=now
+            )
         await db.commit()
         return Decision(
             "expired", await ApprovalRequestRepo.get_by_id(db, org_id, request.id)
         )
 
-    updated = await ApprovalRequestRepo.resolve(
+    # A Stop or a cancel that did not see the request (its run wrote it as
+    # the Stop committed) left it pending: the answer is not recorded and
+    # the request expires with that reason (M1-135).
+    answered, ended = await answer_approval(
         db,
         org_id,
-        request.id,
+        request,
         status=decision,
         resolved_by=resolver_id,
         resolution_note=resolution_note,
     )
-    if not updated:
+    if ended is not None:
+        await db.commit()
+        return Decision(
+            "expired",
+            await ApprovalRequestRepo.get_by_id(db, org_id, request.id),
+            ended,
+        )
+    if not answered:
         return Decision("failed", request)
 
-    await SessionRepo.set_status(db, org_id, request.session_id, status="active")
+    await set_waiting_session_status(db, org_id, request.session_id, status="active")
     session = await SessionRepo.get_by_id(db, org_id, request.session_id)
     if session is not None and session.incident_id is not None:
         from backend.paging.escalation import record_assignee_activity

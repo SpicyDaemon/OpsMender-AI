@@ -1122,6 +1122,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one the policy refuses keeps the policy's own reason. The plan prompt for
   such a session now says that an action it lists anyway is recorded and
   nothing runs.
+- Answering or expiring an approval no longer rewrites a session that was
+  stopped, cancelled or has finished. An answer on the Approvals page, in
+  chat or with `opsmender approvals approve|reject` set the session back
+  to active, and a late answer or the approval-hold sweep set it to timed
+  out with a new end time, whatever its status: a stopped session came
+  back as active or timed out, and a completed or failed one changed its
+  outcome. The three now write the session's status only while it awaits
+  approval, in one conditional write, and a late answer or the sweep only
+  when its own expiry changed the request, so a session that runs is no
+  longer timed out by an old request, nor one that waits on a newer
+  request by an old one the run had already expired. An answer is
+  recorded only if its session was not stopped or cancelled when the
+  answer is written (one conditional write on the request). Otherwise the
+  request expires with the reason as its note, the answer is refused with
+  it (409 "Approval request expired because the session was stopped" from
+  the API, the same words in chat, exit code 1 from the command, which
+  exited 0 before), and a run still waiting on the request ends its wait
+  as stopped. A Stop that lands after the answer is written is a Stop
+  after an approval, as before. A request on a session that completed,
+  failed or timed out is answered as before, and the session keeps its
+  status and end time. `opsmender approvals approve|reject` now refuses a
+  request that is no longer pending also past its expiry ("Approval
+  request is already approved"), where it reported it expired and timed
+  out its session, a waiting one included; when another answer or an
+  expiry lands just before its own, it names that status, where it named
+  its own decision.
 
 ### Security
 

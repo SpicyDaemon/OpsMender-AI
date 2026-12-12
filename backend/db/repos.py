@@ -2005,35 +2005,48 @@ DEFAULT_CHANGED_MEANWHILE = (
 
 class ModelConfigRepo:
     @staticmethod
-    async def _take_default_turn(db: AsyncSession, org_id: uuid.UUID) -> None:
+    async def _take_default_turn(
+        db: AsyncSession, org_id: uuid.UUID
+    ) -> Sequence[ModelConfig]:
         """Hold the workspace's row until the transaction ends, so writers of
         its default take turns: the next one clears this one's default
-        instead of tripping the one-default index (M1-220). FOR NO KEY UPDATE
-        on PostgreSQL, which rows naming the workspace do not wait on; SQLite
-        has one writer at a time and renders no lock.
+        instead of tripping the one-default index (M1-220). Then lock the
+        workspace's configs in id order, the order an AI session start locks
+        them in, before any of them is written: in another order, a writer
+        and a session start that both waited for a row held by a third
+        transaction could each then wait for a row the other holds (M1-236).
+        FOR NO KEY UPDATE on PostgreSQL, the lock an update of the rows takes
+        anyway, which a row naming the workspace or a config by foreign key
+        does not wait on; SQLite has one writer at a time and renders no
+        lock. Returns the locked configs.
         """
         await db.execute(
             select(Organization.id)
             .where(Organization.id == org_id)
             .with_for_update(key_share=True)
         )
+        return await ModelConfigRepo.list_all_for_update(db, org_id, key_share=True)
 
     @staticmethod
     async def _clear_defaults(
         db: AsyncSession, org_id: uuid.UUID, *, but: uuid.UUID | None = None
     ) -> None:
-        """Take the workspace's turn, then clear the flag on its configs (all
-        but ``but``), before the caller sets the new default. Every row, not
-        only those marked default: a config that a writer that does not take
-        turns marks meanwhile is then cleared too, once that writer commits
-        (a row it inserts meanwhile is not, and the index refuses the new
-        default instead).
+        """Take the workspace's turn and lock its configs, then clear the flag
+        on those (all but ``but``), before the caller sets the new default.
+        Every config, not only those marked default: one that a writer that
+        does not take turns marks meanwhile is locked once that writer
+        commits, and cleared too (a row it inserts meanwhile is not, and the
+        index refuses the new default instead). Only the locked ones, so the
+        update waits for no row.
         """
-        await ModelConfigRepo._take_default_turn(db, org_id)
-        stmt = update(ModelConfig).where(ModelConfig.org_id == org_id)
-        if but is not None:
-            stmt = stmt.where(ModelConfig.id != but)
-        await db.execute(stmt.values(is_default=False))
+        locked = await ModelConfigRepo._take_default_turn(db, org_id)
+        others = [cfg.id for cfg in locked if cfg.id != but]
+        if others:
+            await db.execute(
+                update(ModelConfig)
+                .where(ModelConfig.org_id == org_id, ModelConfig.id.in_(others))
+                .values(is_default=False)
+            )
 
     @staticmethod
     async def create(
@@ -2142,14 +2155,19 @@ class ModelConfigRepo:
 
     @staticmethod
     async def list_all_for_update(
-        db: AsyncSession, org_id: uuid.UUID
+        db: AsyncSession, org_id: uuid.UUID, *, key_share: bool = False
     ) -> Sequence[ModelConfig]:
-        """Lock an org's model configs in stable order for capacity allocation."""
+        """Lock an org's model configs in stable order for capacity allocation.
+
+        The writers of the default lock them in the same order with
+        ``key_share`` (FOR NO KEY UPDATE), so the two cannot deadlock
+        (M1-236).
+        """
         stmt = (
             select(ModelConfig)
             .where(ModelConfig.org_id == org_id)
             .order_by(ModelConfig.id)
-            .with_for_update()
+            .with_for_update(key_share=key_share)
         )
         return (await db.execute(stmt)).scalars().all()
 
@@ -2235,9 +2253,10 @@ class ModelConfigRepo:
         max_concurrent_sessions: int | None = None,
         is_default: bool = False,
     ) -> ModelConfig:
-        # It writes is_default either way, so it takes the workspace's turn
-        # before it changes a row: a caller that then sets a default would
-        # otherwise hold this row while it waits for a writer that waits for
+        # It writes is_default either way, so it takes the workspace's turn,
+        # and with it the configs' locks in id order, before it changes a
+        # row: a caller that then sets a default would otherwise hold this
+        # row while it waits for a writer, or a session start, that waits for
         # this row.
         await ModelConfigRepo._take_default_turn(db, org_id)
         existing = await ModelConfigRepo.get_by_name(db, org_id, name)

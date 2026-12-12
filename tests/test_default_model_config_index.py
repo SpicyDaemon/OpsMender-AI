@@ -23,6 +23,7 @@ import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.api.deps import get_current_session_factory
@@ -465,3 +466,87 @@ def test_a_cli_default_refused_by_the_index_says_so(tmp_path, monkeypatch, capsy
     # Nothing of the refused save is kept.
     saved = read(lambda db: ModelConfigRepo.get_by_name(db, _org(0), "ollama:qwen3"))
     assert saved is None
+
+
+# ---------------------------------------------------------------------------
+# The order the writers lock in (M1-236)
+# ---------------------------------------------------------------------------
+
+LOCK_IN_ID_ORDER = "ORDER BY model_configs.id FOR NO KEY UPDATE"
+
+
+@pytest.mark.parametrize("writer", ["create", "choose", "save", "save as default"])
+async def test_a_writer_of_the_default_locks_the_configs_in_id_order_first(
+    tmp_path, writer
+):
+    """An AI session start locks a workspace's configs in id order. A writer
+    of the default locks them in that order before it reads or writes one,
+    so on PostgreSQL the two cannot deadlock (run there in
+    tests/test_default_model_config_postgres.py). SQLite renders no lock, so
+    the statements are read as PostgreSQL gets them."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'order.db').as_posix()}"
+    )
+    sent: list[str] = []
+
+    @sa.event.listens_for(engine.sync_engine, "before_execute")
+    def _record(connection, statement, *args) -> None:
+        sent.append(str(statement.compile(dialect=postgresql.dialect())))
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            db.add(Organization(id=_org(0), name="Main", slug="main"))
+            await db.flush()
+            await ModelConfigRepo.create(
+                db,
+                _org(0),
+                name="old",
+                provider="ollama",
+                model_id="m",
+                is_default=True,
+            )
+            other = await ModelConfigRepo.create(
+                db, _org(0), name="other", provider="ollama", model_id="m"
+            )
+            await db.commit()
+            sent.clear()
+
+            if writer == "create":
+                await ModelConfigRepo.create(
+                    db,
+                    _org(0),
+                    name="new",
+                    provider="ollama",
+                    model_id="m",
+                    is_default=True,
+                )
+            elif writer == "choose":
+                await ModelConfigRepo.set_default(db, _org(0), other.id)
+            elif writer == "save":
+                # PUT /config/model and the CLI: the row, then the choice.
+                await ModelConfigRepo.upsert(
+                    db, _org(0), name="other", provider="ollama", model_id="m"
+                )
+                await ModelConfigRepo.set_default(db, _org(0), other.id)
+            else:
+                await ModelConfigRepo.upsert(
+                    db,
+                    _org(0),
+                    name="other",
+                    provider="ollama",
+                    model_id="m",
+                    is_default=True,
+                )
+            await db.commit()
+
+            assert await _default_names(db, _org(0)) == [
+                "new" if writer == "create" else "other"
+            ]
+    finally:
+        await engine.dispose()
+
+    on_configs = [sql for sql in sent if "model_configs" in sql]
+    assert on_configs[0].endswith(LOCK_IN_ID_ORDER), on_configs[0]
+    assert any(sql.startswith(("UPDATE", "INSERT")) for sql in on_configs)

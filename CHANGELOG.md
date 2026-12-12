@@ -1485,6 +1485,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only on Emscripten). OpsMender's own code never imported orjson, and only
   LangSmith tracing, which OpsMender does not turn on, ever called it. No
   audit ignore was added.
+- A tool result line such as `DB_PASSWORD=...` is now masked before the
+  audit log, the live session and the model see it. Tool text was masked
+  only after a bare name (`password=`, `token:`), so the value after a
+  longer name that ends in a secret's name (`DB_PASSWORD`, `PGPASSWORD`,
+  `MYSQL_ROOT_PASSWORD`, `api_token`, `secretKey`,
+  `AWS_SECRET_ACCESS_KEY`) was kept as written in an environment dump or
+  a log line. It is now replaced with `[redacted secret]`, when it is on
+  the same line and, as before, 8 or more characters long. A quoted value
+  is now masked up to its closing quote, spaces included, after any of
+  these names, when that quote is on the same line and a space, a comma, a
+  semicolon or the end of the line follows it, so the quote that opens
+  the next field (`token="...`) does not end it; before, only a first
+  word of 8 or more characters was masked. Masking a result again, as
+  Activity and the audit API do when they read a stored one, changes
+  nothing except in rare shapes where a masked value sits before a
+  colon and a quoted string, where it masks that string too, as it could
+  before. A name already masked as a JSON field, such as a Helm
+  `existingSecret` or a `nextToken` page marker, is now masked in text
+  too, so its value there also reads `[redacted secret]`. A name that goes
+  on past the secret's name (`password_policy`, `DB_PASSWORD_FILE`,
+  `secret_name`), `OLDPWD`, and an empty `DB_PASSWORD=` followed by
+  another line are kept as written. The server's log file already masked
+  these names, and its masking is unchanged.
 
 ## [1.3.0] - 2026-11-01
 

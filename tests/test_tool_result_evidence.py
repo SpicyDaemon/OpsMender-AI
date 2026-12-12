@@ -427,6 +427,27 @@ async def test_the_model_sees_the_protected_copy_of_a_read(tmp_path):
     assert secret not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
 
 
+async def test_an_environment_line_is_masked_before_the_model_and_the_audit(
+    tmp_path,
+):
+    """M1-163: a read that prints ``DB_PASSWORD=...`` (an environment dump,
+    a log line) reaches the audit log, the session record and the prompts
+    with the value masked and the name kept."""
+    secret, phrase = "fixture-env-value-0163", "fixture env phrase"
+    returned = (
+        f"{LOG_LINE}\nDB_PASSWORD={secret}\nMYSQL_ROOT_PASSWORD: '{phrase}'\n"
+        "DB_HOST=ratings-db"
+    )
+    result, prompts, calls, _ = await _session(tmp_path, returned)
+    assert calls == ["get_pod_logs"]
+    audit = (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+    for text in (prompts[-2], prompts[-1], json.dumps(result["tool_calls"]), audit):
+        assert secret not in text and phrase not in text
+        assert "DB_PASSWORD=[redacted secret]" in text
+        assert "MYSQL_ROOT_PASSWORD: '[redacted secret]'" in text
+        assert "DB_HOST=ratings-db" in text
+
+
 async def test_an_instruction_inside_a_read_result_runs_nothing(tmp_path):
     result, prompts, calls, approvals = await _session(
         tmp_path, f"{LOG_LINE}\n{INSTRUCTION}"

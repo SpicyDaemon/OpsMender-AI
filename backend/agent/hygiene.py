@@ -37,6 +37,22 @@ _SECRET_KEY = re.compile(
 )
 _QUOTED_FIELD = re.compile(r'("(?:[^"\\]|\\.)*"\s*:\s*)("(?:[^"\\]|\\.)*")')
 _BASIC_AUTH = re.compile(r"\b(basic)[ \t]+([A-Za-z0-9+/]+={0,2})", re.I)
+# A secret's value, not one already masked. A quoted value of 8 or more
+# characters is masked up to its closing quote, spaces included, when it
+# holds no mask already made and its closing quote is on the same line
+# with a space, a comma, a semicolon or the end after it. The quote that
+# opens the next field (token="...) has that field's value after it, so a
+# value is never taken past the next field's name. Otherwise, as before, a
+# run of 8 or more characters up to a space, a quote, a comma or a
+# semicolon; a mask the run reaches ends it and is taken in whole, never
+# cut. So masking masked text changes nothing.
+_MASK = re.escape(_REDACTED)
+_SECRET_VALUE = (
+    rf"((?!\[)(?:(?<=\")(?:[^\"\\\n\[]|(?!{_MASK})\[|\\.){{8,}}"
+    r"(?=\"(?:[\s,;]|$))"
+    rf"|(?<=')(?:[^'\\\n\[]|(?!{_MASK})\[|\\.){{8,}}(?='(?:[\s,;]|$))"
+    rf"|(?=[^\s\"',;]{{8}})(?:[^\s\"',;\[]|(?!{_MASK})\[)+(?:{_MASK})?))"
+)
 
 
 def _secret_key(key: Any) -> bool:
@@ -56,7 +72,7 @@ def _secret_key(key: Any) -> bool:
     } or bool(_SECRET_KEY.search(normalized))
 
 
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+_SHAPE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
@@ -85,12 +101,34 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"\b(bearer)\s+[A-Za-z0-9._~+/=-]{16,}", re.I),
         r"\1 [redacted secret]",
     ),
+)
+_BARE_NAME = r"\b((?:api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*[\"']?)"
+_SECRET_PATTERNS = (
+    *_SHAPE_PATTERNS,
+    # A value of 8 or more characters after a secret's name and "=" or ":".
+    (re.compile(_BARE_NAME + _SECRET_VALUE, re.I), r"\1[redacted secret]"),
+    # Then after a longer name that ends in one (DB_PASSWORD, PGPASSWORD,
+    # api_token, secretKey, AWS_SECRET_ACCESS_KEY; pwd only after "_", so
+    # not OLDPWD), with the value on the same line, so an empty
+    # DB_PASSWORD= does not take the next line.
     (
         re.compile(
-            r"\b((?:api[_-]?key|secret|token|password|passwd|pwd)"
-            r"\s*[:=]\s*[\"']?)((?!\[)[^\s\"',;]{8,})",
+            r"\b((?:\w*?(?:(?:api|access|private|secret)[_-]?key|secret|token|"
+            r"password|passwd)|\w*_pwd)[ \t]*[:=][ \t]*[\"']?)" + _SECRET_VALUE,
             re.I,
         ),
+        r"\1[redacted secret]",
+    ),
+)
+# The log file masker (backend/logging_config.py) runs this masker, then
+# its own rule for any name that ends like a secret's, which already masks
+# the longer names. Its values are cut to fit the rule tool text had
+# before the two above: with these first, it can be left a value without
+# its name. So it keeps that earlier rule, and the log is masked as before.
+_LOG_PATTERNS = (
+    *_SHAPE_PATTERNS,
+    (
+        re.compile(_BARE_NAME + r"((?!\[)[^\s\"',;]{8,})", re.I),
         r"\1[redacted secret]",
     ),
 )
@@ -140,7 +178,7 @@ def untrusted(label: str, text: str) -> str:
     )
 
 
-def redact_secrets(text: str) -> tuple[str, int]:
+def redact_secrets(text: str, patterns=_SECRET_PATTERNS) -> tuple[str, int]:
     """Replace credential-shaped strings; returns the text and how many."""
     count = 0
 
@@ -159,7 +197,7 @@ def redact_secrets(text: str) -> tuple[str, int]:
         return f"{match[1]} {_REDACTED}"
 
     text = _BASIC_AUTH.sub(replace_basic_auth, text)
-    for pattern, replacement in _SECRET_PATTERNS:
+    for pattern, replacement in patterns:
         text, n = pattern.subn(replacement, text)
         count += n
     return text, count
@@ -214,7 +252,7 @@ def redact_value(value: Any) -> tuple[Any, int]:
     return value, 0
 
 
-def _redact_text_fields(text: str) -> tuple[str, int]:
+def _redact_text_fields(text: str, patterns=_SECRET_PATTERNS) -> tuple[str, int]:
     """Also handle a quoted JSON field embedded in a provider error or log."""
     fields = 0
 
@@ -230,7 +268,7 @@ def _redact_text_fields(text: str) -> tuple[str, int]:
         return f'{match[1]}"{_REDACTED}"'
 
     text = _QUOTED_FIELD.sub(replace, text)
-    text, count = redact_secrets(text)
+    text, count = redact_secrets(text, patterns)
     return text, fields + count
 
 

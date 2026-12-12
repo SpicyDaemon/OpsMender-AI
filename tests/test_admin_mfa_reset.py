@@ -12,6 +12,7 @@ who reset it and when.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
@@ -23,7 +24,7 @@ from sqlalchemy import select
 
 from backend.api.auth import hash_password
 from backend.db.models import AuditEntry, InAppNotification, Organization, UserMFA
-from backend.db.repos import TeamRepo, UserMFARepo, UserRepo
+from backend.db.repos import InAppNotificationRepo, TeamRepo, UserMFARepo, UserRepo
 from tests.test_api import (
     TEST_ORG_ID,
     _enable_mfa,
@@ -241,6 +242,33 @@ async def test_the_entry_says_what_was_cleared(app, client, auth_headers, confir
     assert len(await _notices(app)) == 1
 
 
+async def test_a_notice_the_database_refuses_leaves_the_reset_whole(
+    app, client, auth_headers, monkeypatch, caplog
+):
+    """The notice is written in a savepoint: when its insert fails, the
+    reset and its one entry still commit, and no generic entry appears."""
+    ada_id, ada = await _person(client, "ada")
+    await _enable_mfa(client, ada)
+    insert = InAppNotificationRepo.create
+
+    async def refused_insert(db, *args, **kwargs):
+        # A row the database refuses at the insert (NOT NULL).
+        return await insert(db, *args, **{**kwargs, "category": None})
+
+    monkeypatch.setattr(InAppNotificationRepo, "create", refused_insert)
+    earlier = {entry.id for entry in await _entries(app)}
+
+    with caplog.at_level(logging.ERROR):
+        resp = await _reset(client, ada_id, auth_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert await _mfa_row(app, ada_id) is None
+    added = [entry for entry in await _entries(app) if entry.id not in earlier]
+    assert [entry.entry_type for entry in added] == ["mfa_reset"]
+    assert await _notices(app) == []
+    assert "Failed to emit in-app notification" in caplog.text
+
+
 async def test_a_workspace_that_requires_mfa_asks_them_to_set_it_up_again(
     app, client, auth_headers
 ):
@@ -288,16 +316,23 @@ async def test_only_an_administrator_can_reset(app, client, auth_headers):
 
 async def test_an_api_token_cannot_reset_even_an_admins(app, client, auth_headers):
     """A reset and a temporary password together sign anyone in without
-    their second factor, so a stolen admin token must not do both."""
+    their second factor, so a token must not do both."""
+    admin_id = await _my_id(client, auth_headers)
     ada_id, ada = await _person(client, "ada")
     await _enable_mfa(client, ada)
+    bob_id, _ = await _person(client, "bob")
     token = await _api_token(client, auth_headers, role="admin")
     before = await _mfa_row(app, ada_id)
 
-    refused = await _reset(client, ada_id, token)
+    # The same answer for an unknown id, someone with MFA, someone without
+    # and the token's own admin: it tells a token nothing of who exists.
+    for user_id in (uuid.uuid4(), ada_id, bob_id, admin_id):
+        refused = await _reset(client, user_id, token)
+        assert (refused.status_code, refused.json()) == (
+            403,
+            {"detail": TOKEN_REFUSED},
+        ), user_id
 
-    assert refused.status_code == 403, refused.text
-    assert refused.json() == {"detail": TOKEN_REFUSED}
     after = await _mfa_row(app, ada_id)
     assert after is not None and after.enabled_at is not None
     assert after.recovery_codes == before.recovery_codes

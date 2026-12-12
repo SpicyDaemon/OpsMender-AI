@@ -482,6 +482,36 @@ describe("Integrations page", () => {
     );
   });
 
+  it("keeps a token saved under another name its adapter reads", async () => {
+    // Saved through the API as access_token, which the kinds API lists
+    // for Custom HTTP's token (M1-227).
+    const { items } = await apiMocks.listIntegrationKinds();
+    const custom = items.find((item: { kind: string }) => item.kind === "custom");
+    custom.credential_fields.pat[0].read_order = ["token", "access_token"];
+    apiMocks.listIntegrationConnectors.mockResolvedValue({
+      items: [{ ...connector, auth_keys: ["access_token"] }],
+      total: 1,
+    });
+    const user = userEvent.setup();
+    render(<IntegrationsPage />);
+    expect(await screen.findByText("Status API")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    await waitFor(() =>
+      expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledWith(
+        connector.id,
+        expect.not.objectContaining({ auth: expect.anything() }),
+      ),
+    );
+
+    // Without that saved name the token is missing again.
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    await user.click(screen.getByRole("button", { name: "Save integration" }));
+    expect(await screen.findByText("Token is required.")).toBeTruthy();
+    expect(apiMocks.updateIntegrationConnector).toHaveBeenCalledTimes(1);
+  });
+
   it("leaves request headers out until they are entered", async () => {
     const user = userEvent.setup();
     render(<IntegrationsPage />);

@@ -834,6 +834,12 @@ export interface IntegrationField {
   doc_url: string | null;
   options: Array<{ value: string; label: string }>;
   default: unknown;
+  /**
+   * Every name the adapter reads for this required credential, in its
+   * order, this field's own name included; empty when only that name
+   * counts. Absent from a server older than this field.
+   */
+  read_order?: string[];
 }
 
 export interface IntegrationKind {

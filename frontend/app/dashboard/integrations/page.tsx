@@ -691,7 +691,12 @@ export default function IntegrationsPage() {
         (field) =>
           field.required &&
           !fieldValue(credentialValues, field).trim() &&
-          !savedCredentialKeys.includes(field.name),
+          // Kept under its own name or another its adapter reads for it.
+          !(field.read_order?.length ? field.read_order : [field.name]).some(
+            (key) =>
+              savedCredentialKeys.includes(key) &&
+              !removedCredentialKeys.includes(key),
+          ),
       );
       if (missingCredential) {
         throw new Error(`${missingCredential.label} is required.`);

@@ -191,6 +191,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   someone in their workspace, and not their own MFA (HTTP 400); someone
   without MFA gets HTTP 409 and nothing changes. `GET /auth/users/{id}`
   now says whether MFA is on when an admin asks.
+- The kinds API (`GET /integrations/kinds`) now lists the other names a
+  required credential is taken under, so an API client can find out what
+  the required-credential check accepts. Each credential field carries
+  `read_order`: every name the check takes for it, in the order the
+  kind's adapter reads them, the field's own name included, for example
+  `["token", "access_token"]` for GitLab's token and
+  `["installation_token", "app_id"]` for a GitHub App's App ID, or an
+  empty list when only its own name counts. It is read from the table the
+  check uses. Of the names set, the first listed is the one judged, so it
+  must hold the credential, and request headers listed in a Kubernetes
+  token's place must carry one. Ansible's username and password, which
+  the check takes together under the token method when no token is set,
+  are not listed. Nothing else in the answer changes, and only an admin
+  reads it, as before. The connector form no longer says a credential is
+  required when the connector it edits keeps it under another listed
+  name.
 
 ### Changed
 

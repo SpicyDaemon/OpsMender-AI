@@ -1505,6 +1505,19 @@ class IntegrationFieldResponse(BaseModel):
     doc_url: Optional[str] = None
     options: list[IntegrationFieldOptionResponse] = Field(default_factory=list)
     default: Any = None
+    # The other names a required credential is taken under (M1-227).
+    read_order: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Every name the required-credential check takes for this "
+            "credential, in the order the kind's adapter reads them, this "
+            "field's own name included; empty when only that name counts. "
+            "The first of these given a non-empty value is the one judged, "
+            "so it must hold the credential: a value of only spaces does "
+            "not, and request headers in another credential's place must "
+            "carry one. Names taken only together are not listed."
+        ),
+    )
 
 
 class IntegrationKindResponse(BaseModel):

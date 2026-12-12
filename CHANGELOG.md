@@ -1240,31 +1240,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own decision.
 - An AI session no longer calls a tool after a Stop. The Stop cancels the
   app's run on a single-process install, but not a run on a distributed
-  worker, and nothing in that run read the session before a tool call:
-  each call it still had to make was sent after the Stop, an approved
-  action included. The app's run now reads its session before each tool
-  call of its plans, at every tier, and before each step of a Skill's own
-  workflow, as a CLI run does. Once a person has stopped or cancelled the
-  session, or it no longer exists, the call is not sent, and the audit
-  log records its end with "the session was stopped; the call was not
-  sent". A read that fails lets the call run as before and logs a
-  warning. The undo calls of the Tier 0 automatic rollback are not
-  checked this way. No rollback, the automatic one or one an
-  administrator starts, undoes a call that was not sent; before, both
-  sent the undo of a call the run had held back. An approval answered
-  just before a Stop was also handed to the run waiting on it, which read
-  it at its next check, about a second later, and ran the action, planned
-  again on a redirect, or ran the step of a Skill workflow. Such a wait
-  now ends as a wait the Stop cut short does, whatever the answer was:
-  the action is blocked with "the session was stopped during the approval
-  wait" as its reason (a cancel, and for a CLI run an Override, is named
-  the same way), the request keeps the answer as it was given and the
+  worker, and nothing in that run read the session before a tool call: each
+  call it still had to make was sent after the Stop, an approved action
+  included. The app's run now reads its session before each tool call of its
+  plans, at every tier, and before each step of a Skill's own workflow, as a
+  CLI run does. Once a person has stopped or cancelled the session, or it no
+  longer exists, the call is not sent, and the audit log records its end
+  with "the session was stopped; the call was not sent". A read that fails
+  lets the call run as before and logs a warning. The undo calls of the Tier
+  0 automatic rollback are not checked this way. No rollback, the automatic
+  one or one an administrator starts, undoes a call that was not sent. An
+  approval answered just before a Stop was also handed to the run waiting on
+  it, which read it at its next check, about a second later, and ran the
+  action, planned again on a redirect, or ran the step of a Skill workflow.
+  Such a wait now ends as a wait the Stop cut short does, whatever the
+  answer was: the action is blocked with "the session was stopped during the
+  approval wait" as its reason (a cancel, and for a CLI run an Override, is
+  named the same way), the request keeps the answer as it was given and the
   session stays as the Stop left it. A CLI run records such an action as
-  blocked, where it recorded its call as not sent. A call already in
-  flight when the Stop lands still completes. A run on a worker still
-  asks the model for its summary after a Stop and then writes its own end
-  over the stopped session, as before, and an Override does not end such
-  a run.
+  blocked, where it recorded its call as not sent. A call already in flight
+  when the Stop lands still completes. A run on a worker still asks the
+  model for its summary after a Stop and then writes its own end over the
+  stopped session, as before, and an Override does not end such a run.
 - With `OPSMENDER_MCP_JSON_SYNC` on, saving or deleting an MCP server no
   longer leaves `mcp.json` as it was while one server's stored environment
   values cannot be read with this server's secret key. The export failed

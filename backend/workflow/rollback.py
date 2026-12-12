@@ -98,37 +98,69 @@ def _not_sent(entry: Any) -> bool:
     return isinstance(result, dict) and result.get(NOT_SENT_FIELD) is True
 
 
+def _kind(entry: Any) -> tuple[Any, str | None]:
+    """An audit entry's type and tool name."""
+    entry_type = _entry_value(entry, "entry_type")
+    if hasattr(entry_type, "value"):
+        entry_type = entry_type.value
+    tool_name = _entry_value(entry, "tool_name")
+    return entry_type, (str(tool_name) if tool_name else None)
+
+
+def _starts_not_sent(entries: list[Any]) -> set[int]:
+    """The positions of the starts whose own end records the call as not
+    sent (M1-231). A run's calls are sequential, so a call's own start is
+    the latest start of the same tool not yet paired with an end before
+    it. A start that has no end of its own (a call the executor's own tier
+    check refused, a rollback attempt that failed, both closed by
+    ``tool_call_blocked``, or a run cut off mid-call) stays unpaired below
+    the later ones, so it never takes a later call's end here."""
+    unpaired: dict[str, list[int]] = {}
+    not_sent: set[int] = set()
+    for index, entry in enumerate(entries):
+        entry_type, tool_name = _kind(entry)
+        if tool_name is None:
+            continue
+        if entry_type == "tool_call_start":
+            unpaired.setdefault(tool_name, []).append(index)
+        elif entry_type == "tool_call_end":
+            starts = unpaired.get(tool_name)
+            own = starts.pop() if starts else None
+            if own is not None and _not_sent(entry):
+                not_sent.add(own)
+    return not_sent
+
+
 def reconstruct_tool_calls(entries: Iterable[Any]) -> list[dict[str, Any]]:
     """Rebuild successful tool calls from an audit trail.
 
     Accepts either ORM rows / dataclass entries with attributes or plain
     dicts. A rollback candidate is a ``tool_call_start`` entry with
     ``permitted=True`` that has a matching ``tool_call_end`` later in the
-    same session history. An end that records the call as not sent (the
-    run held it back after a Stop) matches no start, so a call that never
-    reached the tool is never undone (M1-231).
+    same session history: the ends of a tool go to its earliest starts.
+
+    A call the run held back after a Stop never reached the tool (M1-231):
+    its start (``_starts_not_sent``) is never a candidate, whatever comes
+    before or after it, and its end, which records it as not sent, goes to
+    no start. A history with no such end is rebuilt exactly as before, a
+    start with no end of its own included: it is a candidate when its tool
+    has an end left over for it.
     """
-    ends_by_tool: dict[str, int] = {}
     entries_list = list(entries)
+    not_sent = _starts_not_sent(entries_list)
+    ends_by_tool: dict[str, int] = {}
     for entry in entries_list:
-        entry_type = _entry_value(entry, "entry_type")
-        tool_name = _entry_value(entry, "tool_name")
-        if hasattr(entry_type, "value"):
-            entry_type = entry_type.value
+        entry_type, tool_name = _kind(entry)
         if entry_type == "tool_call_end" and tool_name and not _not_sent(entry):
-            ends_by_tool[str(tool_name)] = ends_by_tool.get(str(tool_name), 0) + 1
+            ends_by_tool[tool_name] = ends_by_tool.get(tool_name, 0) + 1
 
     tool_calls: list[dict[str, Any]] = []
-    for entry in entries_list:
-        entry_type = _entry_value(entry, "entry_type")
-        tool_name = _entry_value(entry, "tool_name")
-        if hasattr(entry_type, "value"):
-            entry_type = entry_type.value
-        if entry_type != "tool_call_start" or not tool_name:
+    for index, entry in enumerate(entries_list):
+        entry_type, tool_name = _kind(entry)
+        if entry_type != "tool_call_start" or not tool_name or index in not_sent:
             continue
         if not bool(_entry_value(entry, "permitted")):
             continue
-        tool_name = str(tool_name)
         if ends_by_tool.get(tool_name, 0) <= 0:
             continue
         ends_by_tool[tool_name] -= 1

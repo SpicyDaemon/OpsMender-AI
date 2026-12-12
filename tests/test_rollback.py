@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -261,32 +262,159 @@ class TestReconstructToolCalls:
             }
         ]
 
-    async def test_a_call_held_back_after_a_stop_is_not_reconstructed(
-        self, tmp_path, skill_def
-    ):
-        # M1-231: once a person stopped the session, a run's tool caller
-        # raises SessionStoppedError after audited_tool_call wrote the call's
-        # start. Its end is marked not sent, so the call is no candidate; one
-        # of the same tool that was sent before it still is.
-        logger = AuditLogger(tmp_path / "audit.jsonl")
 
-        async def sent(_session, _tool, _params):
-            return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+# ---------------------------------------------------------------------------
+# M1-231: a call the run held back after a Stop is never undone
+# ---------------------------------------------------------------------------
 
-        async def held_back(_session, _tool, _params):
-            raise SessionStoppedError("the session was stopped; the call was not sent")
+# Calls in the order a run made them: (tool, node, sent or held back). Once a
+# person stopped the session, the run's tool caller raises
+# SessionStoppedError after audited_tool_call wrote the call's start; its end
+# is marked not sent.
+HELD_BACK_ORDERS = {
+    "sent then held": [("cordon_node", "n1", True), ("cordon_node", "n2", False)],
+    "held then sent": [("cordon_node", "n1", False), ("cordon_node", "n2", True)],
+    "two held": [("cordon_node", "n1", False), ("cordon_node", "n2", False)],
+    "sent, held, sent": [
+        ("cordon_node", "n1", True),
+        ("cordon_node", "n2", False),
+        ("cordon_node", "n3", True),
+    ],
+    "held, sent, held": [
+        ("cordon_node", "n1", False),
+        ("cordon_node", "n2", True),
+        ("cordon_node", "n3", False),
+    ],
+    "held, another tool, sent": [
+        ("cordon_node", "n1", False),
+        ("uncordon_node", "n9", True),
+        ("cordon_node", "n2", True),
+    ],
+}
 
-        for node, caller in (("n1", sent), ("n2", held_back)):
-            await audited_tool_call(
-                session=None,
-                tool_name="cordon_node",
-                tool_parameters={"node": node},
-                session_id="s1",
-                tier=0,
-                skill_def=skill_def,
-                logger=logger,
-                tool_caller=caller,
+
+@pytest.mark.parametrize("order", list(HELD_BACK_ORDERS))
+async def test_only_the_calls_that_were_sent_are_reconstructed(
+    tmp_path, skill_def, order
+):
+    logger = AuditLogger(tmp_path / "audit.jsonl")
+
+    async def sent(_session, _tool, _params):
+        return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+    async def held_back(_session, _tool, _params):
+        raise SessionStoppedError("the session was stopped; the call was not sent")
+
+    for tool, node, was_sent in HELD_BACK_ORDERS[order]:
+        await audited_tool_call(
+            session=None,
+            tool_name=tool,
+            tool_parameters={"node": node},
+            session_id="s1",
+            tier=0,
+            skill_def=skill_def,
+            logger=logger,
+            tool_caller=sent if was_sent else held_back,
+        )
+
+    tool_calls = reconstruct_tool_calls(logger.read_by_session("s1"))
+    assert [(c["tool_name"], c["tool_parameters"]["node"]) for c in tool_calls] == [
+        (tool, node) for tool, node, was_sent in HELD_BACK_ORDERS[order] if was_sent
+    ]
+
+
+def _main_reconstruct(entries):
+    """reconstruct_tool_calls as on main before M1-231: the ends of a tool go
+    to its earliest starts, with nothing marked not sent."""
+    entries = list(entries)
+    ends: dict[str, int] = {}
+    for entry in entries:
+        if entry["entry_type"] == "tool_call_end":
+            ends[entry["tool_name"]] = ends.get(entry["tool_name"], 0) + 1
+    found = []
+    for entry in entries:
+        name = entry["tool_name"]
+        if entry["entry_type"] != "tool_call_start" or ends.get(name, 0) <= 0:
+            continue
+        ends[name] -= 1
+        found.append((name, entry["tool_parameters"]))
+    return found
+
+
+# What one event writes to the audit log: a call sent (its end), answered
+# with an error, refused by the executor's own tier check or cut off mid-call
+# (a start with no end), a rollback attempt that succeeded, failed or was
+# skipped, and a call held back after a Stop.
+_ENDS = {
+    "sent": {"content": []},
+    "error": {"error": "the provider failed"},
+    "undo": {"rollback_of": "x", "outcome": "succeeded"},
+    "held": {"error": "the session was stopped", "not_sent": True},
+}
+_EVENTS = [
+    (kind, tool)
+    for kind in (
+        "sent",
+        "error",
+        "blocked",
+        "cut off",
+        "undo",
+        "undo failed",
+        "undo skipped",
+        "held",
+    )
+    for tool in ("A", "B")
+]
+
+
+def _history(events):
+    entries = []
+    for number, (kind, tool) in events:
+        params = {"n": number}
+        if kind.startswith("undo"):
+            params["_rollback_of"] = "x"
+        if kind != "undo skipped":
+            entries.append(
+                {
+                    "entry_type": "tool_call_start",
+                    "tool_name": tool,
+                    "permitted": True,
+                    "tool_parameters": params,
+                }
             )
+        if kind in _ENDS:
+            entries.append(
+                {
+                    "entry_type": "tool_call_end",
+                    "tool_name": tool,
+                    "result": _ENDS[kind],
+                }
+            )
+        elif kind != "cut off":
+            entries.append(
+                {
+                    "entry_type": "tool_call_blocked",
+                    "tool_name": tool,
+                    "permitted": False,
+                }
+            )
+    return entries
 
-        tool_calls = reconstruct_tool_calls(logger.read_by_session("s1"))
-        assert [call["tool_parameters"] for call in tool_calls] == [{"node": "n1"}]
+
+def test_a_history_is_rebuilt_as_main_rebuilds_it_without_its_held_calls():
+    # Every history of up to three events: with no call held back the
+    # candidates and their order are main's; with some, they are what main
+    # returns for the same history with the held calls taken out, so no held
+    # call is ever a candidate and every other start keeps main's pairing.
+    histories = 0
+    for length in (1, 2, 3):
+        for events in itertools.product(_EVENTS, repeat=length):
+            numbered = list(enumerate(events))
+            found = [
+                (c["tool_name"], c["tool_parameters"])
+                for c in reconstruct_tool_calls(_history(numbered))
+            ]
+            kept = [(n, e) for n, e in numbered if e[0] != "held"]
+            assert found == _main_reconstruct(_history(kept)), events
+            histories += 1
+    assert histories == 16 + 16**2 + 16**3

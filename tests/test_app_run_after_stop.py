@@ -125,10 +125,12 @@ steps:
 
 
 class _Server:
-    """The MCP server: lists the skill's tools and records each call."""
+    """The MCP server: lists the skill's tools and records each call, by
+    name and with its arguments."""
 
     def __init__(self, on_call=None) -> None:
         self.calls: list[str] = []
+        self.args: list[tuple[str, dict]] = []
         self.on_call = on_call
 
     async def list_tools(self):
@@ -147,6 +149,7 @@ class _Server:
 
     async def call_tool(self, name, arguments=None):
         self.calls.append(name)
+        self.args.append((name, dict(arguments or {})))
         if self.on_call is not None:
             await self.on_call(name)
         return CallToolResult(
@@ -171,12 +174,12 @@ class _Planner:
 
 class _SlowVerifier(_Planner):
     """A planner whose answer to the verify prompt takes longer than the
-    Tier 0 node clock (one second here), so the run ends timed out and the
-    automatic rollback runs."""
+    Tier 0 node clock (two seconds here, ``_tier0_clock``), so the run ends
+    timed out and the automatic rollback runs."""
 
     def invoke(self, prompt: str) -> str:
         if "verifying incident remediation" in prompt:
-            time.sleep(1.5)
+            time.sleep(2.5)
         return super().invoke(prompt)
 
 
@@ -541,7 +544,7 @@ async def test_a_connector_call_after_a_stop_is_not_sent(app, monkeypatch):
 
 
 def _tier0_clock(app) -> None:
-    app.state.config.tier0.max_node_seconds = 1
+    app.state.config.tier0.max_node_seconds = 2
     app.state.config.tier0.max_session_seconds = 60
 
 
@@ -615,3 +618,104 @@ async def test_the_rollback_route_after_a_stop_undoes_only_what_was_sent(
     assert live.status_code == 200, live.text
     assert live.json()["attempted"] == 1
     assert server.calls == ["cordon_node", "uncordon_node"]
+
+
+# A run stopped after cordon_node(n1): uncordon_node(n2) is held back. Node n2
+# is never touched by the AI, so no rollback may send cordon_node(n2).
+PAIR = [
+    {"tool_name": "cordon_node", "tool_parameters": {"node": "n1"}},
+    {"tool_name": "uncordon_node", "tool_parameters": {"node": "n2"}},
+]
+# An undo call's arguments, as the rollbacks write them to the audit log and
+# a later rollback sends them again.
+N1_UNDONE = {"node": "n1", "_rollback_of": "cordon_node"}
+
+
+async def _route(client, admin_headers, session_id, server) -> list:
+    """The administrator's rollback; the calls it sent."""
+    before = len(server.args)
+    response = await client.post(
+        f"/sessions/{session_id}/rollback",
+        json={"dry_run": False, "mcp_server": "lab"},
+        headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    return server.args[before:]
+
+
+async def test_the_rollback_route_after_the_automatic_one_never_touches_n2(
+    app, client, admin_headers, monkeypatch
+):
+    factory = app.state.session_factory
+    _tier0_clock(app)
+    session_id = await _session(app, tier=0)
+    server = _Server(_stop_after(factory, session_id, "cordon_node"))
+    await _run(
+        app,
+        monkeypatch,
+        session_id,
+        plan=PAIR,
+        server=server,
+        planner=_SlowVerifier(PAIR),
+    )
+    # The run, then the automatic rollback of what it sent.
+    assert server.args == [
+        ("cordon_node", {"node": "n1"}),
+        ("uncordon_node", {"node": "n1"}),
+    ]
+
+    app.dependency_overrides[get_mcp_pool] = lambda: _FakePool(server, "lab")
+    # The route rebuilds the run's cordon_node(n1) and the automatic undo
+    # uncordon_node(n1) and undoes both, as on main for any call that was
+    # sent (a rollback undoing an earlier undo predates M1-231). The held
+    # uncordon_node(n2) is not rebuilt.
+    assert await _route(client, admin_headers, session_id, server) == [
+        ("cordon_node", N1_UNDONE),
+        ("uncordon_node", {"node": "n1"}),
+    ]
+
+
+async def test_the_rollback_route_twice_after_a_stop_never_touches_n2(
+    app, client, admin_headers, monkeypatch
+):
+    factory = app.state.session_factory
+    session_id = await _session(app, tier=0)
+    server = _Server(_stop_after(factory, session_id, "cordon_node"))
+    await _run(app, monkeypatch, session_id, plan=PAIR, server=server)
+    assert server.args == [("cordon_node", {"node": "n1"})]
+
+    app.dependency_overrides[get_mcp_pool] = lambda: _FakePool(server, "lab")
+    assert await _route(client, admin_headers, session_id, server) == [
+        ("uncordon_node", {"node": "n1"})
+    ]
+    # The second call also undoes the first call's undo, as on main.
+    assert await _route(client, admin_headers, session_id, server) == [
+        ("cordon_node", N1_UNDONE),
+        ("uncordon_node", {"node": "n1"}),
+    ]
+
+
+async def test_the_rollback_route_twice_with_no_stop_is_as_before(
+    app, client, admin_headers, monkeypatch
+):
+    # Both calls were sent: the route undoes both, and a second call undoes
+    # the first call's undo calls too, exactly as on main.
+    session_id = await _session(app, tier=0)
+    server = _Server()
+    await _run(app, monkeypatch, session_id, plan=PAIR, server=server)
+    assert server.args == [
+        ("cordon_node", {"node": "n1"}),
+        ("uncordon_node", {"node": "n2"}),
+    ]
+
+    app.dependency_overrides[get_mcp_pool] = lambda: _FakePool(server, "lab")
+    assert await _route(client, admin_headers, session_id, server) == [
+        ("cordon_node", {"node": "n2"}),
+        ("uncordon_node", {"node": "n1"}),
+    ]
+    assert await _route(client, admin_headers, session_id, server) == [
+        ("cordon_node", N1_UNDONE),
+        ("uncordon_node", {"node": "n2", "_rollback_of": "uncordon_node"}),
+        ("cordon_node", {"node": "n2"}),
+        ("uncordon_node", {"node": "n1"}),
+    ]

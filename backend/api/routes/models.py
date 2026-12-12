@@ -36,6 +36,14 @@ router = APIRouter(prefix="/models", tags=["models"])
 # request open. Local models can be slow on first token, so allow some room.
 _MODEL_TEST_TIMEOUT_SECONDS = 20.0
 
+# The writers here take turns on a workspace's default. One that does not (SQL
+# by hand, or an earlier release still running) can add a new config as the
+# default at the same moment, and the one-default index then refuses this
+# write (M1-220).
+DEFAULT_CHANGED_MEANWHILE = (
+    "The default model config was changed at the same time. Try again."
+)
+
 
 def _save_response(config, warnings) -> ModelConfigSaveResponse:
     return ModelConfigSaveResponse(
@@ -410,7 +418,13 @@ async def set_default_model_config(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Model config not found",
         )
-    await ModelConfigRepo.set_default(db, org_id, config_id)
+    try:
+        await ModelConfigRepo.set_default(db, org_id, config_id)
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=DEFAULT_CHANGED_MEANWHILE
+        ) from exc
     await db.commit()
     refreshed = await ModelConfigRepo.get_by_id(db, org_id, config_id)
     if refreshed is None:

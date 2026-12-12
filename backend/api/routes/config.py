@@ -10,10 +10,12 @@ import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.auth import get_current_org, require_role
 from backend.api.deps import get_db
+from backend.api.routes.models import DEFAULT_CHANGED_MEANWHILE
 from backend.auth.roles import request_role
 from backend.api.schemas import (
     ConfigResponse,
@@ -325,7 +327,13 @@ async def update_model_config(
         temperature=body.temperature,
         max_concurrent_sessions=body.max_concurrent_sessions,
     )
-    await ModelConfigRepo.set_default(db, org_id, cfg.id)
+    try:
+        await ModelConfigRepo.set_default(db, org_id, cfg.id)
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=DEFAULT_CHANGED_MEANWHILE
+        ) from exc
     refreshed = await ModelConfigRepo.get_by_id(db, org_id, cfg.id)
     if refreshed is None:
         raise HTTPException(

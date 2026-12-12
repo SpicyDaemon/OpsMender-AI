@@ -1968,6 +1968,37 @@ class ApprovalRequestRepo:
 
 class ModelConfigRepo:
     @staticmethod
+    async def _take_default_turn(db: AsyncSession, org_id: uuid.UUID) -> None:
+        """Hold the workspace's row until the transaction ends, so writers of
+        its default take turns: the next one clears this one's default
+        instead of tripping the one-default index (M1-220). FOR NO KEY UPDATE
+        on PostgreSQL, which rows naming the workspace do not wait on; SQLite
+        has one writer at a time and renders no lock.
+        """
+        await db.execute(
+            select(Organization.id)
+            .where(Organization.id == org_id)
+            .with_for_update(key_share=True)
+        )
+
+    @staticmethod
+    async def _clear_defaults(
+        db: AsyncSession, org_id: uuid.UUID, *, but: uuid.UUID | None = None
+    ) -> None:
+        """Take the workspace's turn, then clear the flag on its configs (all
+        but ``but``), before the caller sets the new default. Every row, not
+        only those marked default: a config that a writer that does not take
+        turns marks meanwhile is then cleared too, once that writer commits
+        (a row it inserts meanwhile is not, and the index refuses the new
+        default instead).
+        """
+        await ModelConfigRepo._take_default_turn(db, org_id)
+        stmt = update(ModelConfig).where(ModelConfig.org_id == org_id)
+        if but is not None:
+            stmt = stmt.where(ModelConfig.id != but)
+        await db.execute(stmt.values(is_default=False))
+
+    @staticmethod
     async def create(
         db: AsyncSession,
         org_id: uuid.UUID,
@@ -1984,13 +2015,9 @@ class ModelConfigRepo:
         max_concurrent_sessions: int | None = None,
         is_default: bool = False,
     ) -> ModelConfig:
-        # One default per workspace: a new default clears the others.
+        # One default per workspace: a new default clears the others first.
         if is_default:
-            await db.execute(
-                update(ModelConfig)
-                .where(ModelConfig.org_id == org_id)
-                .values(is_default=False)
-            )
+            await ModelConfigRepo._clear_defaults(db, org_id)
         cfg = ModelConfig(
             org_id=org_id,
             name=name,
@@ -2144,13 +2171,7 @@ class ModelConfigRepo:
     async def set_default(
         db: AsyncSession, org_id: uuid.UUID, config_id: uuid.UUID
     ) -> None:
-        await db.execute(
-            update(ModelConfig)
-            .where(ModelConfig.org_id == org_id)
-            .where(ModelConfig.org_id == org_id)
-            .where(ModelConfig.org_id == org_id)
-            .values(is_default=False)
-        )
+        await ModelConfigRepo._clear_defaults(db, org_id)
         await db.execute(
             update(ModelConfig)
             .where(ModelConfig.org_id == org_id)
@@ -2177,6 +2198,11 @@ class ModelConfigRepo:
         max_concurrent_sessions: int | None = None,
         is_default: bool = False,
     ) -> ModelConfig:
+        # It writes is_default either way, so it takes the workspace's turn
+        # before it changes a row: a caller that then sets a default would
+        # otherwise hold this row while it waits for a writer that waits for
+        # this row.
+        await ModelConfigRepo._take_default_turn(db, org_id)
         existing = await ModelConfigRepo.get_by_name(db, org_id, name)
         if existing is None:
             return await ModelConfigRepo.create(
@@ -2195,12 +2221,7 @@ class ModelConfigRepo:
                 is_default=is_default,
             )
         if is_default:
-            await db.execute(
-                update(ModelConfig)
-                .where(ModelConfig.org_id == org_id)
-                .where(ModelConfig.id != existing.id)
-                .values(is_default=False)
-            )
+            await ModelConfigRepo._clear_defaults(db, org_id, but=existing.id)
         stmt = (
             update(ModelConfig)
             .where(ModelConfig.org_id == org_id)

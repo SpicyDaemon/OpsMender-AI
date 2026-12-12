@@ -250,17 +250,26 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   replaces it with the file's otherwise, which its log and `opsmender mcp
   reload` report.
 - With `OPSMENDER_MCP_JSON_SYNC` on, each save or removal of an MCP server
-  writes `mcp.json` without a server whose environment values cannot be
-  read, and the log names it as left out, so the file is partial; the
-  other servers are written as before. A start then keeps that server as
-  it is stored, as it keeps every server the file does not list, also once
-  its values can be read again (an entry without them would remove them
-  then), and does not put back what was changed on the page meanwhile.
-  `opsmender mcp export` writes the same file, names the server and exits
-  with 1. A server whose token alone cannot be read is written as before
-  (the file never holds a token). `opsmender mcp reload --prune` deletes a
-  server the file does not list, so do not prune while one is left out.
-  The next save after its values can be read again writes it back.
+  writes every server to `mcp.json` as it is stored, except one whose
+  environment values cannot be read: that server keeps its entry as the
+  file holds it, written when its values could be read, with them in
+  plain text, or is left out when the file has no entry for it. The log
+  names it each time and says which. A start then applies that entry as
+  any other: its environment values replace the unreadable ones, which
+  makes the server readable again even when the key that saved them is
+  lost, unless its token cannot be read either and the entry sets none.
+  While its values cannot be read the server cannot be saved from the page
+  or the API without entering or removing them, so its entry falls behind
+  only if the file was changed by hand or not written since the server
+  last changed. A server left out is kept as stored. When the file cannot
+  be parsed, nothing is written while such a server needs its entry.
+  `opsmender mcp export` does the same, names each such server and exits
+  with 1; when one has no entry to keep, it writes nothing. A server whose
+  token alone cannot be read is written as before; the export never writes
+  a token (the reconcile reads one from an entry's `Authorization` header
+  or `opsmender.token` that you write). `opsmender mcp reload --prune`
+  never deletes a server whose stored values cannot be read: it names it
+  and exits with 1.
 - Stop every process of the earlier release, every role of a distributed
   deployment, before the new release's server or `api` role starts. Once it
   has started, a process of the earlier release still running finds no token

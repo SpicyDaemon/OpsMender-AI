@@ -2495,12 +2495,16 @@ async def _run_mcp(cfg: Config, args: argparse.Namespace) -> int:
         syncer = MCPJSONSyncer(factory, path=path, enabled=True)
 
         if args.mcp_command == "export":
-            # A server left out is named, and the file still lists the others.
-            left_out = await syncer.export_org(org_id)
-            for message in left_out:
+            # A server it cannot read keeps its entry in the file; without
+            # one to keep, nothing is written (M1-223).
+            exported = await syncer.export_org(org_id, keep_all=True)
+            for message in exported.unreadable:
                 print(f"opsmender mcp: {message}", file=sys.stderr)
+            if exported.unreadable and not exported.written:
+                print("opsmender mcp: Nothing was exported.", file=sys.stderr)
+                return 1
             print(f"Exported MCP servers for org {org_id} to {path}")
-            return 1 if left_out else 0
+            return 1 if exported.unreadable else 0
 
         # reload
         result = await syncer.reconcile_on_startup(
@@ -2525,7 +2529,7 @@ async def _run_mcp(cfg: Config, args: argparse.Namespace) -> int:
                 print(f"    ~ {name}")
         print(f"  db-only: {len(result.db_only)}")
         for name in result.db_only:
-            marker = "-" if args.prune else "·"
+            marker = "-" if name in result.deleted else "·"
             print(f"    {marker} {name}")
         if args.prune:
             print(f"  deleted: {len(result.deleted)}")

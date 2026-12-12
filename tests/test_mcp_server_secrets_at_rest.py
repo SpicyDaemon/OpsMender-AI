@@ -525,7 +525,6 @@ class TestTheStartAndASaveAtTheSameTime:
 
 
 def test_mcp_export_names_a_server_it_cannot_read(db_url, tmp_path, capsys):
-    """It leaves the server out and writes the others (M1-223)."""
     from cli.opsmender import main
 
     _run(db_url, _save_under_another_key)
@@ -540,21 +539,10 @@ def test_mcp_export_names_a_server_it_cannot_read(db_url, tmp_path, capsys):
         main(["--config", str(env_file), "mcp", "export", "--path", str(target)])
     assert exc.value.code == 1
     _, err = capsys.readouterr()
-    assert (
-        "opsmender mcp: The stored token and environment values of MCP server "
-        "kube cannot be read with this server's secret key; enter them again. "
-        f"It was left out of {target}, so the file is partial" in err
-    )
+    assert "MCP server kube cannot be read" in err
+    assert "Nothing was exported." in err
     assert "Traceback" not in err
-    assert json.loads(target.read_text(encoding="utf-8")) == {
-        "mcpServers": {
-            "fine": {
-                "type": "http",
-                "url": "https://mcp.example.test/mcp",
-                "env": {"A": "1"},
-            }
-        }
-    }
+    assert not target.exists()
 
 
 class TestEarlierKey:

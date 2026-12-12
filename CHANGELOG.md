@@ -1082,15 +1082,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values cannot be read with this server's secret key. The export failed
   as a whole then, with a logged warning, so the next start's reconcile,
   in which the file wins, put back what had been changed on the page
-  since, brought back a server deleted there and could replace that
-  server's stored values with the file's earlier ones. Each export now
-  writes every other server as before and leaves that server out, and the
-  log names it once, with the way out, and says the file is partial. A
-  start keeps a server the file leaves out as it is stored, also once its
-  values can be read again; `opsmender mcp reload --prune` deletes it.
-  `opsmender mcp export` writes the same file, names the server and exits
-  with 1, where it wrote nothing. A server whose token alone cannot be
-  read is written as before, without its token, as every server is.
+  since and brought back a server deleted there. Each export now
+  writes every other server as it is stored and keeps that server's entry
+  as the file holds it, or leaves it out when the file has none, and the
+  log names it once, saying which, with the way out. A start still writes
+  the kept entry's values over the unreadable ones, as before, which
+  recovers them when the key that saved them is lost. When the file
+  cannot be parsed, nothing is written while it is needed for such an
+  entry. `opsmender mcp export` does the same and exits with 1, and writes
+  nothing when such a server has no entry to keep, as before. `opsmender
+  mcp reload --prune` no longer deletes a server whose stored token or
+  environment values cannot be read: it names it and exits with 1.
 
 ### Security
 

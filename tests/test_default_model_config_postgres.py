@@ -3,13 +3,15 @@ per workspace.
 
 The migration keeps the default the server used, clears the flag on the
 others and builds the index the models declare, which refuses a second
-default; its downgrade drops the index. Writers of this release that run
-together take turns and leave one default, the last one, none failing. A
-writer that does not take turns (the release before, still running during
-a rolling upgrade, or SQL by hand) and chooses an existing config leaves
-one default too; one that inserts a new default meanwhile makes this
-release's choice fail on the index, which the routes answer with 409. Run
-with PART4_PG_URL pointed at a disposable database. The URL is not logged.
+default; its downgrade drops the index. The upgrade's table lock waits for
+a writer that has not committed, so its row is repaired too instead of
+failing the index. Writers of this release that run together take turns
+and leave one default, the last one, none failing. A writer that does not
+take turns (the release before, still running during a rolling upgrade,
+or SQL by hand) and chooses an existing config leaves one default too; one
+that inserts a new default meanwhile makes this release's choice fail on
+the index, which the routes answer with 409. Run with PART4_PG_URL pointed
+at a disposable database. The URL is not logged.
 """
 
 from __future__ import annotations
@@ -83,8 +85,26 @@ async def _default_names(factory, org_id) -> list[str]:
         return [cfg.name for cfg in await ModelConfigRepo.list_defaults(db, org_id)]
 
 
+async def _until_waiting(engine, pids: list[int]) -> None:
+    """Return once the connection whose backend pid is put in ``pids`` waits
+    for a lock that another connection holds."""
+    async with engine.connect() as watcher:
+        for _ in range(400):
+            if pids:
+                waiting = await watcher.scalar(
+                    sa.text(
+                        "SELECT count(*) FROM pg_locks WHERE pid = :p AND NOT granted"
+                    ),
+                    {"p": pids[0]},
+                )
+                if waiting:
+                    return
+            await asyncio.sleep(0.025)
+    pytest.fail("the connection never waited for the other one")
+
+
 # ---------------------------------------------------------------------------
-# The migration, in one transaction that is rolled back
+# The migration
 # ---------------------------------------------------------------------------
 
 
@@ -205,6 +225,59 @@ async def test_the_upgrade_keeps_the_default_the_server_used(pg, monkeypatch):
             await transaction.rollback()
 
 
+async def test_the_upgrade_waits_for_a_writer_that_has_not_committed(pg, monkeypatch):
+    """A server of the release before has inserted a second default and not
+    committed when the upgrade starts. The upgrade's table lock waits for it,
+    so the repair, which runs after, sees its row and clears it, and the
+    index is built. Without the lock the repair runs past the uncommitted
+    row, and building the index fails on two defaults once it commits."""
+    engine, factory = pg
+    module = importlib.import_module(MIGRATION)
+    org_id = await _workspace(factory, "Upgrade during a write")
+    await _configs(factory, org_id, ["kept"], default="kept")
+    async with engine.begin() as connection:
+        await connection.execute(sa.text(f"DROP INDEX {INDEX}"))
+    try:
+        async with engine.connect() as writer, engine.connect() as migration:
+            await writer.execute(
+                CONFIGS.insert().values(
+                    org_id=org_id,
+                    name="late",
+                    provider="ollama",
+                    model_id="m",
+                    is_default=True,
+                    created_at=datetime.now(timezone.utc) + timedelta(days=1),
+                )
+            )
+            pid = await migration.scalar(sa.text("SELECT pg_backend_pid()"))
+
+            async def upgrade() -> None:
+                await migration.run_sync(_migrate(module, monkeypatch, "upgrade"))
+                await migration.commit()
+
+            task = asyncio.create_task(upgrade())
+            await _until_waiting(engine, [pid])
+            await writer.commit()
+            await asyncio.wait_for(task, 30)
+
+        assert await _default_names(factory, org_id) == ["kept"]
+        async with engine.connect() as connection:
+            assert await _index_definition(connection) is not None
+    finally:
+        # Leave the database with its index whatever happened above.
+        organizations = Organization.__table__
+        async with engine.begin() as connection:
+            await connection.execute(
+                organizations.delete().where(organizations.c.id == org_id)
+            )
+            await connection.execute(
+                sa.text(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS {INDEX} "
+                    "ON model_configs (org_id) WHERE is_default"
+                )
+            )
+
+
 # ---------------------------------------------------------------------------
 # Writers together
 # ---------------------------------------------------------------------------
@@ -267,23 +340,6 @@ async def test_writers_together_take_turns_and_leave_one_default(pg, kinds):
 # ---------------------------------------------------------------------------
 # A writer that does not take turns
 # ---------------------------------------------------------------------------
-
-
-async def _until_waiting(engine, pids: list[int]) -> None:
-    """Return once this release's writer waits for a lock the other holds."""
-    async with engine.connect() as watcher:
-        for _ in range(400):
-            if pids:
-                waiting = await watcher.scalar(
-                    sa.text(
-                        "SELECT count(*) FROM pg_locks WHERE pid = :p AND NOT granted"
-                    ),
-                    {"p": pids[0]},
-                )
-                if waiting:
-                    return
-            await asyncio.sleep(0.025)
-    pytest.fail("this release's writer never waited for the other writer")
 
 
 @pytest.mark.parametrize("other", ["chooses a config", "inserts a default"])

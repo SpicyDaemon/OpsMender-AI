@@ -357,23 +357,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one, the default the server already uses (the one `opsmender doctor`
   names, so run the doctor before upgrading to see it) and clears the flag
   on the others. It runs when the server (the `api` role of a distributed
-  deployment) starts, reads the table once and holds writes to it, not
-  reads, until it commits. The downgrade drops the index and marks no
+  deployment) starts and reads the table once; until it commits, writes to
+  the table wait, and so can AI session starts in a workspace it repaired,
+  while plain reads go on. The downgrade drops the index and marks no
   config default again. Changes of the default in a workspace now take
   turns: two at the same moment both succeed and the later one stays the
-  default. Choosing a default (the Models page's Default button or saving
-  the default model config) answers 409 "The default model config was
-  changed at the same time. Try again." if something that does not take
-  turns, such as SQL by hand or a server of the earlier release still
-  running, added a new config as the default at the same moment. The demo
-  seed adds its configs unmarked, then chooses its default. This change
-  alone does not need the earlier release stopped first: the earlier
-  server sets a default only after clearing the old one, or where there is
-  none, and only its demo seed fails on an upgraded database that already
-  has a default. A SQLite evaluation database created before this release
-  gets no index (`opsmender serve` builds SQLite from the models and adds
-  no index to an existing table); there the writers keep one default as
-  before, and the doctor still names a workspace with two.
+  default. Choosing a default (the Models page's Default button, saving
+  the default model config, or `opsmender config model set`) is refused
+  with "The default model config was changed at the same time. Try
+  again." (409 from the API) if something that does not take turns, such
+  as SQL by hand or a server of the earlier release still running, added
+  a new config as the default at the same moment. The demo seed adds its
+  configs unmarked, then chooses its default. This change alone does not
+  need the earlier release stopped first, but while both run, a choice of
+  default on an earlier server can answer 500 when a new config is saved
+  as the default at the same moment, by this release or by another
+  earlier server, and the earlier demo seed fails on an upgraded database
+  that already has a default. A SQLite evaluation database created before
+  this release gets no index (`opsmender serve` builds SQLite from the
+  models and adds no index to an existing table); there the writers keep
+  one default as before, and the doctor still names a workspace with two.
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,

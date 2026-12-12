@@ -1966,6 +1966,15 @@ class ApprovalRequestRepo:
         return bool(result.rowcount)
 
 
+# The writers below take turns on a workspace's default. One that does not
+# (SQL by hand, or an earlier release still running) can add a new config as
+# the default at the same moment; the one-default index then refuses the
+# choice, and the API and the CLI say this (M1-220).
+DEFAULT_CHANGED_MEANWHILE = (
+    "The default model config was changed at the same time. Try again."
+)
+
+
 class ModelConfigRepo:
     @staticmethod
     async def _take_default_turn(db: AsyncSession, org_id: uuid.UUID) -> None:

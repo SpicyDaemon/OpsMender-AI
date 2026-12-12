@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend.audit.logger import AuditEntry, AuditLogger
 from backend.approvals import ApprovalNotAsked, ApprovalService
@@ -29,6 +29,7 @@ from backend.db.engine import get_engine, get_session_factory, resolve_database_
 from backend.db.models import Organization
 from backend.db.models import Session as SessionRow
 from backend.db.repos import (
+    DEFAULT_CHANGED_MEANWHILE,
     ApprovalRequestRepo,
     MCPServerRepo,
     ModelConfigRepo,
@@ -1514,6 +1515,12 @@ async def _run_config_model(cfg: Config, args: argparse.Namespace) -> int:
         saved, warnings = await _persist_model_config(cfg, args)
     except ValueError as exc:
         print(f"Model config validation failed: {exc}", file=sys.stderr)
+        return 1
+    except IntegrityError:
+        # The one-default index refused the choice (M1-220); nothing was saved.
+        print(
+            f"Model config command failed: {DEFAULT_CHANGED_MEANWHILE}", file=sys.stderr
+        )
         return 1
     except (OSError, SQLAlchemyError, RuntimeError) as exc:
         print(

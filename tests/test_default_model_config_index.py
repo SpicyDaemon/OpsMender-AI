@@ -26,9 +26,8 @@ from alembic.operations import Operations
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.api.deps import get_current_session_factory
-from backend.api.routes.models import DEFAULT_CHANGED_MEANWHILE
 from backend.db.models import Base, ModelConfig, Organization
-from backend.db.repos import ModelConfigRepo
+from backend.db.repos import DEFAULT_CHANGED_MEANWHILE, ModelConfigRepo
 from backend.db.seed import seed as seed_development
 from cli.opsmender import main as cli_main
 from tests.test_role_access import _headers, client as _client_fixture
@@ -328,7 +327,9 @@ async def test_the_models_page_writers_keep_one_default(client, monkeypatch):
             assert await _default_names(db, org_id) == [default]
 
 
-def test_the_cli_keeps_one_default(tmp_path, monkeypatch):
+def _cli_workspace(tmp_path, monkeypatch):
+    """A SQLite database whose one workspace has the default "old", with the
+    CLI pointed at it. Returns the env file and a runner for reads."""
     url = f"sqlite+aiosqlite:///{(tmp_path / 'cli.db').as_posix()}"
     env_file = tmp_path / ".env"
     env_file.write_text("OPSMENDER_TIER=2\n", encoding="utf-8")
@@ -338,13 +339,16 @@ def test_the_cli_keeps_one_default(tmp_path, monkeypatch):
         lambda self, **kwargs: SimpleNamespace(warnings=[]),
     )
 
-    async def with_db(work):
-        engine = create_async_engine(url)
-        try:
-            async with async_sessionmaker(engine, expire_on_commit=False)() as db:
-                return await work(db)
-        finally:
-            await engine.dispose()
+    def read(work):
+        async def run():
+            engine = create_async_engine(url)
+            try:
+                async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+                    return await work(db)
+            finally:
+                await engine.dispose()
+
+        return asyncio.run(run())
 
     async def start(db):
         await (await db.connection()).run_sync(Base.metadata.create_all)
@@ -355,14 +359,23 @@ def test_the_cli_keeps_one_default(tmp_path, monkeypatch):
         )
         await db.commit()
 
-    asyncio.run(with_db(start))
+    read(start)
+    return env_file, read
+
+
+def _cli_set(env_file, model_id: str) -> int:
+    args = ["--config", str(env_file), "config", "model", "set"]
+    args += ["--provider", "ollama", "--model-id", model_id]
+    with pytest.raises(SystemExit) as done:
+        cli_main(args)
+    return done.value.code
+
+
+def test_the_cli_keeps_one_default(tmp_path, monkeypatch):
+    env_file, read = _cli_workspace(tmp_path, monkeypatch)
     for model_id in ("llama3.2", "qwen3", "llama3.2"):
-        args = ["--config", str(env_file), "config", "model", "set"]
-        args += ["--provider", "ollama", "--model-id", model_id]
-        with pytest.raises(SystemExit) as done:
-            cli_main(args)
-        assert done.value.code == 0
-        names = asyncio.run(with_db(lambda db: _default_names(db, _org(0))))
+        assert _cli_set(env_file, model_id) == 0
+        names = read(lambda db: _default_names(db, _org(0)))
         assert names == [f"ollama:{model_id}"]
 
 
@@ -435,3 +448,20 @@ async def test_a_saved_default_refused_by_the_index_answers_409(client, monkeypa
         assert await _default_names(db, org_id) == ["theirs"]
         # Nothing of the refused save is kept.
         assert await ModelConfigRepo.get_by_name(db, org_id, "ours") is None
+
+
+def test_a_cli_default_refused_by_the_index_says_so(tmp_path, monkeypatch, capsys):
+    env_file, read = _cli_workspace(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        ModelConfigRepo, "_clear_defaults", staticmethod(_skip_the_clear)
+    )
+
+    assert _cli_set(env_file, "qwen3") == 1
+
+    err = capsys.readouterr().err
+    assert f"Model config command failed: {DEFAULT_CHANGED_MEANWHILE}" in err
+    assert "database unavailable" not in err
+    assert read(lambda db: _default_names(db, _org(0))) == ["old"]
+    # Nothing of the refused save is kept.
+    saved = read(lambda db: ModelConfigRepo.get_by_name(db, _org(0), "ollama:qwen3"))
+    assert saved is None

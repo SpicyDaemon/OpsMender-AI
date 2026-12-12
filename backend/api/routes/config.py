@@ -15,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.auth import get_current_org, require_role
 from backend.api.deps import get_db
-from backend.api.routes.models import DEFAULT_CHANGED_MEANWHILE
 from backend.auth.roles import request_role
 from backend.api.schemas import (
     ConfigResponse,
@@ -31,6 +30,7 @@ from backend.logging_config import configure_logging
 from backend.tiers.enforcement import normalize_tier
 from backend.db.models import User
 from backend.db.repos import (
+    DEFAULT_CHANGED_MEANWHILE,
     IngestTokenRepo,
     IntegrationConnectorRepo,
     MCPServerRepo,

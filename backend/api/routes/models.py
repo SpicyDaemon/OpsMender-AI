@@ -25,7 +25,7 @@ from backend.api.schemas import (
     ProviderModelsListResponse,
 )
 from backend.db.models import User
-from backend.db.repos import ModelConfigRepo, SessionRepo
+from backend.db.repos import DEFAULT_CHANGED_MEANWHILE, ModelConfigRepo, SessionRepo
 from backend.llm import ProviderRegistry
 from backend.llm.factory import create_provider
 from backend.llm.registry import key_setting_is_a_variable_name
@@ -35,14 +35,6 @@ router = APIRouter(prefix="/models", tags=["models"])
 # Hard ceiling for a live model connection test so a hung provider can't pin a
 # request open. Local models can be slow on first token, so allow some room.
 _MODEL_TEST_TIMEOUT_SECONDS = 20.0
-
-# The writers here take turns on a workspace's default. One that does not (SQL
-# by hand, or an earlier release still running) can add a new config as the
-# default at the same moment, and the one-default index then refuses this
-# write (M1-220).
-DEFAULT_CHANGED_MEANWHILE = (
-    "The default model config was changed at the same time. Try again."
-)
 
 
 def _save_response(config, warnings) -> ModelConfigSaveResponse:

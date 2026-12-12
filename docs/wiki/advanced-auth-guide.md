@@ -277,12 +277,19 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   it names it and exits with 1. Once they can be read again, a server the
   file does not list is pruned like any other, so save any server or run
   `opsmender mcp export` first to write it back into the file. Each write
-  of the file, after a save or by `opsmender mcp export`, goes to a
-  temporary file beside it that only its owner can read and then replaces
-  it, so the file is readable by its owner only, also when it was not
-  before, and a write that fails leaves it as it was; a file mounted on
-  its own, or in a folder that refuses a new file, is written in place
-  instead, not atomically, and the log says so.
+  of the file, after a save or a removal or by `opsmender mcp export`,
+  goes to a temporary file beside it that only its owner can read and
+  then replaces it, so the file becomes readable by its owner only and a
+  write that fails leaves it as it was. A file mounted on its own, or in
+  a folder that refuses a new file, is written in place instead, not
+  atomically, and the log says so: it is made readable by its owner only
+  first where the system allows (a file another account owns keeps its
+  mode, and the log says that too), and a write that fails there can
+  leave it truncated, as before. Run `opsmender mcp export` as the
+  account the app runs as: a file the command replaces belongs to the
+  account that runs it, so one replaced by another account (root in the
+  container while the app runs as another user, for example) can no
+  longer be read by the app.
 - Stop every process of the earlier release, every role of a distributed
   deployment, before the new release's server or `api` role starts. Once it
   has started, a process of the earlier release still running finds no token

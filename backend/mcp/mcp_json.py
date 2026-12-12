@@ -56,6 +56,7 @@ import errno
 import json
 import logging
 import os
+import stat
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -253,14 +254,28 @@ def _write_owner_only(path: Path, text: str) -> None:
     When the temporary file cannot be created or renamed over an existing
     file for one of the reasons above (a file mounted on its own into a
     container, a writable file in a folder this process may not write),
-    that file is written in place instead (``_write_in_place``)."""
+    that file is written in place instead (``_write_in_place``). A path
+    that is there but does not name a regular file in a folder (a pipe, a
+    device, ``/dev/stdout``) is written to as before, never replaced."""
     target = Path(os.path.realpath(path))
+    try:
+        opened = os.stat(path)
+    except FileNotFoundError:
+        opened = None
+    if opened is not None and not _names_file(target, opened):
+        path.write_text(text, encoding="utf-8")
+        return
     try:
         fd, temporary = tempfile.mkstemp(
             prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
         )
     except OSError as exc:
-        if exc.errno not in _NOT_CREATED or not target.is_file():
+        if opened is not None and exc.errno == errno.ENOENT:
+            # A folder that holds no new files, such as macOS's /dev/fd for
+            # /dev/stdout sent to a file: written to as before.
+            path.write_text(text, encoding="utf-8")
+            return
+        if exc.errno not in _NOT_CREATED or opened is None:
             raise
         _write_in_place(path, target, text, exc)
         return
@@ -273,7 +288,7 @@ def _write_owner_only(path: Path, text: str) -> None:
             os.replace(temporary, target)
             return
         except OSError as exc:
-            if exc.errno not in _NOT_RENAMED_OVER or not target.is_file():
+            if exc.errno not in _NOT_RENAMED_OVER or opened is None:
                 raise
             refused = exc
     except BaseException:
@@ -283,14 +298,35 @@ def _write_owner_only(path: Path, text: str) -> None:
     _write_in_place(path, target, text, refused)
 
 
+def _names_file(target: Path, opened: os.stat_result) -> bool:
+    """Whether ``target``, the path resolved, is the name in a folder of the
+    regular file the path opens; not so for a pipe or a device, nor for a
+    descriptor (``/dev/stdout``) whose file has no such name."""
+    try:
+        found = os.lstat(target)
+    except OSError:
+        return False
+    return stat.S_ISREG(found.st_mode) and os.path.samestat(found, opened)
+
+
 def _write_in_place(path: Path, target: Path, text: str, reason: OSError) -> None:
     """Write the existing ``target`` itself, made readable by its owner only
     first where the platform can (a failure to is logged, not raised), and
     log that it was written in place, with ``reason``. Not atomic: a write
-    that fails midway leaves it truncated, as an in-place write did."""
-    # O_BINARY (Windows only): newlines are translated once, by the text
-    # layer, as in the temporary file mkstemp opens.
-    fd = os.open(target, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    that fails midway leaves it truncated, as an in-place write did. When
+    what is opened at ``target`` is no longer a regular file, ``reason``
+    is raised and nothing is written."""
+    # O_NOFOLLOW, O_NONBLOCK (POSIX): a symlink put at the resolved path
+    # since is not followed and a pipe not waited on; neither changes how a
+    # regular file is written. O_BINARY (Windows): newlines are translated
+    # once, by the text layer, as in the temporary file mkstemp opens.
+    flags = os.O_WRONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    fd = os.open(target, flags)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise reason
     with os.fdopen(fd, "w", encoding="utf-8") as file:
         if hasattr(os, "fchmod"):
             try:

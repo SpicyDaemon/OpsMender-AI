@@ -10,7 +10,8 @@ reconcile read. A symlink is still followed, as before: the file it points
 to is replaced and the link kept. Where no temporary file can replace the
 file (a file mounted on its own, a writable file in a folder this process
 may not write), that file is written in place, as before, made owner-only
-first, and the log says so.
+first, and the log says so. A path that does not name a regular file in a
+folder (a pipe, a device, /dev/stdout) is written to as before.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import signal
 import stat
 import tempfile
 
@@ -300,3 +302,255 @@ async def test_a_symlink_is_followed_and_kept(world, tmp_path, umask_022):
     ]
     assert os.listdir(real.parent) == [".mcp.json"]
     assert os.listdir(link.parent) == ["mcp.json"]
+
+
+# ---------------------------------------------------------------------------
+# A path that does not name a regular file in a folder (a pipe, a device,
+# /dev/stdout) is written to as before: opened and written, never replaced,
+# no mode set, nothing logged. The in-place write opens only the regular
+# file it checked.
+# ---------------------------------------------------------------------------
+
+TEXT = '{"mcpServers": {"new": {"type": "stdio", "command": "fake-new"}}}\n'
+
+
+@posix_modes
+async def test_a_pipe_is_written_to_as_before(world, tmp_path, caplog):
+    path = tmp_path / "mirror" / "mcp.json"
+    path.parent.mkdir()
+    os.mkfifo(path)
+    path.chmod(0o644)
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        _mirror(world, path)
+        with caplog.at_level("WARNING"):
+            await _create(world, "fine", transport="http", url=URL)
+        received = os.read(reader, 65536)
+    finally:
+        os.close(reader)
+
+    assert sorted(json.loads(received)["mcpServers"]) == ["fine"]
+    assert stat.S_ISFIFO(os.lstat(path).st_mode) and _mode(path) == 0o644
+    assert os.listdir(path.parent) == ["mcp.json"]
+    assert _warnings(caplog) == []
+
+
+@posix_modes
+@pytest.mark.parametrize("how", ["no-name", "no-new-files"])
+def test_a_descriptor_is_written_to_as_before(tmp_path, monkeypatch, caplog, how):
+    """As `/dev/stdout` sent to a file: on Linux it resolves to a name the
+    file no longer has once unlinked; on macOS to /dev/fd, which holds no
+    new files."""
+    path = _existing(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    with monkeypatch.context() as patched, caplog.at_level("WARNING"):
+        if how == "no-name":
+            patched.setattr(os.path, "realpath", lambda p: str(elsewhere / "gone"))
+        else:
+            _refuse(patched, "mkstemp", errno.ENOENT)
+        mcp_json._write_owner_only(path, TEXT)
+
+    assert path.read_text(encoding="utf-8") == TEXT
+    assert _mode(path) == 0o644
+    assert os.listdir(path.parent) == ["mcp.json"]
+    assert os.listdir(elsewhere) == []
+    assert _warnings(caplog) == []
+
+
+@posix_modes
+@pytest.mark.parametrize("put", ["symlink", "pipe"])
+def test_in_place_only_the_regular_file_checked_is_written(tmp_path, monkeypatch, put):
+    """Something put at the resolved path after it was checked, while the
+    temporary file is refused: nothing is written through it."""
+    path = _existing(tmp_path)
+    victim = tmp_path / "elsewhere" / "victim"
+    victim.parent.mkdir()
+    victim.write_bytes(b"fake-victim\n")
+    victim.chmod(0o644)
+    readers = []
+
+    def swap_then_refuse(*args, **kwargs):
+        path.unlink()
+        if put == "symlink":
+            path.symlink_to(victim)
+        else:
+            os.mkfifo(path)
+            path.chmod(0o644)
+            readers.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+        raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(tempfile, "mkstemp", swap_then_refuse)
+    try:
+        with pytest.raises(OSError) as raised:
+            mcp_json._write_owner_only(path, TEXT)
+        if put == "pipe":
+            assert raised.value.errno == errno.EACCES
+            assert os.read(readers[0], 65536) == b""
+            assert _mode(path) == 0o644
+    finally:
+        for reader in readers:
+            os.close(reader)
+
+    assert victim.read_bytes() == b"fake-victim\n" and _mode(victim) == 0o644
+
+
+# ---------------------------------------------------------------------------
+# What the card asks, pinned: the temporary file holds the values only while
+# it is owner-only, and so does a file written in place; a write cut short
+# leaves the earlier file; a real unwritable folder and a real size limit.
+# ---------------------------------------------------------------------------
+
+
+def _fd_mode(fd: int) -> int:
+    return stat.S_IMODE(os.fstat(fd).st_mode)
+
+
+@posix_modes
+async def test_the_temporary_file_is_created_owner_only(
+    world, tmp_path, monkeypatch, umask_022
+):
+    """Created 0o600 (not created wider and narrowed later), and still so
+    when its content is flushed to disk."""
+    path = tmp_path / "mirror" / "mcp.json"
+    modes = []
+    create, flush = tempfile.mkstemp, os.fsync
+
+    def created(*args, **kwargs):
+        fd, name = create(*args, **kwargs)
+        modes.append(("created", _fd_mode(fd)))
+        return fd, name
+
+    def flushed(fd):
+        modes.append(("flushed", _fd_mode(fd)))
+        flush(fd)
+
+    _mirror(world, path)
+    with monkeypatch.context() as patched:
+        patched.setattr(tempfile, "mkstemp", created)
+        patched.setattr(os, "fsync", flushed)
+        await _create(world, "fine", transport="http", url=URL)
+
+    assert modes == [("created", 0o600), ("flushed", 0o600)]
+    assert _mode(path) == 0o600
+
+
+@posix_modes
+async def test_in_place_the_file_is_owner_only_before_its_first_byte(
+    world, tmp_path, monkeypatch
+):
+    path = _existing(tmp_path)
+    modes = []
+    truncate, flush = os.ftruncate, os.fsync
+
+    def truncated(fd, length):
+        modes.append(("truncated", _fd_mode(fd)))
+        truncate(fd, length)
+
+    def flushed(fd):
+        modes.append(("flushed", _fd_mode(fd)))
+        flush(fd)
+
+    _mirror(world, path)
+    with monkeypatch.context() as patched:
+        _refuse(patched, "replace", errno.EBUSY)
+        patched.setattr(os, "ftruncate", truncated)
+        patched.setattr(os, "fsync", flushed)
+        await _create(world, "fine", transport="http", url=URL)
+
+    # The temporary file is flushed first, then the file written in place.
+    assert modes == [("flushed", 0o600), ("truncated", 0o600), ("flushed", 0o600)]
+    assert sorted(json.loads(path.read_text(encoding="utf-8"))["mcpServers"]) == [
+        "fine"
+    ]
+
+
+class _DiskFillsMidway:
+    """The temporary file's text layer: half the text reaches the file, then
+    the write fails as on a full disk."""
+
+    def __init__(self, file):
+        self._file = file
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self._file.close()
+
+    def write(self, text):
+        self._file.write(text[: len(text) // 2])
+        self._file.flush()
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+
+async def test_a_write_cut_short_leaves_the_file_as_it_was(
+    world, tmp_path, monkeypatch, caplog
+):
+    path = _existing(tmp_path)
+    opened = os.fdopen
+    _mirror(world, path)
+    with monkeypatch.context() as patched, caplog.at_level("WARNING"):
+        patched.setattr(os, "fdopen", lambda *a, **k: _DiskFillsMidway(opened(*a, **k)))
+        await _create(world, "fine", transport="http", url=URL)
+
+    assert path.read_bytes() == OLD.encode()
+    assert os.listdir(path.parent) == ["mcp.json"]
+    assert _warnings(caplog) == [
+        f"mcp_json: export failed ({path}): "
+        f"[Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
+    ]
+
+
+@posix_modes
+@pytest.mark.skipif(
+    os.name != "nt" and os.geteuid() == 0, reason="root writes any folder"
+)
+async def test_a_writable_file_in_a_real_unwritable_folder_is_written_in_place(
+    world, tmp_path, caplog
+):
+    path = _existing(tmp_path)
+    _mirror(world, path)
+    path.parent.chmod(0o555)
+    try:
+        with caplog.at_level("WARNING"):
+            await _create(world, "fine", transport="http", url=URL)
+    finally:
+        path.parent.chmod(0o755)
+
+    assert sorted(json.loads(path.read_text(encoding="utf-8"))["mcpServers"]) == [
+        "fine"
+    ]
+    assert _mode(path) == 0o600
+    assert os.listdir(path.parent) == ["mcp.json"]
+    (message,) = _warnings(caplog)
+    assert message.startswith(
+        f"mcp_json: {path} was written in place, not atomically: "
+        f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: "
+        f"'{path.parent / '.mcp.json.'}"
+    )
+
+
+@posix_modes
+def test_a_real_write_cut_short_by_a_size_limit_leaves_the_file_as_it_was(
+    tmp_path,
+):
+    """The process may write only 32 bytes into any file while the export
+    writes (RLIMIT_FSIZE, SIGXFSZ ignored), as on a disk that fills: the
+    write fails midway. Only the writer runs inside the limit."""
+    resource = pytest.importorskip("resource")
+    path = _existing(tmp_path)
+    entries = {f"fake-{n}": {"type": "stdio", "command": "fake"} for n in range(40)}
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (32, hard))
+    try:
+        with pytest.raises(OSError) as raised:
+            mcp_json._write_entries(path, entries)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, handler)
+
+    assert raised.value.errno == errno.EFBIG
+    assert path.read_bytes() == OLD.encode()
+    assert os.listdir(path.parent) == ["mcp.json"]

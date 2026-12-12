@@ -1300,29 +1300,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   secret key where it runs, and stops with nothing changed when that key
   cannot open one.
 - `mcp.json`, which holds MCP servers' environment values in plain text,
-  is now readable by its owner only. Each write of it, after a save with
-  `OPSMENDER_MCP_JSON_SYNC` on and by `opsmender mcp export`, goes to a
-  temporary file beside it, created readable by its owner only, flushed
-  to disk and renamed over it. Before, the file was written in place: a
-  new file took its mode from the umask, usually readable by every local
-  account, an existing one kept its mode, and a write that failed midway
-  (a full disk, a crash) left a truncated file, which the next start's
-  reconcile could not parse. A file others could read becomes owner-only
-  at its next write, so another account that reads it loses access. A
-  write that fails leaves the earlier file as it was and removes the
-  temporary one; a crash before the rename leaves the earlier file too,
-  and may leave the temporary one beside it, also readable by its owner
-  only. A symlink is still followed: the file it points to is replaced
-  and the link kept. Where no temporary file can replace the file,
-  because it is mounted on its own (a container's single-file mount, a
-  Kubernetes `subPath`) or its folder refuses a new file while the file
-  itself is writable, the file is written in place as before, made
-  readable by its owner only first where the system allows (a failure to
-  is logged), and the log says it was written in place, not atomically;
-  there a write that fails midway still truncates it. A file that does
-  not exist yet is never written in place, and no other error (a full
-  disk, a read-only file system) leads to it. A replaced file belongs to
-  the account that writes it. What is written, and when, is unchanged.
+  is now readable by its owner only. Each write of it, after a save or a
+  removal with `OPSMENDER_MCP_JSON_SYNC` on and by `opsmender mcp export`,
+  goes to a temporary file beside it, created readable by its owner only,
+  flushed to disk and renamed over it. Before, the file was written in
+  place: a new file took its mode from the umask, usually readable by
+  every local account, an existing one kept its mode, and a write that
+  failed midway (a full disk, a crash) left a truncated file, which the
+  next start's reconcile could not parse. A file others could read
+  becomes owner-only at its next write, so another account that reads it
+  loses access. A write that fails leaves the earlier file as it was and
+  removes the temporary one; a crash before the rename leaves the earlier
+  file too, and may leave the temporary one beside it, also readable by
+  its owner only. A symlink is still followed: the file it points to is
+  replaced and the link kept. Where no temporary file can replace the
+  file, because it is mounted on its own (a container's single-file
+  mount, a Kubernetes `subPath`) or its folder refuses a new file while
+  the file itself is writable, the file is written in place as before,
+  made readable by its owner only first where the system allows (a
+  failure to is logged), and the log says it was written in place, not
+  atomically; there a write that fails midway still truncates it. A file
+  that does not exist yet is never written in place, and no other error
+  (a full disk, a read-only file system) leads to it. A path that is not
+  a regular file in a folder (a pipe, a device, `/dev/stdout`) is written
+  to as before. A replaced file belongs to the account that writes it, so
+  run `opsmender mcp export` as the account the app runs as. What is
+  written, and when, is unchanged.
 - The test suite now fails any test that writes a value encrypted with
   the secret key, through an SQLAlchemy insert or update, where
   `opsmender rotate-secrets` and the doctor do not read it: a column or a

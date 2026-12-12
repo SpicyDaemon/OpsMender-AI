@@ -150,6 +150,38 @@ async def test_protected_result_is_persisted_and_streamed_by_role(
             assert data["result"] == stored
 
 
+async def test_an_environment_line_is_stored_and_streamed_masked(app):
+    """M1-163: a ``DB_PASSWORD=...`` line in a tool's text is masked in the
+    audit row and the live event, as the bare ``password=`` was."""
+    session_id = await _session(app)
+    logger = LiveAuditLogger(
+        app.state.session_factory, org_id=TEST_ORG_ID, session_id=session_id
+    )
+    capture = ws.get_channel(session_id)
+    text = "DB_HOST=ratings-db\nDB_PASSWORD=fixture-env-value-0163\n"
+    try:
+        await audited_tool_call(
+            session=None,
+            tool_name="get_pods",
+            session_id=str(session_id),
+            tier=1,
+            skill_def=_skill_def(),
+            logger=logger,
+            tool_caller=AsyncMock(
+                return_value={"content": [{"type": "text", "text": text}]}
+            ),
+        )
+        capture.get_nowait()
+        end_event = capture.get_nowait()
+    finally:
+        ws.remove_channel(session_id, capture)
+
+    stored = (await logger.read_by_session(str(session_id)))[-1].result
+    masked = "DB_HOST=ratings-db\nDB_PASSWORD=[redacted secret]\n"
+    assert end_event["data"]["result"] == stored
+    assert stored["content"] == [{"type": "text", "text": masked}]
+
+
 @pytest.mark.parametrize("stream", ["session", "notifications"])
 async def test_a_handshake_token_that_does_not_sign_in_is_refused(
     app, client: AsyncClient, stream

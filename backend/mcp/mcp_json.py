@@ -33,7 +33,9 @@ Secret-handling rules:
 Conflict semantics:
 
 * **DB→file**: ``export_org`` overwrites the file with the current DB
-  state for the org (UI mutations win).
+  state for the org (UI mutations win). A server whose stored environment
+  values this server's secret key cannot open is left out of the file and
+  named in a warning (M1-223), so the reconcile keeps it as it is stored.
 * **File→DB on startup**: ``reconcile_on_startup`` reads the file and
   for each server-by-name applies create-or-update. **Servers present
   only in the DB are not deleted** (additive reconciliation). Use
@@ -213,15 +215,27 @@ def read_from_disk(path: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
-def write_to_disk(path: Path, servers: Iterable[MCPServer]) -> None:
-    """Serialize ``servers`` to ``path``, creating parent dirs as needed."""
-    payload: dict[str, Any] = {
-        "mcpServers": {srv.name: server_to_entry(srv) for srv in servers}
-    }
+def write_to_disk(path: Path, servers: Iterable[MCPServer]) -> list[MCPServer]:
+    """Serialize ``servers`` to ``path``, creating parent dirs as needed.
+
+    A server whose environment values this server's secret key cannot open
+    is left out and returned (M1-223). The reconcile keeps a server the file
+    does not list as it is stored; an entry without its environment values
+    would have them removed once they can be read again, the file winning.
+    """
+    entries: dict[str, Any] = {}
+    left_out: list[MCPServer] = []
+    for srv in servers:
+        try:
+            entries[srv.name] = server_to_entry(srv)
+        except UnreadableMCPSecret:
+            left_out.append(srv)
+    payload: dict[str, Any] = {"mcpServers": entries}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    return left_out
 
 
 # ---------------------------------------------------------------------------
@@ -278,25 +292,40 @@ class MCPJSONSyncer:
     def pinned_org_id(self) -> uuid.UUID | None:
         return self._pinned_org_id
 
-    async def export_org(self, org_id: uuid.UUID) -> None:
-        """Write the org's current MCP servers to disk (DB→file)."""
+    async def export_org(self, org_id: uuid.UUID) -> list[str]:
+        """Write the org's current MCP servers to disk (DB→file).
+
+        Returns a message naming each server left out because its stored
+        environment values cannot be read, each also logged as a warning.
+        """
         if not self.enabled:
-            return
+            return []
         if self._pinned_org_id is not None and self._pinned_org_id != org_id:
-            return
+            return []
         assert self._factory is not None  # for type checker
         async with self._factory() as session:
             servers = await MCPServerRepo.list_all(session, org_id)
         try:
-            write_to_disk(self._path, servers)
+            left_out = write_to_disk(self._path, servers)
             logger.info(
                 "mcp_json: exported %d server(s) for org=%s to %s",
-                len(servers),
+                len(servers) - len(left_out),
                 org_id,
                 self._path,
             )
         except OSError as exc:
             logger.warning("mcp_json: export failed (%s): %s", self._path, exc)
+            return []
+        messages = []
+        for srv in left_out:
+            message = (
+                f"{srv.unreadable_error(srv.unreadable_values())} It was left "
+                f"out of {self._path}, so the file is partial; the reconcile "
+                f"keeps the server as it is stored. {UnreadableMCPSecret.REMEDY}"
+            )
+            logger.warning("mcp_json: %s", message)
+            messages.append(message)
+        return messages
 
     async def reconcile_on_startup(
         self,

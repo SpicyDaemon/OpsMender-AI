@@ -249,6 +249,18 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   file does not set it, leaving the server unchanged and reporting it, and
   replaces it with the file's otherwise, which its log and `opsmender mcp
   reload` report.
+- With `OPSMENDER_MCP_JSON_SYNC` on, each save or removal of an MCP server
+  writes `mcp.json` without a server whose environment values cannot be
+  read, and the log names it as left out, so the file is partial; the
+  other servers are written as before. A start then keeps that server as
+  it is stored, as it keeps every server the file does not list, also once
+  its values can be read again (an entry without them would remove them
+  then), and does not put back what was changed on the page meanwhile.
+  `opsmender mcp export` writes the same file, names the server and exits
+  with 1. A server whose token alone cannot be read is written as before
+  (the file never holds a token). `opsmender mcp reload --prune` deletes a
+  server the file does not list, so do not prune while one is left out.
+  The next save after its values can be read again writes it back.
 - Stop every process of the earlier release, every role of a distributed
   deployment, before the new release's server or `api` role starts. Once it
   has started, a process of the earlier release still running finds no token

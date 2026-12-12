@@ -1077,6 +1077,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one the policy refuses keeps the policy's own reason. The plan prompt for
   such a session now says that an action it lists anyway is recorded and
   nothing runs.
+- With `OPSMENDER_MCP_JSON_SYNC` on, saving or deleting an MCP server no
+  longer leaves `mcp.json` as it was while one server's stored environment
+  values cannot be read with this server's secret key. The export failed
+  as a whole then, with a logged warning, so the next start's reconcile,
+  in which the file wins, put back what had been changed on the page
+  since, brought back a server deleted there and could replace that
+  server's stored values with the file's earlier ones. Each export now
+  writes every other server as before and leaves that server out, and the
+  log names it once, with the way out, and says the file is partial. A
+  start keeps a server the file leaves out as it is stored, also once its
+  values can be read again; `opsmender mcp reload --prune` deletes it.
+  `opsmender mcp export` writes the same file, names the server and exits
+  with 1, where it wrote nothing. A server whose token alone cannot be
+  read is written as before, without its token, as every server is.
 
 ### Security
 

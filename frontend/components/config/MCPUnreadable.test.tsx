@@ -39,9 +39,16 @@ const UNREADABLE: MCPServerResponse = {
   oauth_status: null,
 };
 
+// Only the environment values cannot be read; the token reads.
+const ENV_ONLY: MCPServerResponse = { ...UNREADABLE, token_unreadable: false };
+
 const REFUSED =
   "The stored environment values of MCP server kube cannot be read with " +
   "this server's secret key; enter them again.";
+
+const TOKEN_REFUSED =
+  "The stored token of MCP server kube cannot be read with this server's " +
+  "secret key; enter it again.";
 
 function renderSection(server: MCPServerResponse, canEdit = true) {
   const onReload = vi.fn(async () => {});
@@ -88,7 +95,7 @@ describe("an MCP server whose stored values cannot be read", () => {
     expect(screen.queryByText(/enter (it|them) again/)).toBeNull();
     openEdit();
     expect(screen.getByText(/this page has no token field/)).toBeTruthy();
-    expect(screen.getByText(/Saving here removes it/)).toBeTruthy();
+    expect(screen.getByText(/A save is refused while it is stored/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: REMOVE })).toBeNull();
   });
 
@@ -181,18 +188,35 @@ describe("an MCP server whose stored values cannot be read", () => {
   });
 
   it("shows the server's refusal of a save without values", async () => {
+    // Only the environment values cannot be read: the server refuses for
+    // them, and the readable token is not dropped with the save.
     updateMCPServerMock.mockRejectedValue(new Error(REFUSED));
-    renderSection(UNREADABLE);
+    renderSection(ENV_ONLY);
     openEdit();
     fireEvent.click(screen.getByRole("button", { name: /Save Changes/ }));
     expect((await screen.findAllByText(REFUSED)).length).toBeGreaterThan(0);
     const payload = updateMCPServerMock.mock.calls[0][1];
     expect(payload.clear_env_vars).toBeUndefined();
+    expect("clear_token" in payload).toBe(false);
+  });
+
+  it("does not drop an unreadable token beside unreadable values", async () => {
+    // The server refuses for the token first.
+    updateMCPServerMock.mockRejectedValue(new Error(TOKEN_REFUSED));
+    renderSection(UNREADABLE);
+    openEdit();
+    fireEvent.click(screen.getByRole("button", { name: /Save Changes/ }));
+    expect((await screen.findAllByText(TOKEN_REFUSED)).length).toBeGreaterThan(
+      0,
+    );
+    const payload = updateMCPServerMock.mock.calls[0][1];
+    expect(payload.clear_env_vars).toBeUndefined();
+    expect("clear_token" in payload).toBe(false);
   });
 
   it("saves values entered again", async () => {
-    updateMCPServerMock.mockResolvedValue({ ...UNREADABLE });
-    renderSection(UNREADABLE);
+    updateMCPServerMock.mockResolvedValue({ ...ENV_ONLY });
+    renderSection(ENV_ONLY);
     openEdit();
     fireEvent.click(screen.getByRole("button", { name: /Variable/ }));
     // Once values are entered, saving replaces the stored ones.
@@ -208,5 +232,7 @@ describe("an MCP server whose stored values cannot be read", () => {
     const payload = updateMCPServerMock.mock.calls[0][1];
     expect(payload.env_vars).toEqual({ API_KEY: "fake-entered-again" });
     expect(payload.clear_env_vars).toBeUndefined();
+    // The readable token stays stored.
+    expect("clear_token" in payload).toBe(false);
   });
 });

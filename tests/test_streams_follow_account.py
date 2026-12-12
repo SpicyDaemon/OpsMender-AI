@@ -6,6 +6,7 @@ serves only sessions in the caller's workspace. Viewers may follow sessions
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -51,6 +52,36 @@ def _fast_recheck(monkeypatch):
     monkeypatch.setattr(ws, "RECHECK_SECONDS", 0.05)
 
 
+@contextlib.asynccontextmanager
+async def _open_stream(coroutine, socket, within: float = 5.0):
+    """Run a stream until it is open, closes or ends, then stop it.
+
+    Open means it has sent its first keep-alive, which it does only after
+    accepting and rechecking the account. A stream reads the database
+    before it accepts, so no fixed pause is long enough on a slow runner;
+    ``within`` only bounds a stream that does none of these.
+    """
+    task = asyncio.create_task(coroutine)
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + within
+        while (
+            {"type": "ping", "data": {}} not in socket.sent
+            and socket.closed_code is None
+            and not task.done()
+        ):
+            if loop.time() > deadline:
+                pytest.fail(
+                    f"the stream sent no keep-alive and did not close within "
+                    f"{within} s (accepted: {socket.accepted})"
+                )
+            await asyncio.sleep(0.01)
+        yield task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def _viewer(app, client: AsyncClient) -> tuple[uuid.UUID, str]:
     user_id = await _user(app, "stream-viewer", role="viewer")
     headers = await _headers(client, "stream-viewer")
@@ -86,15 +117,11 @@ async def _change(app, user_id: uuid.UUID, how: str) -> None:
 async def test_a_viewer_follows_a_session_in_their_workspace(app, client: AsyncClient):
     _, token = await _viewer(app, client)
     socket = _Socket()
-    task = asyncio.create_task(
-        ws.session_stream(socket, await _session(app), token=token)
-    )
-    await asyncio.sleep(0.2)
-
-    assert socket.accepted and socket.closed_code is None
-    assert {"type": "ping", "data": {}} in socket.sent
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    async with _open_stream(
+        ws.session_stream(socket, await _session(app), token=token), socket
+    ):
+        assert socket.accepted and socket.closed_code is None
+        assert {"type": "ping", "data": {}} in socket.sent
 
 
 async def test_another_workspace_session_is_refused(app, client: AsyncClient):
@@ -121,11 +148,10 @@ async def test_a_stream_closes_when_its_account_stops_signing_in(
         running = ws.session_stream(socket, await _session(app), token=token)
     else:
         running = ws.notifications_stream(socket, token=token)
-    task = asyncio.create_task(running)
-    await asyncio.sleep(0.1)
-    assert socket.accepted and socket.closed_code is None
+    async with _open_stream(running, socket) as task:
+        assert socket.accepted and socket.closed_code is None
 
-    await _change(app, user_id, how)
+        await _change(app, user_id, how)
 
-    await asyncio.wait_for(task, timeout=2)
-    assert socket.closed_code == ws.ACCOUNT_ENDED
+        await asyncio.wait_for(task, timeout=2)
+        assert socket.closed_code == ws.ACCOUNT_ENDED

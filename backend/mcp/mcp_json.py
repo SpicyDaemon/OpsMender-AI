@@ -51,9 +51,11 @@ Conflict semantics:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -225,9 +227,33 @@ def write_to_disk(path: Path, servers: Iterable[MCPServer]) -> None:
 def _write_entries(path: Path, entries: dict[str, Any]) -> None:
     payload: dict[str, Any] = {"mcpServers": entries}
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    _write_owner_only(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def _write_owner_only(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` (M1-245). The file holds environment
+    values in plain text, so the text goes to a temporary file beside it,
+    created readable by its owner only, flushed to disk and renamed over
+    it: a file others could read becomes owner-only, a write that fails (a
+    full disk) leaves the earlier file as it was and removes the temporary
+    one, and a crash before the rename leaves the earlier file too. A
+    symlink is followed, as an in-place write did: the file it points to
+    is replaced and the link kept. Without POSIX modes the file gets the
+    mode the platform gives."""
+    target = Path(os.path.realpath(path))
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
     )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 # ---------------------------------------------------------------------------

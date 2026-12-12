@@ -1299,6 +1299,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needed). Its downgrade puts the values back as entered, opened with the
   secret key where it runs, and stops with nothing changed when that key
   cannot open one.
+- `mcp.json`, which holds MCP servers' environment values in plain text,
+  is now readable by its owner only. Each write of it, after a save with
+  `OPSMENDER_MCP_JSON_SYNC` on and by `opsmender mcp export`, goes to a
+  temporary file beside it, created readable by its owner only, flushed
+  to disk and renamed over it. Before, the file was written in place: a
+  new file took its mode from the umask, usually readable by every local
+  account, an existing one kept its mode, and a write that failed midway
+  (a full disk, a crash) left a truncated file, which the next start's
+  reconcile could not parse. A file others could read becomes owner-only
+  at its next write, so another account that reads it loses access. A
+  write that fails leaves the earlier file as it was and removes the
+  temporary one; a crash before the rename leaves the earlier file too,
+  and may leave the temporary one beside it, also readable by its owner
+  only. A symlink is still followed: the file it points to is replaced
+  and the link kept. The write now needs permission to create a file in
+  the file's directory, the new file belongs to the account that writes
+  it, and a file mounted on its own into a container cannot be replaced,
+  so the write fails there and is logged. What is written, and when, is
+  unchanged.
 - The test suite now fails any test that writes a value encrypted with
   the secret key, through an SQLAlchemy insert or update, where
   `opsmender rotate-secrets` and the doctor do not read it: a column or a

@@ -153,6 +153,22 @@ class StoredSecretUnreadable(ValueError):
         )
 
 
+def key_cannot_open(ciphertext: str | None) -> bool:
+    """Whether *ciphertext* is a stored value this server's key cannot open,
+    for a settings read to say so before a Test or a save (M1-219). Returns
+    no value and logs nothing; with no key configured at all nothing can be
+    judged, so it answers False."""
+    if not ciphertext:
+        return False
+    try:
+        decrypt_secret(ciphertext)
+    except ValueError:
+        return True
+    except RuntimeError:
+        return False
+    return False
+
+
 def open_stored_secret(ciphertext: str, kind: str, org_id: object) -> str:
     """``decrypt_secret`` for the value that workspace *org_id*'s settings
     of *kind* (a key of :data:`STORED_LABELS`) store encrypted.

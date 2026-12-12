@@ -1539,6 +1539,8 @@ export interface VoiceSettingsResponse {
   enabled: boolean;
   account_sid: string;
   auth_token_set: boolean;
+  /** The stored token cannot be read with this server's secret key. */
+  auth_token_unreadable?: boolean;
   sms_from_number: string;
   voice_from_number: string | null;
   source: "database" | "environment" | null;
@@ -1737,6 +1739,8 @@ export interface OrgSSOConfigResponse {
   discovery_url: string;
   client_id: string;
   has_client_secret: boolean;
+  /** The stored client secret cannot be read with this server's secret key. */
+  client_secret_unreadable?: boolean;
   scopes: string;
   email_claim: string;
   name_claim: string;
@@ -2339,6 +2343,8 @@ export interface OrgEmailSettingsResponse {
   from_name: string | null;
   from_address: string;
   has_password: boolean;
+  /** The stored password cannot be read with this server's secret key. */
+  password_unreadable?: boolean;
   source: "database" | "environment" | null;
 }
 

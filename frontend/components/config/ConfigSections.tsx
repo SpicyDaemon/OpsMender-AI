@@ -119,6 +119,7 @@ import { IconSelect } from "@/components/ui/IconSelect";
 import { Modal } from "@/components/ui/Modal";
 import { StatusDot } from "@/components/ui/StatusDot";
 import { Toggle } from "@/components/ui/Toggle";
+import { SecretKeyRemedy } from "@/components/StoredSecretUnreadable";
 import { modelProviderIcon, notificationPlatformIcon } from "@/lib/brand-icons";
 import { providerName, workflowNodeLabel } from "@/lib/displayNames";
 import { formatDate, formatDateTime } from "@/lib/formatDate";
@@ -1754,13 +1755,7 @@ function MCPServerModal({
                     as described there.
                   </p>
                 ) : null}
-                <p>
-                  Putting back the secret key that saved the stored values
-                  makes them readable again, and{" "}
-                  <code>opsmender rotate-secrets --old-key-env NAME</code> moves
-                  them to the key in force; <code>opsmender doctor</code> lists
-                  every stored value the key cannot open.
-                </p>
+                <SecretKeyRemedy />
                 {initialServer.env_vars_unreadable &&
                 form.envPairs.length === 0 ? (
                   <Button

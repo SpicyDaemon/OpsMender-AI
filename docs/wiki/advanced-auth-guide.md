@@ -250,6 +250,32 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   file does not set it, leaving the server unchanged and reporting it, and
   replaces it with the file's otherwise, which its log and `opsmender mcp
   reload` report.
+- With `OPSMENDER_MCP_JSON_SYNC` on, each save or removal of an MCP server
+  writes every server to `mcp.json` as it is stored, except one whose
+  environment values cannot be read: that server keeps its entry as the
+  file holds it, written when its values could be read, with them in
+  plain text, or is left out when the file has no entry for it. The log
+  names it each time and says which. A start then applies that entry as
+  any other: its environment values replace the unreadable ones, which
+  makes the server readable again even when the key that saved them is
+  lost, unless its token cannot be read either and the entry sets none.
+  While its values cannot be read the server cannot be saved from the page
+  or the API without entering or removing them, so its entry falls behind
+  only if the file was changed by hand, was not written since the server
+  last changed, or, when the mirror is not pinned to one workspace with
+  `OPSMENDER_MCP_JSON_ORG_ID`, holds another workspace's server of the
+  same name. A server left out is kept as stored by a start. When the
+  file cannot be parsed, nothing is written while such a server needs its
+  entry. `opsmender mcp export` does the same, names each such server and
+  exits with 1; when one has no entry to keep, it writes nothing. A server
+  whose token alone cannot be read is written as before; the export never
+  writes a token from the database, though a kept entry is copied with
+  whatever you wrote into it (the reconcile reads a token from an entry's
+  `Authorization` header or `opsmender.token`). `opsmender mcp reload
+  --prune` never deletes a server while its stored values cannot be read:
+  it names it and exits with 1. Once they can be read again, a server the
+  file does not list is pruned like any other, so save any server or run
+  `opsmender mcp export` first to write it back into the file.
 - Stop every process of the earlier release, every role of a distributed
   deployment, before the new release's server or `api` role starts. Once it
   has started, a process of the earlier release still running finds no token

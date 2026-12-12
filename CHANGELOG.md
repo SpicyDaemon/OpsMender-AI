@@ -1167,6 +1167,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out its session, a waiting one included; when another answer or an
   expiry lands just before its own, it names that status, where it named
   its own decision.
+- With `OPSMENDER_MCP_JSON_SYNC` on, saving or deleting an MCP server no
+  longer leaves `mcp.json` as it was while one server's stored environment
+  values cannot be read with this server's secret key. The export failed
+  as a whole then, with a logged warning, so the next start's reconcile,
+  in which the file wins, put back what had been changed on the page
+  since and brought back a server deleted there. Each export now
+  writes every other server as it is stored and keeps that server's entry
+  as the file holds it, or leaves it out when the file has none, and the
+  log names it once, saying which, with the way out. A start still writes
+  the kept entry's values over the unreadable ones, as before, which
+  recovers them when the key that saved them is lost. When the file
+  cannot be parsed, nothing is written while it is needed for such an
+  entry. `opsmender mcp export` does the same and exits with 1, and writes
+  nothing when such a server has no entry to keep, as before. `opsmender
+  mcp reload --prune` no longer deletes a server whose stored token or
+  environment values cannot be read: it names it and exits with 1.
 
 ### Security
 

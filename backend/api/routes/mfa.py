@@ -117,17 +117,23 @@ async def mfa_status(
     )
 
 
+def _local_accounts_only(user: User) -> None:
+    """An SSO account follows its identity provider's MFA, and no sign-in
+    of its asks for OpsMender's."""
+    if user.auth_source != "local":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MFA enrollment is available for local accounts only.",
+        )
+
+
 @router.post("/auth/mfa/setup", response_model=MFASetupResponse)
 async def setup_mfa(
     user: User = Depends(reject_api_tokens),
     _org_id: uuid.UUID = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ):
-    if user.auth_source != "local":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="MFA enrollment is available for local accounts only.",
-        )
+    _local_accounts_only(user)
     existing = await UserMFARepo.get(db, user.id)
     if existing is not None and existing.enabled_at is not None:
         raise HTTPException(
@@ -157,6 +163,7 @@ async def confirm_mfa(
     _org_id: uuid.UUID = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ):
+    _local_accounts_only(user)
     row = await UserMFARepo.get(db, user.id)
     if row is None or row.enabled_at is not None:
         raise HTTPException(

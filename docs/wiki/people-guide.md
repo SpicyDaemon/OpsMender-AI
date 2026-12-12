@@ -86,8 +86,8 @@ The People surface is organization-scoped. If your account belongs to more than 
 Each user row shows an **Auth method** badge:
 
 - **Local**: the user signs in with a username and password managed by OpsMender. This is the default in single-workspace installs.
-- **OIDC**: the user was provisioned through the org's OpenID Connect provider, shown as `oidc:<org-slug>`. Only appears when OIDC is configured for the tenant.
-- **SAML**: the user was provisioned through the org's SAML 2.0 provider, shown as `saml:<org-slug>`. Only appears when SAML is configured for the tenant.
+- **OIDC**: the user signs in through the org's OpenID Connect provider, which provisioned or linked them, shown as `oidc:<org-slug>`. Only appears when OIDC is configured for the tenant.
+- **SAML**: the user signs in through the org's SAML 2.0 provider, which provisioned or linked them, shown as `saml:<org-slug>`. Only appears when SAML is configured for the tenant.
 
 Clicking an **OIDC** or **SAML** badge deep-links into **Workspace Settings** and opens the matching auth configuration modal. That is the fastest way to answer "which IdP owns this user?"
 
@@ -96,7 +96,7 @@ For the default install (local auth only), every row reads **Local** and no IdP 
 If you want OIDC or SAML, see [Advanced Auth Guide](advanced-auth-guide.md). Notes that apply once it's wired up:
 
 - OIDC and SAML users are **JIT-provisioned** on first successful login.
-- Existing users keep their current role when they come back through SSO/SAML. An existing account that doesn't sign in through that provider yet is linked to it: its auth method becomes the provider's, one `sso_account_linked` audit entry records the change and the user is told in their Inbox. An account with MFA is not linked: its sign-in is refused (`403`) and nothing changes. To link it, its owner turns MFA off under **Profile & Settings**, or you reset its MFA here (**Reset MFA**). See [Existing accounts](advanced-auth-guide.md#existing-accounts).
+- Existing users keep their current role when they come back through SSO/SAML. A local account is linked to the provider at its first sign-in through it: its auth method becomes the provider's, one `sso_account_linked` audit entry records the change, and the user is told in their Inbox unless they muted Account (the entry is written either way). An account with MFA is not linked: its sign-in is refused (`403`) and nothing changes. To link it, its owner turns MFA off under **Profile & Settings**, or you reset its MFA here (**Reset MFA**). An account that already signs in through OIDC or SAML is not linked again: signing in through the other one, or after the workspace slug changed, only changes the badge. See [Existing accounts](advanced-auth-guide.md#existing-accounts).
 - Local login remains useful as a break-glass path for at least one admin account.
 
 ---
@@ -245,9 +245,10 @@ This is the preferred path for production automation because it removes the need
 OpsMender runs one active workspace per instance. The People surface targets
 that workspace, and there is no org switcher or invite org picker to manage.
 
-Auth-method badges still show the source that actually provisioned the user
-(`local`, `oidc:<slug>`, or `saml:<slug>`). Clicking an OIDC/SAML badge takes
-admins to **Settings -> Workspace**, where the provider is configured.
+Auth-method badges show how the user signs in: `local`, or `oidc:<slug>` or
+`saml:<slug>` for the provider they last came through. Clicking an OIDC/SAML
+badge takes admins to **Settings -> Workspace**, where the provider is
+configured.
 
 ---
 
@@ -298,7 +299,7 @@ That keeps day-to-day identity in your IdP while preserving an OpsMender-native 
 | Invite link opens but cannot be consumed | Token expired, was revoked, or was already used | Use the resend action for a still-pending invite, or create a new invite if the old one is no longer pending. |
 | Password reset email failed | Same SMTP path as invites | Use the returned reset URL directly and then fix SMTP. |
 | Delete button stays disabled | User is still active or still appears on one or more rosters | Deactivate the user first, then remove them from all roster memberships. |
-| User should be SSO-backed, but shows Local | They were created locally and have not yet come through a successful OIDC/SAML login | Have them sign in through the IdP once; OpsMender updates the recorded auth source on success. |
+| User should be SSO-backed, but shows Local | They were created locally and have not yet come through a successful OIDC/SAML login | Have them sign in through the IdP once: the sign-in links the account and writes an `sso_account_linked` audit entry. If they have MFA on, that sign-in is refused (`403`) until they turn MFA off or you reset it (**Reset MFA**); see [Existing accounts](advanced-auth-guide.md#existing-accounts). |
 | OIDC/SAML badge opens the wrong place | The Settings route failed to load or the provider was removed | Open **Settings -> Workspace** directly and verify the provider row. |
 
 ---

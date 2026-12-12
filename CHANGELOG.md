@@ -1598,13 +1598,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before anything about the account changes. Its owner can turn MFA off
   under Profile & Settings, or an admin can reset its MFA from People,
   which is audited and told to them; the next sign-in through the
-  provider then links it. An MFA setup started and never confirmed does
-  not count. A link that goes ahead now writes one `sso_account_linked`
-  audit entry in the same transaction, naming the account by id with its
-  earlier and new auth method, and tells the user in their Inbox, under
-  Account. A first sign-in that creates an account, and an account that
-  already signs in through the provider, are unchanged. An admin locked
-  out of MFA can no longer get back in through OIDC or SAML sign-in.
+  provider then links it. A link that goes ahead now writes one
+  `sso_account_linked` audit entry in the same transaction, naming the
+  account by id with its earlier and new auth method, and tells the user
+  in their Inbox, under Account (a user who muted Account gets no notice;
+  the entry is still written). An MFA setup the account started and never
+  confirmed is removed by the link, and an SSO account can no longer
+  confirm one (HTTP 400, as setting one up already was): confirmed, it
+  showed MFA on while no sign-in asked for it. A first sign-in that
+  creates an account is unchanged, and so is an account that already
+  signs in through OIDC or SAML, also through the other protocol or after
+  the workspace slug changed: it is not linked again, refused or recorded.
+  An admin locked out of MFA can no longer get back in through OIDC or
+  SAML sign-in.
 
 ## [1.3.0] - 2026-11-01
 

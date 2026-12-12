@@ -61,25 +61,37 @@ MFA_ACCOUNT_NOT_LINKED = (
 )
 
 
+def is_sso_source(auth_source: str | None) -> bool:
+    """Whether an account signs in through single sign-on. With one
+    workspace per install, any OIDC or SAML source is this workspace's, also
+    under the other protocol or a workspace slug since renamed."""
+    return (auth_source or "").startswith(("oidc:", "saml:"))
+
+
 async def link_existing_account(
     db: AsyncSession, user: User, org: Organization, auth_source: str
 ) -> User:
-    """Have an account found by its email sign in through this workspace's
-    OIDC or SAML provider from now on (``auth_source``); both callbacks call
-    this.
+    """Have an account found by its email, one that does not sign in through
+    single sign-on yet, sign in through this workspace's OIDC or SAML
+    provider from now on (``auth_source``); both callbacks call this.
 
     An account with MFA is refused before anything about it changes: whoever
     can change the provider's settings could otherwise sign in as it without
     its second factor. Its owner turns MFA off first, or an admin resets it
     from People, which is audited and told to them. Any other link writes
     one Activity entry, with the account's earlier and new sign-in method,
-    in the transaction that makes it, and the owner is told in their Inbox.
+    in the transaction that makes it, and the owner is told in their Inbox
+    unless they muted Account.
     """
     mfa = await UserMFARepo.get(db, user.id)
     if mfa is not None and mfa.enabled_at is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail=MFA_ACCOUNT_NOT_LINKED
         )
+    if mfa is not None:
+        # A setup never confirmed: confirmed later, it would show MFA on for
+        # an account no sign-in asks it of.
+        await UserMFARepo.delete(db, mfa)
     before = user.auth_source
     user = await UserRepo.update_fields(db, user.id, auth_source=auth_source) or user
     await AuditEntryRepo.create(
@@ -276,8 +288,12 @@ async def _sso_callback(slug: str, request: Request, db: AsyncSession):
             role=sso.default_role,
             primary_org_id=org.id,
         )
-    elif user.auth_source != auth_source:
+    elif not is_sso_source(user.auth_source):
         user = await link_existing_account(db, user, org, auth_source)
+    elif user.auth_source != auth_source:
+        user = (
+            await UserRepo.update_fields(db, user.id, auth_source=auth_source) or user
+        )
 
     # Ensure user is linked to this org.
     if not await UserRepo.is_member(db, user.id, org.id):

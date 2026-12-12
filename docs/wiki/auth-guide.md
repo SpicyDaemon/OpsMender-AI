@@ -171,8 +171,9 @@ admin's session: an API token is refused (`403`), whatever its role.
   OIDC or SAML sign-in is no way around it: it doesn't link an account
   with MFA ([Existing accounts](advanced-auth-guide.md#existing-accounts)).
   Without any of these there is no way back in through OpsMender: the
-  bootstrap admin variables act only on an empty database. Keep a second
-  admin account, or your recovery codes.
+  bootstrap admin variables act only on an empty database, and the CLI
+  has no command for MFA or users. Keep a second admin account, or your
+  recovery codes.
 
 ---
 

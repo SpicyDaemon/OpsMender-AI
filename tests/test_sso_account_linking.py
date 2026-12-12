@@ -1,0 +1,270 @@
+"""OIDC and SAML sign-in do not link an account with MFA, and a link they
+make is recorded.
+
+Both callbacks find an existing account by the email the identity provider
+asserts. One that already signs in through this provider signs in as
+before, and an unknown email gets a new account, as before. Any other
+account is linked to the provider: refused (403) before anything about it
+changes when it has MFA, since whoever can change the provider's settings
+could otherwise sign in as it without its second factor; otherwise linked,
+with one Activity entry and a notice in the owner's Inbox.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+
+from backend.api.auth import hash_password
+from backend.api.routes import saml as saml_route
+from backend.api.routes import sso as sso_route
+from backend.auth.mfa import new_totp_secret
+from backend.auth.secrets import encrypt_secret
+from backend.db.models import AuditEntry, InAppNotification, UserOrganization
+from backend.db.repos import UserMFARepo, UserRepo
+from tests.test_saml import SAMPLE_IDP_METADATA
+from tests.test_sso import (
+    TEST_ORG_ID,
+    _patch_idp,
+    app as _app_fixture,
+    auth_headers as _auth_headers_fixture,
+    client as _client_fixture,
+)
+
+app = pytest.fixture(_app_fixture.__wrapped__)
+client = pytest.fixture(_client_fixture.__wrapped__)
+auth_headers = pytest.fixture(_auth_headers_fixture.__wrapped__)
+
+MFA_REFUSED = (
+    "This account is protected by MFA, so single sign-on can't link it. "
+    "Sign in with your password and turn MFA off under Profile & Settings, "
+    "or ask an admin to reset your MFA from People, then use single sign-on "
+    "again."
+)
+
+
+@pytest.fixture(params=["oidc", "saml"])
+async def provider(request, client: AsyncClient, auth_headers, monkeypatch):
+    """This workspace's OIDC or SAML provider, set up and active, with the
+    identity provider's side replaced by stubs."""
+    if request.param == "oidc":
+        saved = await client.put(
+            f"/organizations/{TEST_ORG_ID}/sso",
+            json={
+                "provider": "oidc",
+                "discovery_url": "https://idp.example.com/.well-known/openid-configuration",
+                "client_id": "opsmender-app",
+                "client_secret": "fake-client-secret",
+                "default_role": "viewer",
+            },
+            headers=auth_headers,
+        )
+        _patch_idp(monkeypatch)
+    else:
+        monkeypatch.setenv("OPSMENDER_SAML_SP_CERT", "fake-cert")
+        monkeypatch.setenv("OPSMENDER_SAML_SP_KEY", "fake-key")
+        saved = await client.put(
+            f"/organizations/{TEST_ORG_ID}/saml",
+            json={"idp_metadata_xml": SAMPLE_IDP_METADATA, "default_role": "viewer"},
+            headers=auth_headers,
+        )
+
+        async def _metadata(_config):
+            return {"entityId": "https://idp.example.com/saml"}
+
+        monkeypatch.setattr(saml_route, "fetch_idp_metadata", _metadata)
+        monkeypatch.setattr(saml_route, "build_settings", lambda **_kwargs: object())
+    assert saved.status_code == 200, saved.text
+    return request.param
+
+
+async def _sign_in(client: AsyncClient, monkeypatch, provider: str, email: str):
+    """The provider's callback, for a person it vouches for as ``email``."""
+    if provider == "oidc":
+
+        async def _exchange(config, *, code, redirect_uri, nonce=None):
+            return {"email": email, "nonce": nonce}
+
+        monkeypatch.setattr(sso_route, "exchange_code", _exchange)
+        login = await client.get("/auth/sso/test-org/login", follow_redirects=False)
+        state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+        return await client.get(
+            f"/auth/sso/test-org/callback?code=stub&state={state}",
+            follow_redirects=False,
+        )
+
+    def _assertion(**_kwargs):
+        return (
+            {"email": [email]},
+            "name-id",
+            f"assertion-{uuid.uuid4()}",
+            datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+    monkeypatch.setattr(saml_route, "process_acs", _assertion)
+    return await client.post(
+        "/auth/saml/test-org/acs",
+        data={"SAMLResponse": "stub"},
+        follow_redirects=False,
+    )
+
+
+async def _account(
+    app,
+    email: str,
+    *,
+    auth_source: str = "local",
+    member: bool = True,
+    mfa: str | None = None,
+) -> uuid.UUID:
+    """An account in the workspace; ``mfa`` is ``"enabled"`` or ``"pending"``
+    (set up and not yet confirmed)."""
+    async with app.state.session_factory() as db:
+        user = await UserRepo.create(
+            db,
+            username=email.split("@")[0],
+            email=email,
+            password_hash=hash_password("fake-password-1"),
+            auth_source=auth_source,
+            role="operator",
+            primary_org_id=TEST_ORG_ID,
+        )
+        if member:
+            await UserRepo.add_to_organization(
+                db, user_id=user.id, org_id=TEST_ORG_ID, role="operator"
+            )
+        if mfa is not None:
+            row = await UserMFARepo.upsert_pending(
+                db, user.id, totp_secret_encrypted=encrypt_secret(new_totp_secret())
+            )
+            if mfa == "enabled":
+                await UserMFARepo.enable(db, row, recovery_codes=["fake-code-hash"])
+        await db.commit()
+        return user.id
+
+
+async def _state(app, email: str) -> tuple:
+    """What a sign-in could change about the account."""
+    async with app.state.session_factory() as db:
+        user = await UserRepo.get_by_email(db, email)
+        memberships = (
+            await db.execute(
+                select(UserOrganization.org_id, UserOrganization.role).where(
+                    UserOrganization.user_id == user.id
+                )
+            )
+        ).all()
+        return (
+            user.auth_source,
+            user.primary_org_id,
+            user.role,
+            user.is_active,
+            sorted(memberships),
+        )
+
+
+async def _links(app) -> list[AuditEntry]:
+    async with app.state.session_factory() as db:
+        stmt = select(AuditEntry).where(AuditEntry.entry_type == "sso_account_linked")
+        return list((await db.execute(stmt)).scalars().all())
+
+
+async def _notices(app) -> list[InAppNotification]:
+    async with app.state.session_factory() as db:
+        stmt = select(InAppNotification).where(
+            InAppNotification.event_type == "account.sso_linked"
+        )
+        return list((await db.execute(stmt)).scalars().all())
+
+
+def _signed_in(resp) -> bool:
+    return resp.status_code == 302 and "/login#sso_token=" in resp.headers.get(
+        "location", ""
+    )
+
+
+async def test_an_account_with_mfa_is_not_linked(app, client, provider, monkeypatch):
+    # Not yet a member either, so a sign-in that went ahead would add it.
+    await _account(app, "ada@acme.com", member=False, mfa="enabled")
+    before = await _state(app, "ada@acme.com")
+
+    resp = await _sign_in(client, monkeypatch, provider, "ada@acme.com")
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"] == MFA_REFUSED
+    assert "sso_token" not in resp.headers.get("location", "")
+    assert await _state(app, "ada@acme.com") == before
+    assert before[0] == "local" and before[4] == []
+    assert await _links(app) == []
+    assert await _notices(app) == []
+
+
+@pytest.mark.parametrize("mfa", [None, "pending"], ids=["no-mfa", "mfa-not-confirmed"])
+async def test_an_account_without_mfa_is_linked_and_recorded(
+    app, client, provider, monkeypatch, mfa
+):
+    user_id = await _account(app, "bea@acme.com", mfa=mfa)
+
+    resp = await _sign_in(client, monkeypatch, provider, "bea@acme.com")
+
+    assert _signed_in(resp), resp.text
+    source = f"{provider}:test-org"
+    assert await _state(app, "bea@acme.com") == (
+        source,
+        TEST_ORG_ID,
+        "operator",
+        True,
+        [(TEST_ORG_ID, "operator")],
+    )
+    [entry] = await _links(app)
+    assert entry.org_id == TEST_ORG_ID
+    assert entry.tool_parameters == {"user_id": str(user_id)}
+    assert entry.result == {
+        "auth_source_before": "local",
+        "auth_source_after": source,
+    }
+    [notice] = await _notices(app)
+    assert notice.user_id == user_id
+    assert notice.category == "account"
+    assert notice.title == "Your account was linked to single sign-on"
+    assert notice.body.startswith(f"Single sign-on ({provider.upper()}) signed you in")
+
+
+async def test_a_first_sign_in_creates_the_account_with_no_link_entry(
+    app, client, provider, monkeypatch
+):
+    resp = await _sign_in(client, monkeypatch, provider, "cy@acme.com")
+
+    assert _signed_in(resp), resp.text
+    assert await _state(app, "cy@acme.com") == (
+        f"{provider}:test-org",
+        TEST_ORG_ID,
+        "viewer",
+        True,
+        [(TEST_ORG_ID, "viewer")],
+    )
+    assert await _links(app) == []
+    assert await _notices(app) == []
+
+
+async def test_an_account_already_linked_signs_in_as_before(
+    app, client, provider, monkeypatch
+):
+    # Linked before this check existed, MFA row and all: it is not linked
+    # again, so nothing refuses it and nothing is recorded.
+    await _account(
+        app, "dee@acme.com", auth_source=f"{provider}:test-org", mfa="enabled"
+    )
+    before = await _state(app, "dee@acme.com")
+
+    resp = await _sign_in(client, monkeypatch, provider, "dee@acme.com")
+
+    assert _signed_in(resp), resp.text
+    assert await _state(app, "dee@acme.com") == before
+    assert await _links(app) == []
+    assert await _notices(app) == []

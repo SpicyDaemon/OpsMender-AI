@@ -96,7 +96,7 @@ For the default install (local auth only), every row reads **Local** and no IdP 
 If you want OIDC or SAML, see [Advanced Auth Guide](advanced-auth-guide.md). Notes that apply once it's wired up:
 
 - OIDC and SAML users are **JIT-provisioned** on first successful login.
-- Existing users keep their current role when they come back through SSO/SAML; the login path only updates the recorded auth source.
+- Existing users keep their current role when they come back through SSO/SAML. An existing account that doesn't sign in through that provider yet is linked to it: its auth method becomes the provider's, one `sso_account_linked` audit entry records the change and the user is told in their Inbox. An account with MFA is not linked: its sign-in is refused (`403`) and nothing changes. To link it, its owner turns MFA off under **Profile & Settings**, or you reset its MFA here (**Reset MFA**). See [Existing accounts](advanced-auth-guide.md#existing-accounts).
 - Local login remains useful as a break-glass path for at least one admin account.
 
 ---

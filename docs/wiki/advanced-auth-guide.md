@@ -359,6 +359,30 @@ providers through `POST /auth/sso-hint`.
 
 Local email/password login remains available for break-glass admins.
 
+### Existing accounts
+
+OIDC and SAML sign-in find the account by the email the provider signs in.
+An unknown email gets a new account with the provider's default role, and
+an account that already signs in through this provider signs in as before.
+
+Any other account is linked to the provider: it keeps its role and its
+password, and People shows the provider as its auth method from then on.
+One `sso_account_linked` entry in the audit log names the account by id
+and records its earlier and new auth method (for example `local` and
+`oidc:<workspace-slug>`), in the same transaction as the link, and the
+user is told in their Inbox, under the Account category.
+
+An account with MFA turned on is not linked. The sign-in is refused
+(`403`, "This account is protected by MFA, so single sign-on can't link
+it.") and nothing about the account changes; otherwise whoever can change
+the provider settings could sign in as any user without their second
+factor. To make the account linkable, its owner signs in with their
+password and turns MFA off under **Profile & Settings**, or an admin
+resets its MFA from People
+([Resetting a user's MFA](auth-guide.md#resetting-a-users-mfa)), which is
+audited and told to the user. The next sign-in through the provider then
+links it. An MFA setup that was started and never confirmed doesn't count.
+
 ---
 
 ## Troubleshooting
@@ -369,6 +393,7 @@ Local email/password login remains available for break-glass admins.
 | Existing provider settings disappeared | Should not happen | Check `/config` for `sso_configured` / `saml_configured` and verify the DB row exists. |
 | Login page does not show the provider button | Host is not registered or provider is inactive | Add the host under Custom domains, then verify `GET /tenant/resolve`. |
 | SSO callback returns 403 | Email domain is rejected | Check the provider's allowed email domains. |
+| OIDC or SAML sign-in returns 403 "This account is protected by MFA" | The account has MFA and doesn't sign in through this provider yet | Its owner turns MFA off, or an admin resets its MFA from People; see [Existing accounts](#existing-accounts). |
 | SAML validation fails | Clock skew or wrong SP cert | Verify host time and the IdP's configured certificate. |
 | Rotating JWT secret broke stored-secret decrypt | Secrets used the old derived key | Run `opsmender rotate-secrets` with the old JWT secret in the variable it names ([Rotating the secret key](#rotating-the-secret-key)); setting a dedicated `OPSMENDER_SECRET_KEY` at the same time keeps the next JWT change from doing this. Without the old key, enter the credentials again and re-enroll MFA. |
 

@@ -173,6 +173,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image, as the Advanced Auth Guide now says for every server. None of
   the steps has been tried on a live platform. The Helm chart and the
   recipes themselves are unchanged.
+- An admin can reset a user's MFA, for someone who lost their
+  authenticator, or whose MFA secret the server's key can no longer read,
+  with too few recovery codes to turn MFA off themselves. A person's
+  People page shows **Reset MFA** while their MFA is on, and asks first,
+  naming them (`POST /auth/users/{id}/reset-mfa`). The reset clears the
+  stored secret, readable or not, and every recovery code, so their
+  password alone signs them in and they can set MFA up again; where MFA
+  is required they are asked to at their next sign-in. It does not sign
+  them out or revoke their API tokens. They are told in their Inbox, under
+  Account, who reset it and when. One `mfa_reset` audit entry names the
+  admin and the user by id and records whether MFA was on, whether the
+  secret could be read and how many unused recovery codes were removed,
+  never a secret or a code. Only a signed-in admin can reset: an API
+  token of any role is refused (HTTP 403), since a reset and a temporary
+  password together sign anyone in without their second factor. Only for
+  someone in their workspace, and not their own MFA (HTTP 400); someone
+  without MFA gets HTTP 409 and nothing changes. `GET /auth/users/{id}`
+  now says whether MFA is on when an admin asks.
 
 ### Changed
 
@@ -424,7 +442,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers 409 and asks to start the setup again, and the MFA settings
   panel then offers a new setup instead of the old QR code. Turning MFA
   off and enrolling again takes two unused recovery codes; a user with
-  fewer needs the old key back or a rotation. The server log names
+  fewer needs the old key back, a rotation or an admin's MFA reset
+  (under Added). The server log names
   the user, the cause and the way out (`opsmender doctor`, then
   `opsmender rotate-secrets`), never the secret.
 - A connector's health now follows its real calls, not only its **Test**. A

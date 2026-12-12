@@ -25,6 +25,8 @@ from backend.audit.logger import AuditEntry, AuditLogger
 from backend.approvals import ApprovalNotAsked, ApprovalService
 from backend.approvals.decisions import expired_message
 from backend.approvals.service import (
+    NOT_SENT,
+    SessionStoppedError,
     answer_approval,
     session_end_reason,
     set_waiting_session_status,
@@ -972,12 +974,6 @@ STOP_POLL_SECONDS = 2.0
 _SESSION_ENDED = ("stopped", "cancelled")
 
 
-class SessionStoppedError(Exception):
-    """Raised by a stopped CLI run's tool caller and model. Inside
-    ``audited_tool_call`` it becomes the call's end, with the stop as its
-    error; from the model it ends the graph."""
-
-
 STOPPED_MESSAGE = (
     "The session was stopped (from the dashboard, or by the app's restart); "
     "nothing more was asked or sent."
@@ -987,8 +983,6 @@ INTERRUPTED_MESSAGE = (
 )
 # Why a run interrupted in the terminal (Ctrl-C) may no longer act.
 INTERRUPTED = "the run was interrupted in the terminal"
-# The end of a stopped run's error for a tool call it held back.
-NOT_SENT = "the call was not sent"
 
 
 async def _to_its_end(coro):

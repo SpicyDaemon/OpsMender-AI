@@ -54,6 +54,18 @@ async def set_waiting_session_status(
     )
 
 
+# The end of a run's error for a tool call it held back because the session
+# ended (a CLI run's and an app run's, M1-231).
+NOT_SENT = "the call was not sent"
+
+
+class SessionStoppedError(Exception):
+    """Raised by a run's tool caller once a person ended its session, and by
+    a stopped CLI run's model. Inside ``audited_tool_call`` it becomes the
+    call's end, with the stop as its error; from the model it ends the
+    graph."""
+
+
 def session_end_reason(session: Session | None, tier: int | None = None) -> str | None:
     """Why a run may no longer act for *session*, or ``None`` while it may.
 

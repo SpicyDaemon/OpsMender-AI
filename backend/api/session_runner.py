@@ -32,6 +32,11 @@ from backend.agent.timeouts import Tier0TimeConfig, ainvoke_with_session_timeout
 from backend.api.routes.ws import publish
 from backend.api.schemas import WSMessage
 from backend.approvals import ApprovalService
+from backend.approvals.service import (
+    NOT_SENT,
+    SessionStoppedError,
+    session_end_reason,
+)
 from backend.audit.logger import AuditEntryType, blocked_result
 from backend.config_loader import AppConfig, MCPServerConfig
 from backend.db.models import Session as SessionModel
@@ -352,6 +357,49 @@ def build_combined_tool_caller(
         return await mcp_caller(active_session, tool_name, params)
 
     return _combined_tool_caller
+
+
+async def _session_row(factory, org_id: uuid.UUID, session_id: uuid.UUID):
+    """The session's row, read in a database session of its own."""
+    async with factory() as db:
+        return await SessionRepo.get_by_id(db, org_id, session_id)
+
+
+def _refused_once_ended(
+    caller: Callable[..., Awaitable[Any]],
+    factory,
+    org_id: uuid.UUID,
+    session_id: uuid.UUID,
+) -> Callable[..., Awaitable[Any]]:
+    """``caller``, refusing every tool call once a person stopped or
+    cancelled the session, at every tier, as a CLI run's tool caller does
+    (M1-231). The Stop cancels the run on a single-process install, but not
+    a run on a distributed worker, which otherwise went on calling tools.
+
+    One read of the session's row before each call. A refused call raises
+    ``SessionStoppedError``, which ``audited_tool_call`` records as the
+    call's end with "not sent". A read that fails lets the call run as
+    before, with a warning in the log: a database error does not turn every
+    call into a refusal (a CLI run's read lets the call run too). An
+    Override is not seen here: the app's run is not bound to a tier."""
+
+    async def call(active_session, tool_name: str, params: dict[str, Any]):
+        try:
+            row = await _session_row(factory, org_id, session_id)
+        except Exception:
+            log.warning(
+                "session %s: its status could not be read before a tool call; "
+                "the call runs",
+                session_id,
+                exc_info=True,
+            )
+        else:
+            ended = session_end_reason(row)
+            if ended is not None:
+                raise SessionStoppedError(f"{ended}; {NOT_SENT}")
+        return await caller(active_session, tool_name, params)
+
+    return call
 
 
 async def _await_maybe(value: Any) -> Any:
@@ -1043,8 +1091,11 @@ async def _run_session_workflow_inner(
                     **mcp_descriptions,
                     **integration_runtime.descriptions,
                 }
-                graph_kwargs["tool_caller"] = build_combined_tool_caller(
-                    integration_runtime, mcp_caller
+                graph_kwargs["tool_caller"] = _refused_once_ended(
+                    build_combined_tool_caller(integration_runtime, mcp_caller),
+                    factory,
+                    org_id,
+                    session_id,
                 )
                 graph_kwargs["mcp_session"] = mcp_session
                 graph_kwargs["audit_logger"] = audit_logger
@@ -1076,7 +1127,9 @@ async def _run_session_workflow_inner(
                 graph_kwargs["plan_tool_descriptions"] = (
                     integration_runtime.descriptions
                 )
-                graph_kwargs["tool_caller"] = integration_runtime.call_tool
+                graph_kwargs["tool_caller"] = _refused_once_ended(
+                    integration_runtime.call_tool, factory, org_id, session_id
+                )
                 graph_kwargs["mcp_session"] = integration_runtime
                 graph_kwargs["audit_logger"] = audit_logger
             graph = build_graph(**graph_kwargs)

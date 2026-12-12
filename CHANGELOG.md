@@ -1238,24 +1238,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out its session, a waiting one included; when another answer or an
   expiry lands just before its own, it names that status, where it named
   its own decision.
-- An approval answered just before a Stop is no longer acted on after the
-  Stop. An answer given after a Stop is refused, but one given just
-  before it was still handed to the run waiting on the request: the run
-  read the answer at its next check, about a second later, and then ran
-  the approved action, planned again on a redirect, or ran the step of a
-  Skill workflow. The Stop cancels an app run on a single-process
-  install first, and a CLI run held the call back, but a run the Stop
-  cannot cancel, one on a distributed worker, acted after the Stop. Such
-  a wait now ends as a wait the Stop cut short does, whatever the answer
-  was: the action is blocked with "the session was stopped during the
-  approval wait" as its reason (a cancel, and for a CLI run an Override,
-  is named the same way), the request keeps the answer as it was given
-  and the session stays as the Stop left it. A CLI run records such an
-  action as blocked, where it recorded its call as not sent. A Stop that
-  lands after the run read the answer is still a Stop after an approval:
-  on a distributed worker that action can still run, and so can one
-  approved earlier in the same plan while a later approval of that plan
-  waits.
+- An AI session no longer calls a tool after a Stop. The Stop cancels the
+  app's run on a single-process install, but not a run on a distributed
+  worker, and nothing in that run read the session before a tool call:
+  each call it still had to make was sent after the Stop, an approved
+  action included. The app's run now reads its session before every tool
+  call, at every tier and in a Skill's own workflow, as a CLI run does.
+  Once a person has stopped or cancelled the session the call is not
+  sent, and the audit log records its end with "the session was stopped;
+  the call was not sent". A read that fails lets the call run as before
+  and logs a warning. An approval answered just before a Stop was also
+  handed to the run waiting on it, which read it at its next check, about
+  a second later, and ran the action, planned again on a redirect, or
+  ran the step of a Skill workflow. Such a wait now ends as a wait the
+  Stop cut short does, whatever the answer was: the action is blocked
+  with "the session was stopped during the approval wait" as its reason
+  (a cancel, and for a CLI run an Override, is named the same way), the
+  request keeps the answer as it was given and the session stays as the
+  Stop left it. A CLI run records such an action as blocked, where it
+  recorded its call as not sent. A call already in flight when the Stop
+  lands still completes. A run on a worker still asks the model for its
+  summary after a Stop and then writes its own end over the stopped
+  session, as before, and an Override does not end such a run.
 - With `OPSMENDER_MCP_JSON_SYNC` on, saving or deleting an MCP server no
   longer leaves `mcp.json` as it was while one server's stored environment
   values cannot be read with this server's secret key. The export failed

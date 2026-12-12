@@ -5,6 +5,7 @@ text addresses the assistant is flagged at intake and never acted on."""
 from __future__ import annotations
 
 import re
+import time
 import uuid
 from unittest.mock import AsyncMock
 
@@ -73,6 +74,102 @@ def test_bare_provider_tokens_and_basic_auth_are_redacted():
         "Basic [redacted secret] basic information",
         4,
     )
+
+
+@pytest.mark.parametrize(
+    "line,secret",
+    [
+        ("DB_PASSWORD=fixture-pw-0001", "fixture-pw-0001"),
+        ("PGPASSWORD=fixture-pw-0002 psql -h db", "fixture-pw-0002"),
+        ("MYSQL_ROOT_PASSWORD: fixture-pw-0003", "fixture-pw-0003"),
+        ("api_token = fixture-tok-0004", "fixture-tok-0004"),
+        ("AWS_SECRET_ACCESS_KEY=fixture/key+0005abc", "fixture/key+0005abc"),
+        ('export GITHUB_TOKEN="fixture-tok-0006"', "fixture-tok-0006"),
+        ("client_secret='fixture-sec-0007'", "fixture-sec-0007"),
+        ("SECRET_KEY=fixture-sec-0008", "fixture-sec-0008"),
+        ("dbPassword: fixture-pw-0009", "fixture-pw-0009"),
+        ("MYSQL_PWD=fixture-pw-0010", "fixture-pw-0010"),
+        ("      DB_PASSWORD:  fixture-pw-0011", "fixture-pw-0011"),
+        ("DB_PASSWORD=fixture=pw==0012", "fixture=pw==0012"),
+        ("start\nDB_PASSWORD=fixture-pw-0013\nend", "fixture-pw-0013"),
+        ('REDIS_PASSWORD="alpha bravo 0014"', "alpha bravo 0014"),
+        ("ARGOCD_AUTH_TOKEN='charlie delta 0015'", "charlie delta 0015"),
+        ('password="echo foxtrot 0016"', "echo foxtrot 0016"),
+        ('DB_PASSWORD="golf \\"hotel\\" 0017"', 'golf \\"hotel\\" 0017'),
+        ('{"DB_PASSWORD": "fixture-pw-0018"}', "fixture-pw-0018"),
+        ('env: ["DB_PASSWORD=fixture-pw-0019"]', "fixture-pw-0019"),
+        # A bare name still reads its value past a line break, as before.
+        ("password:\n  fixture-pw-0020", "fixture-pw-0020"),
+    ],
+)
+def test_a_secret_after_a_longer_name_is_masked(line, secret):
+    """M1-163: a name that ends in a secret's name (``DB_PASSWORD``,
+    ``PGPASSWORD``, ``api_token``) is masked like the bare name, and no part
+    of the value survives: one holding ``=``, spaces inside its quotes, or
+    running to the end of the line."""
+    redacted, count = redact_value(line)
+    for part in [secret, *secret.split()]:
+        assert part not in redacted, (part, redacted)
+    # Only the value is replaced: the name, its quotes and the rest stay.
+    assert count == 1
+    assert redacted.replace("[redacted secret]", secret) == line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "password_policy=strict-complexity",
+        "DB_PASSWORD_FILE=/run/secrets/db-password",
+        "secret_name=db-credentials mounted",
+        "secretName: db-credentials",
+        "max_tokens=1024 temperature=0.2",
+        "token_expires_in=86400000",
+        "passwordless login enabled for the on-call roster",
+        "OLDPWD=/home/runner/work/project",
+        "DB_PASSWORD=\nDB_HOST=postgres.internal.svc",
+        "GITHUB_TOKEN:\n  description: read from the environment",
+        "DB_PASSWORD: <set to the key 'password' in secret 'db-credentials'>",
+        'MountVolume.SetUp failed for volume "db-password" : secret not found',
+        "GITHUB_TOKEN is not set",
+        "the TOKEN was refreshed",
+        "token bucket refilled for the intake",
+        "SELECT users.password_hash FROM users",
+        "the bearer token was rejected",
+        "DB_PASSWORD=[redacted secret]",
+        'password="[redacted secret]"',
+    ],
+)
+def test_names_and_values_that_are_not_secrets_are_kept(line):
+    """M1-163: a name that goes on past a secret's name (``password_policy``,
+    ``DB_PASSWORD_FILE``), ``OLDPWD``, a name with no value, a longer name's
+    value on the next line and text already masked stay as written."""
+    assert redact_secrets(line) == (line, 0)
+    assert redact_value(line) == (line, 0)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("a" * 100_000, id="one-long-word"),
+        pytest.param("_" * 100_000 + "pwd", id="underscores-then-pwd"),
+        pytest.param("A_" * 50_000 + "TOKEN", id="long-name-then-token"),
+        pytest.param("password" * 12_500, id="names-without-separator"),
+        pytest.param(
+            "DB_PASSWORD" + " " * 100_000 + "=fixture-value", id="spaces-before-="
+        ),
+        pytest.param('DB_PASSWORD="' + '\\"' * 50_000, id="unclosed-quote"),
+        pytest.param("DB_PASSWORD=" * 8_400, id="repeated-name-and-="),
+        pytest.param(("a_token=\"x b_token='y ") * 5_000, id="mixed-quotes"),
+        pytest.param("x_token: " * 11_000, id="names-without-values"),
+        pytest.param(("DB_PASSWORD=" + "a" * 7 + ",") * 5_000, id="values-one-short"),
+    ],
+)
+def test_masking_a_long_line_takes_linear_time(text):
+    """M1-163: no input of 100 kB makes the key and value pattern backtrack
+    for long; a linear pass takes milliseconds."""
+    started = time.perf_counter()
+    redact_secrets(text)
+    assert time.perf_counter() - started < 2
 
 
 def test_text_that_addresses_the_assistant_is_found():

@@ -37,6 +37,13 @@ _SECRET_KEY = re.compile(
 )
 _QUOTED_FIELD = re.compile(r'("(?:[^"\\]|\\.)*"\s*:\s*)("(?:[^"\\]|\\.)*")')
 _BASIC_AUTH = re.compile(r"\b(basic)[ \t]+([A-Za-z0-9+/]+={0,2})", re.I)
+# A secret's value, not one already masked: a quoted value up to its
+# closing quote, spaces included, or else a run of 8 or more characters up
+# to a space, a quote, a comma or a semicolon.
+_SECRET_VALUE = (
+    r"((?!\[)(?:(?<=\")(?:[^\"\\\n]|\\.){8,}(?=\")"
+    r"|(?<=')(?:[^'\\\n]|\\.){8,}(?=')|[^\s\"',;]{8,}))"
+)
 
 
 def _secret_key(key: Any) -> bool:
@@ -85,10 +92,23 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"\b(bearer)\s+[A-Za-z0-9._~+/=-]{16,}", re.I),
         r"\1 [redacted secret]",
     ),
+    # A value of 8 or more characters after a secret's name and "=" or ":".
     (
         re.compile(
             r"\b((?:api[_-]?key|secret|token|password|passwd|pwd)"
-            r"\s*[:=]\s*[\"']?)((?!\[)[^\s\"',;]{8,})",
+            r"\s*[:=]\s*[\"']?)" + _SECRET_VALUE,
+            re.I,
+        ),
+        r"\1[redacted secret]",
+    ),
+    # Then after a longer name that ends in one (DB_PASSWORD, PGPASSWORD,
+    # api_token, secretKey, AWS_SECRET_ACCESS_KEY; pwd only after "_", so
+    # not OLDPWD), with the value on the same line, so an empty
+    # DB_PASSWORD= does not take the next line.
+    (
+        re.compile(
+            r"\b((?:\w*?(?:(?:api|access|private|secret)[_-]?key|secret|token|"
+            r"password|passwd)|\w*_pwd)[ \t]*[:=][ \t]*[\"']?)" + _SECRET_VALUE,
             re.I,
         ),
         r"\1[redacted secret]",

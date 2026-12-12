@@ -755,7 +755,18 @@ class ModelConfig(Base):
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
 
-    __table_args__ = (UniqueConstraint("org_id", "name", name="uq_model_config_name"),)
+    __table_args__ = (
+        UniqueConstraint("org_id", "name", name="uq_model_config_name"),
+        # At most one default per workspace (M1-220). Writers clear the old
+        # default before they set the new one (ModelConfigRepo).
+        Index(
+            "uq_model_config_default",
+            "org_id",
+            unique=True,
+            postgresql_where=text("is_default"),
+            sqlite_where=text("is_default"),
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------

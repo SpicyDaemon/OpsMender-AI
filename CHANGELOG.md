@@ -287,6 +287,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported as an error, and the other servers are applied; a value the
   file sets replaces it, and the log and `mcp reload` say so (a dry run
   says it would be).
+- A save of an MCP server from the MCP Servers page now keeps its stored
+  bearer token. The page has no token field, and every save from it sent
+  `clear_token`, so saving any change there removed, without a word, a
+  token set through the API or by an `Authorization: Bearer` header in
+  the mcp.json file (applied at a server start with
+  `OPSMENDER_MCP_JSON_SYNC` on or by `opsmender mcp reload --apply`; the
+  page's **Import from JSON** does not read headers). A save now sends no
+  token and the server keeps the stored one, so after a URL change it is
+  sent to the new address, as an API save always did. The edit dialog
+  says when a token is stored and offers **Remove the stored token**,
+  which removes it after a confirmation (the API's `clear_token`).
+
+  Breaking: a page save of a server whose stored token the server's key
+  cannot read is now refused (HTTP 400), as the API refuses it, where it
+  removed the token; remove it in the dialog, put back the key that saved
+  it, or set a new one through the API or the mcp.json file.
 - SSO, email and voice no longer fail with HTTP 500 or an uncaught error
   when the server's secret key cannot open their stored secret (the OIDC
   client secret, the SMTP password or the voice auth token), as after a
@@ -332,6 +348,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clears the others: the Default button on the Models page, shown on a
   config not marked default, or `POST /models/configs/{id}/set-default` for
   any config.
+- A workspace can no longer hold two model configs marked default. Two
+  changes of the default at the same moment on PostgreSQL, or a row written
+  by hand, could leave two; a partial unique index on
+  `model_configs (org_id) WHERE is_default` now refuses the second, in a
+  database the new migration `89d04b399d90` upgrades and in one built from
+  the models. The upgrade first keeps, in each workspace holding more than
+  one, the default the server already uses (the one `opsmender doctor`
+  names, so run the doctor before upgrading to see it) and clears the flag
+  on the others. It runs when the server (the `api` role of a distributed
+  deployment) starts and reads the table once; until it commits, writes to
+  the table wait, and so can AI session starts in a workspace it repaired,
+  while plain reads go on. The downgrade drops the index and marks no
+  config default again. Changes of the default in a workspace now take
+  turns: two at the same moment both succeed and the later one stays the
+  default. Choosing a default (the Models page's Default button, saving
+  the default model config, or `opsmender config model set`) is refused
+  with "The default model config was changed at the same time. Try
+  again." (409 from the API) if something that does not take turns, such
+  as SQL by hand or a server of the earlier release still running, added
+  a new config as the default at the same moment. The demo seed adds its
+  configs unmarked, then chooses its default. This change alone does not
+  need the earlier release stopped first, but while both run, a choice of
+  default on an earlier server can answer 500 when a new config is saved
+  as the default at the same moment, by this release or by another
+  earlier server, and the earlier demo seed fails on an upgraded database
+  that already has a default. A SQLite evaluation database created before
+  this release gets no index (`opsmender serve` builds SQLite from the
+  models and adds no index to an existing table); there the writers keep
+  one default as before, and the doctor still names a workspace with two.
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,

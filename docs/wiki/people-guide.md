@@ -161,7 +161,7 @@ Important boundaries:
 - OIDC and SAML users normally reset their password in the external identity provider, not in OpsMender.
 - The People page still lets you inspect those users and their role/status, but their credential lifecycle is owned by the IdP.
 
-While a user's MFA is on, the same page offers **Reset MFA**, for someone who lost their authenticator or whose MFA secret can no longer be read. It asks first, then clears their MFA and recovery codes, so their password alone signs them in until they set MFA up again. It doesn't sign them out. See [Resetting a user's MFA](auth-guide.md#resetting-a-users-mfa).
+While a user's MFA is on, the same page offers **Reset MFA**, for someone who lost their authenticator or whose MFA secret can no longer be read. It asks first, then clears their MFA and recovery codes, so their password alone signs them in until they set MFA up again, and tells them in their Inbox. It doesn't sign them out, and it takes your signed-in session: an API token can't reset MFA. See [Resetting a user's MFA](auth-guide.md#resetting-a-users-mfa).
 
 ---
 

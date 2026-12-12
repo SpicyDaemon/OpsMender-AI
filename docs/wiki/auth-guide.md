@@ -18,7 +18,7 @@ person is "not found". To run several organizations, run several instances.
 1. **First admin** is created during install via two env vars (the "bootstrap admin" pattern). After this, public self-signup is closed.
 2. **All other users arrive via invite.** Admins open `/dashboard/people` and create an invite for each user, choosing the role at invite time.
 3. **Users accept invites** at a one-time URL, pick a password, and they're signed in.
-4. **Admins manage users** from the People page: change role, deactivate, reset password, soft-delete.
+4. **Admins manage users** from the People page: change role, deactivate, reset password, reset MFA, soft-delete.
 5. **Roles gate behavior**: `admin` can do everything, `operator` can run incident response + change runtime state, `viewer` is read-only.
 
 That's the entire default model. No tenant picker, no org switcher in the TopBar.
@@ -130,29 +130,49 @@ authenticator, or whose MFA secret the server's key can no longer read
 and has fewer than two unused recovery codes can't do it themselves. An
 admin opens their page under **People** (**Manage**) and clicks **Reset
 MFA**, shown while their MFA is on; the confirmation names them. Through
-the API it is `POST /auth/users/{id}/reset-mfa`.
+the API it is `POST /auth/users/{id}/reset-mfa`, sent with a signed-in
+admin's session: an API token is refused (`403`), whatever its role.
 
 - The stored secret, readable or not, and every recovery code are cleared.
   The user's password alone signs them in, and they can set MFA up again.
-  Where MFA is required, they are sent to `/mfa-setup` at their next
-  sign-in, as anyone without MFA is.
+  Their old recovery codes never work again. Where MFA is required, the
+  web app sends them to `/mfa-setup` at their next sign-in, as it does
+  anyone without MFA.
 - It doesn't sign them out or revoke their API tokens. If their sessions
   should end, also set a temporary password, which ends them at once (a
   password reset link ends them when it is used).
+- The user is told in their Inbox (the bell), under the Account category:
+  "Your MFA was reset", with the admin's username and the time in UTC.
+  That is the only channel; no email is sent. A user who muted Account
+  gets no notice, and Inbox quiet hours hold back only the live alert.
 - One `mfa_reset` entry in the audit log names the admin and the user by
   id and records whether MFA was on, whether the secret could be read and
   how many unused recovery codes were removed. It never holds a secret, a
   recovery code or the stored value.
-- Only an admin can reset (`403` for anyone else, team leads included),
-  only for someone in their workspace (`404` otherwise). Someone without
-  MFA gets `409` and nothing changes.
-- An admin can't reset their own MFA here (`400`); another admin can. A
-  sole admin with one recovery code left can sign in with it and make
-  someone else an admin to reset theirs. With none left there is no way
-  back in through OpsMender: the bootstrap admin variables act only on an
-  empty database. Keep a second admin account, or your recovery codes.
-  When only the key changed, putting the old key back, or rotating the
-  secrets with it, makes the authenticator work again.
+- Only a signed-in admin can reset (`403` for anyone else, team leads and
+  API tokens included), only for someone in their workspace (`404`
+  otherwise, and for a deleted account). Someone without MFA gets `409`
+  and nothing changes.
+- A reset followed by a temporary password lets an admin sign in as any
+  other user, another admin included. Both steps are in the audit log, the
+  user is told of the reset, and the temporary password stops their own
+  password working.
+- An admin can't reset their own MFA here (`400`); another admin can. An
+  admin who lost their authenticator and has no recovery code left can
+  still get back in:
+  - from a session of theirs that hasn't expired
+    (`OPSMENDER_JWT_EXPIRE_MINUTES`, 7 days by default), or with an admin
+    API token they made: either can make someone else an admin, who signs
+    in and resets theirs;
+  - through OIDC or SAML sign-in, where it is set up for their email: it
+    finds the account by email and doesn't ask for MFA;
+  - when only the key changed, by putting the old key back, or rotating
+    the secrets with it.
+
+  With one recovery code left they can sign in with it and do the same.
+  Without any of these there is no way back in through OpsMender: the
+  bootstrap admin variables act only on an empty database. Keep a second
+  admin account, or your recovery codes.
 
 ---
 

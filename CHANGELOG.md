@@ -181,10 +181,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored secret, readable or not, and every recovery code, so their
   password alone signs them in and they can set MFA up again; where MFA
   is required they are asked to at their next sign-in. It does not sign
-  them out or revoke their API tokens. One `mfa_reset` audit entry names
-  the admin and the user by id and records whether MFA was on, whether
-  the secret could be read and how many unused recovery codes were
-  removed, never a secret or a code. Only an admin can reset, only for
+  them out or revoke their API tokens. They are told in their Inbox, under
+  Account, who reset it and when. One `mfa_reset` audit entry names the
+  admin and the user by id and records whether MFA was on, whether the
+  secret could be read and how many unused recovery codes were removed,
+  never a secret or a code. Only a signed-in admin can reset: an API
+  token of any role is refused (HTTP 403), since a reset and a temporary
+  password together sign anyone in without their second factor. Only for
   someone in their workspace, and not their own MFA (HTTP 400); someone
   without MFA gets HTTP 409 and nothing changes. `GET /auth/users/{id}`
   now says whether MFA is on when an admin asks.
@@ -394,7 +397,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers 409 and asks to start the setup again, and the MFA settings
   panel then offers a new setup instead of the old QR code. Turning MFA
   off and enrolling again takes two unused recovery codes; a user with
-  fewer needs the old key back or a rotation. The server log names
+  fewer needs the old key back, a rotation or an admin's MFA reset
+  (under Added). The server log names
   the user, the cause and the way out (`opsmender doctor`, then
   `opsmender rotate-secrets`), never the secret.
 - A connector's health now follows its real calls, not only its **Test**. A

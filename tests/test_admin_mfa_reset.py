@@ -3,13 +3,16 @@
 For a user who lost their authenticator, or whose MFA secret this server's
 key cannot open, with too few recovery codes to turn MFA off themselves.
 The reset clears the stored secret and every recovery code, so the user
-signs in with their password and can set MFA up again. One Activity entry
-says who reset whom and what was cleared, never a secret or a code.
+signs in with their password and can set MFA up again. It takes an admin
+who signed in, never an API token. One Activity entry says who reset whom
+and what was cleared, never a secret or a code, and the user's Inbox says
+who reset it and when.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -19,7 +22,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from backend.api.auth import hash_password
-from backend.db.models import AuditEntry, Organization, UserMFA
+from backend.db.models import AuditEntry, InAppNotification, Organization, UserMFA
 from backend.db.repos import TeamRepo, UserMFARepo, UserRepo
 from tests.test_api import (
     TEST_ORG_ID,
@@ -34,6 +37,7 @@ auth_headers = pytest.fixture(_auth_headers_fixture.__wrapped__)
 KEY_A = "fake-mfa-reset-key-a"
 KEY_B = "fake-mfa-reset-key-b"
 PASSWORD = "securepass123"
+TOKEN_REFUSED = "An MFA reset needs a signed-in admin, not an API token."
 
 
 @pytest.fixture
@@ -75,6 +79,16 @@ async def _person(
     return resp.json()["id"], await _sign_in(client, username)
 
 
+async def _api_token(
+    client: AsyncClient, headers: dict[str, str], *, role: str
+) -> dict[str, str]:
+    created = await client.post(
+        "/api/v1/api-tokens", headers=headers, json={"name": role, "role": role}
+    )
+    assert created.status_code == 201, created.text
+    return {"Authorization": f"Bearer {created.json()['token']}"}
+
+
 async def _challenge(client: AsyncClient, username: str) -> str:
     login = await client.post(
         "/auth/login", json={"username": username, "password": PASSWORD}
@@ -98,6 +112,19 @@ async def _entries(app) -> list[AuditEntry]:
         return list((await db.execute(select(AuditEntry))).scalars().all())
 
 
+async def _notices(app) -> list[InAppNotification]:
+    async with app.state.session_factory() as db:
+        stmt = select(InAppNotification).where(
+            InAppNotification.event_type == "account.mfa_reset"
+        )
+        return list((await db.execute(stmt)).scalars().all())
+
+
+async def _nothing_recorded(app) -> None:
+    assert not [e for e in await _entries(app) if e.entry_type == "mfa_reset"]
+    assert await _notices(app) == []
+
+
 def _reset(client: AsyncClient, user_id, headers: dict[str, str]):
     return client.post(f"/auth/users/{user_id}/reset-mfa", headers=headers)
 
@@ -106,8 +133,8 @@ async def test_an_unreadable_mfa_is_reset_and_the_password_signs_them_in(
     app, client, auth_headers, monkeypatch
 ):
     admin_id = await _my_id(client, auth_headers)
-    ada_id, ada = await _person(client, "ada")
-    setup, codes = await _enable_mfa(client, ada)
+    ada_id, ada_session = await _person(client, "ada")
+    setup, codes = await _enable_mfa(client, ada_session)
     used = await client.post(
         "/auth/mfa/verify",
         json={"mfa_token": await _challenge(client, "ada"), "recovery_code": codes[0]},
@@ -129,17 +156,35 @@ async def test_an_unreadable_mfa_is_reset_and_the_password_signs_them_in(
     assert [entry.entry_type for entry in added] == ["mfa_reset"]
     entry = added[0]
     assert entry.org_id == TEST_ORG_ID
-    assert entry.tool_parameters == {
-        "actor_id": admin_id,
-        "actor": admin_id,
-        "user_id": ada_id,
-    }
+    assert entry.tool_parameters == {"actor_id": admin_id, "user_id": ada_id}
     assert entry.result == {
         "mfa_enabled": True,
         "secret_readable": False,
         "recovery_codes_removed": 7,
     }
-    recorded = [resp.text, json.dumps(entry.tool_parameters), json.dumps(entry.result)]
+
+    # They are told once, in their Inbox, who reset it and when. Their
+    # session from before still works: the reset does not sign them out.
+    [notice] = await _notices(app)
+    assert str(notice.user_id) == ada_id
+    inbox = await client.get("/notifications", headers=ada_session)
+    assert inbox.status_code == 200, inbox.text
+    [item] = inbox.json()["items"]
+    assert item["event_type"] == "account.mfa_reset"
+    assert item["category"] == "account"
+    assert item["title"] == "Your MFA was reset"
+    assert re.match(
+        r"testadmin reset your multi-factor authentication on "
+        r"\d{4}-\d{2}-\d{2} at \d{2}:\d{2} UTC\. ",
+        item["body"],
+    ), item["body"]
+
+    recorded = [
+        resp.text,
+        json.dumps(entry.tool_parameters),
+        json.dumps(entry.result),
+        inbox.text,
+    ]
     for value in (
         setup["secret"],
         stored.totp_secret_encrypted,
@@ -151,13 +196,13 @@ async def test_an_unreadable_mfa_is_reset_and_the_password_signs_them_in(
         for text in recorded:
             assert value not in text
 
-    # The password alone signs them in, and a challenge from before is void.
+    # The password alone signs them in. An old recovery code finds no MFA
+    # to check, now or after they set MFA up again.
     ada = await _sign_in(client, "ada")
     late = await client.post(
         "/auth/mfa/verify", json={"mfa_token": challenge, "recovery_code": codes[1]}
     )
     assert late.status_code == 401
-    # They set MFA up again, and the old recovery codes stay void.
     new_setup, _ = await _enable_mfa(client, ada)
     old = await client.post(
         "/auth/mfa/verify",
@@ -172,6 +217,7 @@ async def test_an_unreadable_mfa_is_reset_and_the_password_signs_them_in(
         },
     )
     assert fresh.status_code == 200, fresh.text
+    assert len(await _notices(app)) == 1
 
 
 @pytest.mark.parametrize("confirmed", [True, False], ids=["enabled", "setup-pending"])
@@ -192,6 +238,7 @@ async def test_the_entry_says_what_was_cleared(app, client, auth_headers, confir
         "secret_readable": True,
         "recovery_codes_removed": 8 if confirmed else 0,
     }
+    assert len(await _notices(app)) == 1
 
 
 async def test_a_workspace_that_requires_mfa_asks_them_to_set_it_up_again(
@@ -236,28 +283,46 @@ async def test_only_an_administrator_can_reset(app, client, auth_headers):
     after = await _mfa_row(app, ada_id)
     assert after is not None and after.enabled_at is not None
     assert after.recovery_codes == before.recovery_codes
-    assert not [e for e in await _entries(app) if e.entry_type == "mfa_reset"]
+    await _nothing_recorded(app)
+
+
+async def test_an_api_token_cannot_reset_even_an_admins(app, client, auth_headers):
+    """A reset and a temporary password together sign anyone in without
+    their second factor, so a stolen admin token must not do both."""
+    ada_id, ada = await _person(client, "ada")
+    await _enable_mfa(client, ada)
+    token = await _api_token(client, auth_headers, role="admin")
+    before = await _mfa_row(app, ada_id)
+
+    refused = await _reset(client, ada_id, token)
+
+    assert refused.status_code == 403, refused.text
+    assert refused.json() == {"detail": TOKEN_REFUSED}
+    after = await _mfa_row(app, ada_id)
+    assert after is not None and after.enabled_at is not None
+    assert after.recovery_codes == before.recovery_codes
+    await _nothing_recorded(app)
+
+    # The same admin, signed in, can.
+    assert (await _reset(client, ada_id, auth_headers)).status_code == 200
 
 
 async def test_an_administrator_cannot_reset_their_own_mfa(app, client, auth_headers):
     admin_id = await _my_id(client, auth_headers)
     await _enable_mfa(client, auth_headers)
-    created = await client.post(
-        "/api/v1/api-tokens",
-        headers=auth_headers,
-        json={"name": "ops", "role": "admin"},
+    token = await _api_token(client, auth_headers, role="admin")
+
+    own = await _reset(client, admin_id, auth_headers)
+    with_token = await _reset(client, admin_id, token)
+
+    assert own.status_code == 400, own.text
+    assert "your own MFA" in own.json()["detail"]
+    assert (with_token.status_code, with_token.json()) == (
+        403,
+        {"detail": TOKEN_REFUSED},
     )
-    assert created.status_code == 201, created.text
-    token = {"Authorization": f"Bearer {created.json()['token']}"}
-
-    # Neither with their session nor with an API token, which acts as them.
-    for headers in (auth_headers, token):
-        resp = await _reset(client, admin_id, headers)
-        assert resp.status_code == 400, resp.text
-        assert "your own MFA" in resp.json()["detail"]
-
     assert (await _mfa_row(app, admin_id)).enabled_at is not None
-    assert not [e for e in await _entries(app) if e.entry_type == "mfa_reset"]
+    await _nothing_recorded(app)
 
 
 async def test_a_user_of_another_workspace_is_not_found_and_keeps_mfa(
@@ -301,6 +366,23 @@ async def test_a_user_of_another_workspace_is_not_found_and_keeps_mfa(
     row = await _mfa_row(app, other_id)
     assert row is not None and row.enabled_at is not None
     assert row.recovery_codes == ["fake-hash"]
+    await _nothing_recorded(app)
+
+
+async def test_a_deleted_user_is_not_found_and_keeps_mfa(app, client, auth_headers):
+    ada_id, ada = await _person(client, "ada")
+    await _enable_mfa(client, ada)
+    url = f"/auth/users/{ada_id}"
+    off = await client.patch(url, json={"is_active": False}, headers=auth_headers)
+    assert off.status_code == 200, off.text
+    gone = await client.post(f"{url}/soft-delete", headers=auth_headers)
+    assert gone.status_code == 200, gone.text
+
+    resp = await _reset(client, ada_id, auth_headers)
+
+    assert (resp.status_code, resp.json()) == (404, {"detail": "User not found"})
+    assert (await _mfa_row(app, ada_id)).enabled_at is not None
+    await _nothing_recorded(app)
 
 
 async def test_a_user_without_mfa_gets_a_clear_answer_and_nothing_changes(
@@ -318,6 +400,7 @@ async def test_a_user_without_mfa_gets_a_clear_answer_and_nothing_changes(
         "detail": "ada has not set up MFA, so there is nothing to reset."
     }
     assert len(await _entries(app)) == earlier
+    assert await _notices(app) == []
 
 
 async def test_the_session_must_come_in_the_authorization_header(
@@ -341,13 +424,23 @@ async def test_the_session_must_come_in_the_authorization_header(
 
 async def test_people_tells_administrators_whether_mfa_is_on(app, client, auth_headers):
     ada_id, ada = await _person(client, "ada")
+    bea_id, bea = await _person(client, "bea")
     _, operator = await _person(client, "olga")
     await _enable_mfa(client, ada)
+    # Bea started a setup and never confirmed it: her MFA is not on.
+    assert (await client.post("/auth/mfa/setup", headers=bea)).status_code == 200
+    # A token acts with the role it was made with, not its creator's.
+    operator_token = await _api_token(client, auth_headers, role="operator")
     url = f"/auth/users/{ada_id}"
 
     assert (await client.get(url, headers=auth_headers)).json()["mfa_enabled"] is True
+    pending = await client.get(f"/auth/users/{bea_id}", headers=auth_headers)
+    assert pending.json()["mfa_enabled"] is False
     # An Operator reads the person, not whether MFA protects them.
-    assert (await client.get(url, headers=operator)).json()["mfa_enabled"] is False
+    for headers in (operator, operator_token):
+        read = await client.get(url, headers=headers)
+        assert read.status_code == 200, read.text
+        assert read.json()["mfa_enabled"] is False
 
     assert (await _reset(client, ada_id, auth_headers)).status_code == 200
     assert (await client.get(url, headers=auth_headers)).json()["mfa_enabled"] is False

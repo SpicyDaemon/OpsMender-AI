@@ -1008,8 +1008,16 @@ async def reset_user_mfa(
     cleared, so their password signs them in and they can set MFA up again;
     a workspace that requires MFA asks for that at their next sign-in. Their
     sessions and API tokens stay as they are. One Activity entry says who
-    reset whom and what was cleared, never a secret or a code.
+    reset whom and what was cleared, never a secret or a code, and their
+    Inbox says who reset it and when.
     """
+    # With a temporary password, a reset signs anyone in without their
+    # second factor, so it takes an admin who signed in, never an API token.
+    if getattr(admin, "api_token_name", None):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An MFA reset needs a signed-in admin, not an API token.",
+        )
     target = await _workspace_user(db, user_id, org_id)
     # Their own MFA settings need a current factor; this route needs none.
     if target.id == admin.id:
@@ -1047,14 +1055,27 @@ async def reset_user_mfa(
         tier=0,
         entry_type="mfa_reset",
         tool_name="mfa_reset",
-        tool_parameters={
-            "actor_id": str(admin.id),
-            "actor": actor_label(admin),
-            "user_id": str(target.id),
-        },
+        tool_parameters={"actor_id": str(admin.id), "user_id": str(target.id)},
         result=cleared,
     )
     route_wrote_entry(db)
+    # Told like a role change: in their Inbox, unless they muted Account.
+    await emit_notification(
+        db,
+        org_id,
+        target.id,
+        event_type="account.mfa_reset",
+        category=CATEGORY_ACCOUNT,
+        title="Your MFA was reset",
+        body=(
+            f"{admin.username or admin.email} reset your multi-factor "
+            f"authentication on {datetime.now(timezone.utc):%Y-%m-%d at %H:%M} "
+            "UTC. Your password alone signs you in until you set MFA up again "
+            "under Profile & Settings. If you didn't ask for this, tell "
+            "another admin."
+        ),
+        link="/dashboard/settings/profile",
+    )
     await db.commit()
     return target
 

@@ -7,7 +7,10 @@ Before, the file was written in place: its mode came from the umask (0o644
 under the usual 0o022), an existing file kept its mode, and a write that
 failed midway (a full disk) left a truncated file that the next start's
 reconcile read. A symlink is still followed, as before: the file it points
-to is replaced and the link kept.
+to is replaced and the link kept. Where no temporary file can replace the
+file (a file mounted on its own, a writable file in a folder this process
+may not write), that file is written in place, as before, made owner-only
+first, and the log says so.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import errno
 import json
 import os
 import stat
+import tempfile
 
 import pytest
 
@@ -67,6 +71,20 @@ def writes(monkeypatch) -> list:
 
 def _mode(path) -> int:
     return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def _refuse(patched, step: str, code: int) -> None:
+    """Make the writer's ``step`` (an ``os`` function, or ``mkstemp``)
+    fail with ``code``."""
+
+    def fail(*args, **kwargs):
+        raise OSError(code, os.strerror(code))
+
+    patched.setattr(tempfile if step == "mkstemp" else os, step, fail)
+
+
+def _warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
 
 
 @posix_modes
@@ -133,17 +151,132 @@ async def test_a_write_that_fails_midway_leaves_the_file_as_it_was(
     path.write_bytes(OLD.encode())
     _mirror(world, path)
 
-    def fail(*args):
-        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-
     with monkeypatch.context() as patched, caplog.at_level("WARNING"):
-        patched.setattr(os, step, fail)
+        _refuse(patched, step, errno.ENOSPC)
         await _create(world, "fine", transport="http", url=URL)
 
     assert path.read_bytes() == OLD.encode()
     assert os.listdir(path.parent) == ["mcp.json"]
-    (message,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    (message,) = _warnings(caplog)
     assert message.startswith(f"mcp_json: export failed ({path}): [Errno 28]")
+
+
+# ---------------------------------------------------------------------------
+# Where no temporary file can replace the file: a file mounted on its own
+# into a container (the rename fails with EBUSY), a writable file in a folder
+# this process may not write. That file is written in place, as before, made
+# owner-only first, and the log says so. Never for any other error, and
+# never a file that does not exist yet.
+# ---------------------------------------------------------------------------
+
+
+def _existing(tmp_path):
+    path = tmp_path / "mirror" / "mcp.json"
+    path.parent.mkdir()
+    path.write_bytes(OLD.encode())
+    path.chmod(0o644)
+    return path
+
+
+def _ids(cases) -> list[str]:
+    return [f"{step}-{errno.errorcode[code]}" for step, code in cases]
+
+
+IN_PLACE = [
+    ("replace", errno.EBUSY),
+    ("replace", errno.EXDEV),
+    ("replace", errno.EACCES),
+    ("replace", errno.EPERM),
+    ("mkstemp", errno.EACCES),
+    ("mkstemp", errno.EPERM),
+]
+NEVER_IN_PLACE = [
+    ("mkstemp", errno.EROFS),
+    ("mkstemp", errno.ENOSPC),
+    ("fsync", errno.EACCES),
+    ("replace", errno.EIO),
+    ("replace", errno.EROFS),
+]
+
+
+@posix_modes
+@pytest.mark.parametrize(("step", "code"), IN_PLACE, ids=_ids(IN_PLACE))
+async def test_a_file_no_temporary_file_can_replace_is_written_in_place(
+    world, tmp_path, monkeypatch, caplog, step, code
+):
+    path = _existing(tmp_path)
+    _mirror(world, path)
+    with monkeypatch.context() as patched, caplog.at_level("WARNING"):
+        _refuse(patched, step, code)
+        await _create(world, "fine", transport="http", url=URL)
+
+    assert sorted(json.loads(path.read_text(encoding="utf-8"))["mcpServers"]) == [
+        "fine"
+    ]
+    assert _mode(path) == 0o600
+    assert os.listdir(path.parent) == ["mcp.json"]
+    assert _warnings(caplog) == [
+        f"mcp_json: {path} was written in place, not atomically: "
+        f"[Errno {code}] {os.strerror(code)}"
+    ]
+
+
+@posix_modes
+async def test_a_mode_that_cannot_be_set_in_place_is_logged_and_the_file_written(
+    world, tmp_path, monkeypatch, caplog
+):
+    path = _existing(tmp_path)
+    _mirror(world, path)
+    with monkeypatch.context() as patched, caplog.at_level("WARNING"):
+        _refuse(patched, "replace", errno.EBUSY)
+        _refuse(patched, "fchmod", errno.EPERM)
+        await _create(world, "fine", transport="http", url=URL)
+
+    assert sorted(json.loads(path.read_text(encoding="utf-8"))["mcpServers"]) == [
+        "fine"
+    ]
+    assert _mode(path) == 0o644
+    assert _warnings(caplog) == [
+        f"mcp_json: {path} could not be made readable by its owner only: "
+        f"[Errno {errno.EPERM}] {os.strerror(errno.EPERM)}",
+        f"mcp_json: {path} was written in place, not atomically: "
+        f"[Errno {errno.EBUSY}] {os.strerror(errno.EBUSY)}",
+    ]
+
+
+@pytest.mark.parametrize(("step", "code"), NEVER_IN_PLACE, ids=_ids(NEVER_IN_PLACE))
+async def test_any_other_error_leaves_the_file_as_it_was(
+    world, tmp_path, monkeypatch, caplog, step, code
+):
+    path = _existing(tmp_path)
+    _mirror(world, path)
+    with monkeypatch.context() as patched, caplog.at_level("WARNING"):
+        _refuse(patched, step, code)
+        await _create(world, "fine", transport="http", url=URL)
+
+    assert path.read_bytes() == OLD.encode()
+    assert os.listdir(path.parent) == ["mcp.json"]
+    assert _warnings(caplog) == [
+        f"mcp_json: export failed ({path}): [Errno {code}] {os.strerror(code)}"
+    ]
+
+
+@pytest.mark.parametrize("step", ["mkstemp", "replace"])
+async def test_a_file_that_does_not_exist_is_never_written_in_place(
+    world, tmp_path, monkeypatch, caplog, step
+):
+    path = tmp_path / "mirror" / "mcp.json"
+    path.parent.mkdir()
+    _mirror(world, path)
+    with monkeypatch.context() as patched, caplog.at_level("WARNING"):
+        _refuse(patched, step, errno.EACCES)
+        await _create(world, "fine", transport="http", url=URL)
+
+    assert os.listdir(path.parent) == []
+    assert _warnings(caplog) == [
+        f"mcp_json: export failed ({path}): "
+        f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}"
+    ]
 
 
 @posix_modes

@@ -52,6 +52,7 @@ Conflict semantics:
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -230,6 +231,14 @@ def _write_entries(path: Path, entries: dict[str, Any]) -> None:
     _write_owner_only(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
+# The errors that say a temporary file cannot be created beside an existing
+# file (a folder this process may not write) or renamed over it (also EBUSY,
+# a file mounted on its own, and EXDEV): that file is then written in place.
+# Any other error (a full disk, a read-only file system) is raised.
+_NOT_CREATED = {errno.EACCES, errno.EPERM}
+_NOT_RENAMED_OVER = _NOT_CREATED | {errno.EBUSY, errno.EXDEV}
+
+
 def _write_owner_only(path: Path, text: str) -> None:
     """Replace ``path`` with ``text`` (M1-245). The file holds environment
     values in plain text, so the text goes to a temporary file beside it,
@@ -239,21 +248,71 @@ def _write_owner_only(path: Path, text: str) -> None:
     one, and a crash before the rename leaves the earlier file too. A
     symlink is followed, as an in-place write did: the file it points to
     is replaced and the link kept. Without POSIX modes the file gets the
-    mode the platform gives."""
+    mode the platform gives.
+
+    When the temporary file cannot be created or renamed over an existing
+    file for one of the reasons above (a file mounted on its own into a
+    container, a writable file in a folder this process may not write),
+    that file is written in place instead (``_write_in_place``)."""
     target = Path(os.path.realpath(path))
-    fd, temporary = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
-    )
+    try:
+        fd, temporary = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+        )
+    except OSError as exc:
+        if exc.errno not in _NOT_CREATED or not target.is_file():
+            raise
+        _write_in_place(path, target, text, exc)
+        return
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             file.write(text)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, target)
+        try:
+            os.replace(temporary, target)
+            return
+        except OSError as exc:
+            if exc.errno not in _NOT_RENAMED_OVER or not target.is_file():
+                raise
+            refused = exc
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(temporary)
+        _remove(temporary)
         raise
+    _remove(temporary)
+    _write_in_place(path, target, text, refused)
+
+
+def _write_in_place(path: Path, target: Path, text: str, reason: OSError) -> None:
+    """Write the existing ``target`` itself, made readable by its owner only
+    first where the platform can (a failure to is logged, not raised), and
+    log that it was written in place, with ``reason``. Not atomic: a write
+    that fails midway leaves it truncated, as an in-place write did."""
+    # O_BINARY (Windows only): newlines are translated once, by the text
+    # layer, as in the temporary file mkstemp opens.
+    fd = os.open(target, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as exc:
+                logger.warning(
+                    "mcp_json: %s could not be made readable by its owner only: %s",
+                    path,
+                    exc,
+                )
+        os.ftruncate(fd, 0)
+        file.write(text)
+        file.flush()
+        os.fsync(fd)
+    logger.warning(
+        "mcp_json: %s was written in place, not atomically: %s", path, reason
+    )
+
+
+def _remove(name: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(name)
 
 
 # ---------------------------------------------------------------------------

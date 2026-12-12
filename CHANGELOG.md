@@ -1313,11 +1313,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   temporary one; a crash before the rename leaves the earlier file too,
   and may leave the temporary one beside it, also readable by its owner
   only. A symlink is still followed: the file it points to is replaced
-  and the link kept. The write now needs permission to create a file in
-  the file's directory, the new file belongs to the account that writes
-  it, and a file mounted on its own into a container cannot be replaced,
-  so the write fails there and is logged. What is written, and when, is
-  unchanged.
+  and the link kept. Where no temporary file can replace the file,
+  because it is mounted on its own (a container's single-file mount, a
+  Kubernetes `subPath`) or its folder refuses a new file while the file
+  itself is writable, the file is written in place as before, made
+  readable by its owner only first where the system allows (a failure to
+  is logged), and the log says it was written in place, not atomically;
+  there a write that fails midway still truncates it. A file that does
+  not exist yet is never written in place, and no other error (a full
+  disk, a read-only file system) leads to it. A replaced file belongs to
+  the account that writes it. What is written, and when, is unchanged.
 - The test suite now fails any test that writes a value encrypted with
   the secret key, through an SQLAlchemy insert or update, where
   `opsmender rotate-secrets` and the doctor do not read it: a column or a

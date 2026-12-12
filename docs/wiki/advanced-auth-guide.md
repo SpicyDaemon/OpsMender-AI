@@ -280,7 +280,9 @@ secret, in the columns `mcp_servers.token_encrypted` and `env_vars_encrypted`
   of the file, after a save or by `opsmender mcp export`, goes to a
   temporary file beside it that only its owner can read and then replaces
   it, so the file is readable by its owner only, also when it was not
-  before, and a write that fails leaves it as it was.
+  before, and a write that fails leaves it as it was; a file mounted on
+  its own, or in a folder that refuses a new file, is written in place
+  instead, not atomically, and the log says so.
 - Stop every process of the earlier release, every role of a distributed
   deployment, before the new release's server or `api` role starts. Once it
   has started, a process of the earlier release still running finds no token

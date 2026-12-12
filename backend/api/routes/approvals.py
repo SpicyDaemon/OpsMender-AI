@@ -18,7 +18,7 @@ from backend.api.schemas import (
     WSMessage,
 )
 from backend.api.routes.ws import publish
-from backend.approvals.decisions import can_decide, decide
+from backend.approvals.decisions import can_decide, decide, expired_message
 from backend.db.models import ApprovalRequest, Session as SessionModel, User
 from backend.db.repos import ApprovalRequestRepo
 from backend.paging.reassign import APPROVAL_FORBIDDEN
@@ -130,7 +130,7 @@ async def _resolve_request(
             await publish(result.request.session_id, _to_ws_message(result.request))
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Approval request expired before it could be resolved",
+            detail=expired_message(result.ended),
         )
     if result.outcome == "failed" or result.request is None:
         raise HTTPException(

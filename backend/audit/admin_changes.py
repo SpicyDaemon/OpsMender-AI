@@ -113,6 +113,14 @@ def set_audit_actor(
     }
 
 
+def route_wrote_entry(db: AsyncSession) -> None:
+    """The route added its own Activity entry for this request's change, so
+    the generic entry for rows no model hook covers is not added as well."""
+    context = db.sync_session.info.get("admin_audit")
+    if context:
+        context["pending"] += 1
+
+
 _CONFIG_PREFIXES = (
     "/admin/",
     "/api/v1/api-tokens",

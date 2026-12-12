@@ -101,6 +101,7 @@ USER_ROUTES = [
     ("POST", "/auth/users/{user}/soft-delete", None),
     ("POST", "/auth/users/{user}/reset-password", None),
     ("POST", "/auth/users/{user}/set-temporary-password", None),
+    ("POST", "/auth/users/{user}/reset-mfa", None),
 ]
 
 

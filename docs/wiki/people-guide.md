@@ -15,7 +15,7 @@ The short version:
 
 This page is for admins managing human access to OpsMender.
 
-- **Admins** can invite users, change roles, deactivate users, mint password-reset links, and soft-delete users.
+- **Admins** can invite users, change roles, deactivate users, mint password-reset links, reset a user's MFA, and soft-delete users.
 - **Operators** and **viewers** can use the product, but they do not manage other users from the People surface.
 
 If you are wiring identity providers, also read the [Administrator Guide](admin-guide.md). If you are configuring paging destinations for an existing user, see [Notification Preferences](notification-preferences.md).
@@ -160,6 +160,8 @@ Important boundaries:
 - Reset links are for **local** credentials.
 - OIDC and SAML users normally reset their password in the external identity provider, not in OpsMender.
 - The People page still lets you inspect those users and their role/status, but their credential lifecycle is owned by the IdP.
+
+While a user's MFA is on, the same page offers **Reset MFA**, for someone who lost their authenticator or whose MFA secret can no longer be read. It asks first, then clears their MFA and recovery codes, so their password alone signs them in until they set MFA up again. It doesn't sign them out. See [Resetting a user's MFA](auth-guide.md#resetting-a-users-mfa).
 
 ---
 

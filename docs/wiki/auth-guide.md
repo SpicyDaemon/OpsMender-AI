@@ -122,6 +122,38 @@ Admins can enable **Require MFA for this organization** in the same security
 panel. Local users without MFA are sent to `/mfa-setup` after password login.
 OIDC and SAML users continue to follow their identity provider's MFA policy.
 
+### Resetting a user's MFA
+
+Turning MFA off needs a current factor. Someone who lost their
+authenticator, or whose MFA secret the server's key can no longer read
+([troubleshooting](troubleshooting.md#8-stored-secrets-cannot-be-read-after-a-key-change)),
+and has fewer than two unused recovery codes can't do it themselves. An
+admin opens their page under **People** (**Manage**) and clicks **Reset
+MFA**, shown while their MFA is on; the confirmation names them. Through
+the API it is `POST /auth/users/{id}/reset-mfa`.
+
+- The stored secret, readable or not, and every recovery code are cleared.
+  The user's password alone signs them in, and they can set MFA up again.
+  Where MFA is required, they are sent to `/mfa-setup` at their next
+  sign-in, as anyone without MFA is.
+- It doesn't sign them out or revoke their API tokens. If their sessions
+  should end, also set a temporary password, which ends them at once (a
+  password reset link ends them when it is used).
+- One `mfa_reset` entry in the audit log names the admin and the user by
+  id and records whether MFA was on, whether the secret could be read and
+  how many unused recovery codes were removed. It never holds a secret, a
+  recovery code or the stored value.
+- Only an admin can reset (`403` for anyone else, team leads included),
+  only for someone in their workspace (`404` otherwise). Someone without
+  MFA gets `409` and nothing changes.
+- An admin can't reset their own MFA here (`400`); another admin can. A
+  sole admin with one recovery code left can sign in with it and make
+  someone else an admin to reset theirs. With none left there is no way
+  back in through OpsMender: the bootstrap admin variables act only on an
+  empty database. Keep a second admin account, or your recovery codes.
+  When only the key changed, putting the old key back, or rotating the
+  secrets with it, makes the authenticator work again.
+
 ---
 
 ## Inviting users

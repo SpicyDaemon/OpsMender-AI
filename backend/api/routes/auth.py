@@ -41,8 +41,10 @@ from backend.api.auth import (
 )
 from backend.api.deps import get_db
 from backend.api.routes.api_tokens import _audit_token_change
+from backend.audit.admin_changes import route_wrote_entry
 from backend.auth.avatar import process_avatar, to_data_url
-from backend.auth.secrets import StoredSecretUnreadable
+from backend.auth.roles import request_role
+from backend.auth.secrets import StoredSecretUnreadable, decrypt_secret
 from backend.auth.signin_throttle import sign_in_attempt
 from backend.api.schemas import (
     LoginRequest,
@@ -68,6 +70,7 @@ from backend.config_loader import AppConfig, is_development_environment
 from backend.db.models import OrgSAMLConfig, OrgSSOConfig, User
 from backend.db.repos import (
     ApiTokenRepo,
+    AuditEntryRepo,
     OrganizationDomainRepo,
     OrganizationRepo,
     OrgSAMLConfigRepo,
@@ -687,15 +690,22 @@ def _resolve_public_base_url(request: Request) -> str:
 @router.get(
     "/users/{user_id}",
     response_model=UserResponse,
-    dependencies=[Depends(require_role("admin", "operator"))],
     summary="Get a single user (admin/operator only)",
 )
 async def get_user(
     user_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     org_id: uuid.UUID = Depends(get_current_org),
+    reader: User = Depends(require_role("admin", "operator")),
 ):
-    return await _workspace_user(db, user_id, org_id, include_deleted=True)
+    target = await _workspace_user(db, user_id, org_id, include_deleted=True)
+    if request_role(reader) != "admin":
+        return target
+    # An admin sees whether MFA is on, where People offers to reset it.
+    mfa = await UserMFARepo.get(db, target.id)
+    return UserResponse.model_validate(target).model_copy(
+        update={"mfa_enabled": bool(mfa and mfa.enabled_at)}
+    )
 
 
 @router.patch(
@@ -978,6 +988,75 @@ async def set_temporary_password(
     return TemporaryPasswordResponse(
         user_id=user_id, temporary_password=temp, must_change_password=True
     )
+
+
+@router.post(
+    "/users/{user_id}/reset-mfa",
+    response_model=UserResponse,
+    summary="Clear a user's MFA so their password signs them in (admin only)",
+)
+async def reset_user_mfa(
+    user_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    org_id: uuid.UUID = Depends(get_current_org),
+    admin: User = Depends(require_role("admin")),
+):
+    """For someone who lost their authenticator, or whose MFA secret this
+    server's key cannot open, with too few recovery codes to turn MFA off.
+
+    Their stored secret, readable or not, and every recovery code are
+    cleared, so their password signs them in and they can set MFA up again;
+    a workspace that requires MFA asks for that at their next sign-in. Their
+    sessions and API tokens stay as they are. One Activity entry says who
+    reset whom and what was cleared, never a secret or a code.
+    """
+    target = await _workspace_user(db, user_id, org_id)
+    # Their own MFA settings need a current factor; this route needs none.
+    if target.id == admin.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "You can't reset your own MFA. Change it under Profile & "
+                "Settings, or ask another admin."
+            ),
+        )
+    row = await UserMFARepo.get(db, target.id)
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"{target.username or target.email} has not set up MFA, "
+                "so there is nothing to reset."
+            ),
+        )
+    try:
+        decrypt_secret(row.totp_secret_encrypted)
+        readable = True
+    except ValueError:
+        readable = False
+    cleared = {
+        "mfa_enabled": row.enabled_at is not None,
+        "secret_readable": readable,
+        "recovery_codes_removed": len(row.recovery_codes or []),
+    }
+    await UserMFARepo.delete(db, row)
+    await AuditEntryRepo.create(
+        db,
+        org_id,
+        session_id=None,
+        tier=0,
+        entry_type="mfa_reset",
+        tool_name="mfa_reset",
+        tool_parameters={
+            "actor_id": str(admin.id),
+            "actor": actor_label(admin),
+            "user_id": str(target.id),
+        },
+        result=cleared,
+    )
+    route_wrote_entry(db)
+    await db.commit()
+    return target
 
 
 @router.post(

@@ -22,6 +22,7 @@ const apiMocks = vi.hoisted(() => ({
   getRosterImpact: vi.fn(),
   getUserDeletePreconditions: vi.fn(),
   mintPasswordReset: vi.fn(),
+  resetUserMfa: vi.fn(),
   setTemporaryPassword: vi.fn(),
   softDeleteUser: vi.fn(),
   updateUser: vi.fn(),
@@ -31,20 +32,22 @@ vi.mock("@/lib/api", () => apiMocks);
 
 import PersonDetailPage from "@/app/dashboard/people/detail/page";
 
+const ADA = {
+  id: "u-1",
+  username: "ada",
+  email: "ada@example.com",
+  auth_source: "local",
+  role: "operator",
+  is_active: true,
+  first_name: "Ada",
+  last_name: "Lovelace",
+  primary_org_id: "org-1",
+  created_at: "2026-01-01T00:00:00Z",
+  deleted_at: null,
+};
+
 beforeEach(() => {
-  apiMocks.getUser.mockResolvedValue({
-    id: "u-1",
-    username: "ada",
-    email: "ada@example.com",
-    auth_source: "local",
-    role: "operator",
-    is_active: true,
-    first_name: "Ada",
-    last_name: "Lovelace",
-    primary_org_id: "org-1",
-    created_at: "2026-01-01T00:00:00Z",
-    deleted_at: null,
-  });
+  apiMocks.getUser.mockResolvedValue(ADA);
 });
 
 const IMPACT = {
@@ -110,6 +113,48 @@ describe("People detail confirmations (M1-37)", () => {
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(apiMocks.updateUser).not.toHaveBeenCalled();
     confirmSpy.mockRestore();
+  });
+});
+
+describe("People detail MFA reset (M1-209)", () => {
+  beforeEach(() => {
+    apiMocks.resetUserMfa.mockReset();
+  });
+
+  it("asks first, naming the person, and resets only on yes", async () => {
+    apiMocks.getUser.mockResolvedValue({ ...ADA, mfa_enabled: true });
+    apiMocks.resetUserMfa.mockResolvedValue({ ...ADA, mfa_enabled: false });
+    const confirmSpy = vi
+      .spyOn(window, "confirm")
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    render(<PersonDetailPage />);
+
+    const reset = await screen.findByRole("button", { name: "Reset MFA" });
+    fireEvent.click(reset);
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+    expect(String(confirmSpy.mock.calls[0][0])).toMatch(/^Reset MFA for ada\? /);
+    expect(apiMocks.resetUserMfa).not.toHaveBeenCalled();
+
+    fireEvent.click(reset);
+    await waitFor(() => expect(apiMocks.resetUserMfa).toHaveBeenCalledWith("u-1"));
+    expect(apiMocks.resetUserMfa).toHaveBeenCalledTimes(1);
+    confirmSpy.mockRestore();
+  });
+
+  it("is not offered when MFA is off", async () => {
+    render(<PersonDetailPage />);
+
+    await screen.findByRole("heading", { name: "Ada Lovelace" });
+    expect(screen.queryByRole("button", { name: "Reset MFA" })).toBeNull();
+  });
+
+  it("is not offered on your own page", async () => {
+    apiMocks.getUser.mockResolvedValue({ ...ADA, id: "u-admin", mfa_enabled: true });
+    render(<PersonDetailPage />);
+
+    await screen.findByRole("heading", { name: "Ada Lovelace" });
+    expect(screen.queryByRole("button", { name: "Reset MFA" })).toBeNull();
   });
 });
 

@@ -113,6 +113,10 @@ async def test_the_counts_are_the_same_whatever_the_status_and_severity_filters(
         ("severity=low&limit=1", 0),
         # An all-unknown status lists nothing; the counts stay.
         ("status=closed&limit=1", 0),
+        # An unknown severity is dropped, so it filters nothing.
+        ("severity=unknown&limit=1", 235),
+        # Near the end of the list: the total is not the rows left.
+        ("limit=2&offset=233", 235),
     ):
         data = await _list(client, auth_headers, query)
 
@@ -241,3 +245,91 @@ async def test_the_counts_are_one_grouped_count_with_the_lists_own_filter(
         return text.split(" WHERE ", 1)[1].split(" GROUP BY ")[0].split(" ORDER BY ")[0]
 
     assert where(counts) == where(rows)
+
+
+async def test_no_incidents_count_as_empty(client, app, auth_headers):
+    data = await _list(client, auth_headers)
+
+    assert data == {"items": [], "total": 0, "status_severity_counts": {}}
+
+
+async def test_the_counts_follow_the_date_filters(client, app, auth_headers):
+    now = datetime.now(timezone.utc)
+    await _incidents(
+        app,
+        [("resolved", "critical")] * 2 + [("open", "low")],
+        updated_at=now - timedelta(days=3),
+    )
+    await _incidents(app, [("open", "critical")] * 4 + [("resolved", "high")])
+    cut = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    before = await _list(client, auth_headers, f"updated_to={cut}&status=open")
+    after = await _list(client, auth_headers, f"updated_from={cut}&status=open")
+
+    assert before["total"] == 1
+    assert before["status_severity_counts"] == {
+        "resolved": {"critical": 2},
+        "open": {"low": 1},
+    }
+    assert after["total"] == 4
+    assert after["status_severity_counts"] == {
+        "open": {"critical": 4},
+        "resolved": {"high": 1},
+    }
+
+
+async def test_the_counts_follow_the_search_and_source_filters(
+    client, app, auth_headers
+):
+    await _incidents(app, [("open", "critical")] * 2 + [("resolved", "low")])
+    await _incidents(
+        app,
+        [("open", "high")] * 3 + [("in_progress", "critical")],
+        title="Queue stalled",
+        external_source="monitoring",
+        external_id="backlog-17",
+    )
+    ingested = {"open": {"high": 3}, "in_progress": {"critical": 1}}
+
+    # The search finds them by their external id alone.
+    for query in ("q=backlog", "source=ingested"):
+        data = await _list(client, auth_headers, f"{query}&severity=high")
+
+        assert data["total"] == 3, query
+        assert data["status_severity_counts"] == ingested, query
+
+
+async def _statements_of_a_list(client, app, headers):
+    """The SQL statements one ``GET /incidents?limit=200`` runs."""
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = app.state.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        await _list(client, headers, "limit=200")
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    return statements
+
+
+async def test_the_counts_cost_one_statement_however_many_incidents(
+    client, app, auth_headers
+):
+    await _incidents(app, [("open", "critical")])
+    few = await _statements_of_a_list(client, app, auth_headers)
+    await _incidents(
+        app,
+        [("open", "critical")] * 3
+        + [("in_progress", "critical")] * 2
+        + [("resolved", "critical"), ("open", None), ("merged", "critical")]
+        + [("open", "high")] * 2
+        + [("resolved", "low")] * 2,
+    )
+    many = await _statements_of_a_list(client, app, auth_headers)
+
+    grouped = [s for s in many if "GROUP BY" in s.upper() and "incidents" in s]
+    assert len(grouped) == 1, many
+    assert len(many) == len(few)

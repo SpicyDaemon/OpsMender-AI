@@ -210,13 +210,13 @@ function isCriticalOpen(inc: IncidentResponse): boolean {
 // How many incidents the list's counts hold in these statuses, of one
 // severity when one is given.
 function countIncidents(
-  counts: IncidentListResponse["status_severity_counts"],
+  counts: NonNullable<IncidentListResponse["status_severity_counts"]>,
   statuses: string[],
   severity?: string,
 ): number {
   let total = 0;
   for (const status of statuses) {
-    for (const [level, count] of Object.entries(counts?.[status] ?? {})) {
+    for (const [level, count] of Object.entries(counts[status] ?? {})) {
       if (severity === undefined || level === severity) total += count ?? 0;
     }
   }
@@ -312,8 +312,15 @@ export default function DashboardIndex() {
           total: 0,
         })),
       ]);
+      // An answer without the counts, from a server of the earlier release
+      // during a rolling update, is counted among its 200 rows, as before.
       const statusSeverity = incRes.status_severity_counts;
-      const criticalOpenCount = countIncidents(statusSeverity, OPEN_STATUSES, "critical");
+      const openCount = statusSeverity
+        ? countIncidents(statusSeverity, OPEN_STATUSES)
+        : incRes.items.filter((inc) => OPEN_STATUSES.includes(inc.status)).length;
+      const criticalOpenCount = statusSeverity
+        ? countIncidents(statusSeverity, OPEN_STATUSES, "critical")
+        : incRes.items.filter(isCriticalOpen).length;
       // "Critical, open" lists the four most recently updated. The 200 rows
       // hold them unless later updates of other incidents pushed them out;
       // then one small request asks for them. If it fails, the card keeps
@@ -333,7 +340,7 @@ export default function DashboardIndex() {
       setCriticalOpen(criticalOpenRows);
       setCounts({
         criticalOpen: criticalOpenCount,
-        openIncidents: countIncidents(statusSeverity, OPEN_STATUSES),
+        openIncidents: openCount,
         activeSessions: activeRes.total + awaitingRes.total,
       });
       setApprovals(apprRes.items);

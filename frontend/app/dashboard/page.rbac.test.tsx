@@ -296,6 +296,20 @@ describe("Dashboard role-aware loading", () => {
     expect(toastSpies.error).not.toHaveBeenCalled();
   });
 
+  it("counts the 200 rows when the answer has no counts", async () => {
+    // A page of this release reaching a server of the earlier one during a
+    // rolling update: no status_severity_counts in the answer.
+    apiMocks.listIncidents.mockResolvedValue({ items: NEWEST, total: 260 });
+
+    render(<DashboardIndex />);
+
+    await waitFor(() => expect(cardText("Critical, open")).toBe("Critical, open1"));
+    expect(screen.getByText("Incident n1")).toBeTruthy();
+    expect(screen.queryByText("Nothing critical is open.")).toBeNull();
+    expect(statText("Open incidents")).toBe("Open incidents2");
+    expect(apiMocks.listIncidents).toHaveBeenCalledOnce();
+  });
+
   it("keeps the last counts and names the error when a refresh fails", async () => {
     apiMocks.listIncidents.mockImplementation(async (params) =>
       params?.status

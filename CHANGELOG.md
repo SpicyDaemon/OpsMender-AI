@@ -1249,6 +1249,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one the policy refuses keeps the policy's own reason. The plan prompt for
   such a session now says that an action it lists anyway is recorded and
   nothing runs.
+- Starting an app process no longer stops the AI sessions another live
+  process is running. Each start of a single-process (monolith) app
+  stopped every active session in the database, also those of the other
+  app instances on it, which several instances, autoscaling and rolling
+  updates run (Cloud Run, Azure Container Apps, Helm, ECS). Each app
+  process now records itself in a new table, `app_processes`, and writes
+  its heartbeat there every 15 seconds with the database's clock; a
+  session carries the id of the process that runs it (`runner_id`),
+  written as it starts there, leaves the queue there, is forced, taken
+  over or overridden there, and by a Tier 1 `opsmender run`. A session
+  running or waiting for an approval is released (stopped with the
+  restart summary, its pending requests expired, a timeline note) only
+  once its process is gone: at once when the process shut down in order
+  and deleted its row, at the next start or the next queue sweep of any
+  process (every 30 seconds by default); after a crash, by the sweep of a
+  process whose own heartbeat has come on time for 90 seconds, once the
+  crashed process's heartbeat is 90 seconds old, so about two minutes
+  later instead of at the next start. A database outage does not make
+  live processes stop each other's sessions. A waiting session is now
+  released too: its run died with its process and nothing resumes it, so
+  an answer used to make it active with nothing running, holding its
+  model slot. Sessions that record no process (written by an earlier
+  release or by `scripts/seed_demo.py`) are treated at a start as before,
+  an active one stopped and a waiting one left, and never by the sweep.
+  Releases that run at once stop each session once. The log lines
+  `session.startup_release` and `session.gone_process_release` count the
+  active and the waiting sessions released. Migration `09b7b422d190` adds
+  the table and the column. Distributed deployments are unchanged.
+
+  Breaking: after a restart, a session that was waiting for an approval
+  is stopped, so an Override of it is refused (409 "Session is not
+  running (status=stopped)") and an answer to its request is refused as
+  already expired; start a new session instead. After a crash the crashed
+  process's sessions still show as running or waiting for about two
+  minutes.
 - Answering or expiring an approval no longer rewrites a session that was
   stopped, cancelled or has finished. An answer on the Approvals page, in
   chat or with `opsmender approvals approve|reject` set the session back

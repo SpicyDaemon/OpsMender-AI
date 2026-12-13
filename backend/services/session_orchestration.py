@@ -8,12 +8,12 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import and_, delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.approvals.service import set_waiting_session_status
 from backend.bots.notifier import schedule_session_chat_event
-from backend.db.models import Incident, ModelConfig, Session
+from backend.db.models import AppProcess, Incident, ModelConfig, Session
 from backend.db.repos import (
     ApprovalRequestRepo,
     AuditEntryRepo,
@@ -34,11 +34,33 @@ from backend.notifications import (
     emit_to_users,
     org_user_ids_with_roles,
 )
+from backend.services.app_processes import (
+    FORGET_SECONDS,
+    RUNNING_STATUSES,
+    ProcessHeartbeat,
+    runner,
+    runner_id,
+)
 from backend.services.incident_timeline import record_lifecycle_comment
 
 log = logging.getLogger(__name__)
 
 INTERRUPTED_SUMMARY = "Stopped: the app restarted while this session was running."
+
+# The incident timeline note for each status a released session was in.
+INTERRUPTED_NOTES = {
+    "active": (
+        "The app restarted while an AI session was working on this "
+        "incident, so the session was stopped. Nothing it was doing "
+        "was retried."
+    ),
+    "awaiting_approval": (
+        "The app restarted while an AI session on this incident was "
+        "waiting for an approval, so the session was stopped and its "
+        "approval request can no longer be answered. The action it asked "
+        "for was not run."
+    ),
+}
 
 
 def _utcnow() -> datetime:
@@ -169,6 +191,7 @@ async def admit_session(
                 "session exceeds its configured limit."
             )
             existing.status = "active"
+            existing.runner_id = runner_id()
             existing.model_config_id = model.id
             existing.model_provider = model.provider
             existing.model_id = model.model_id
@@ -209,6 +232,10 @@ async def admit_session(
                 start_required=True,
                 started_from_queue=True,
             )
+        start_required = takeover_existing and existing.status != "queued"
+        if start_required:
+            # The caller runs the session again here (M1-270).
+            existing.runner_id = runner_id()
         return SessionAdmission(
             session=existing,
             queued=existing.status == "queued",
@@ -220,7 +247,7 @@ async def admit_session(
                 else "This incident already has an AI session waiting for capacity."
             ),
             takeover=takeover_existing,
-            start_required=takeover_existing and existing.status != "queued",
+            start_required=start_required,
         )
 
     model: ModelConfig | None = None
@@ -321,6 +348,7 @@ async def admit_session(
         force_started_by=actor_user_id if warning else None,
         force_start_occupancy=force_occupancy,
         force_start_cap=force_cap,
+        runner_id=runner_id(),
     )
     if warning is not None:
         await AuditEntryRepo.create(
@@ -457,6 +485,7 @@ async def drain_session_queue(app, *, org_id: uuid.UUID | None = None) -> int:
                 model_provider=model.provider,
                 model_id=model.model_id,
                 started_at=now,
+                runner_id=runner_id(),
             )
             if not admitted:
                 continue
@@ -578,54 +607,141 @@ async def sweep_approval_holds(app) -> int:
     return warned
 
 
-async def release_interrupted_sessions(factory) -> int:
-    """Stop the sessions a stopped process left ``active``.
+async def release_interrupted_sessions(
+    factory, *, own_id: uuid.UUID | None = None
+) -> int:
+    """At a monolith's start, before any scheduler runs, stop the sessions
+    no live process runs (EC-D05, M1-239, M1-270).
 
-    Monolith startup only, before any scheduler runs. A monolith runs every
-    AI session in its one process, so at startup no ``active`` session is
-    still running: each one is an orphan that keeps a slot against its
-    model's concurrency cap. It is stopped with ``ended_at`` and a summary,
-    its pending approvals expire, and its incident gets a timeline note.
-    Nothing it was doing is retried. Queued and approval-held sessions stay
-    as they are; the queue drain and the approval hold sweep handle them.
-    Returns how many sessions were stopped.
+    A run lives in the process that runs it and nothing resumes it once that
+    process is gone, also a run that waited for an approval: answered, its
+    session would be active with nothing running. Such a session keeps a
+    slot against its model's concurrency cap. Released here: a session
+    ``active`` or ``awaiting_approval`` whose process deleted its row when
+    it shut down in order, and, as before processes were recorded, an
+    ``active`` one that has none recorded. A session whose process still
+    has a row is left, even a stale one: only the periodic check judges
+    staleness (``release_sessions_of_gone_processes``). Returns how many
+    sessions were stopped.
     """
-    now = _utcnow()
+    return await _release(factory, own_id=own_id, stale_seconds=None, startup=True)
+
+
+async def release_sessions_of_gone_processes(
+    factory, heartbeat: ProcessHeartbeat
+) -> int:
+    """The periodic check, with the queue drain in every monolith process:
+    stop the sessions of a process that deleted its row, and, once this
+    process's own writes have come on time for the stale period, of one
+    whose row was not written for that long; such rows not written for a day
+    are deleted. A session no process is recorded for is never touched
+    here, and neither are this process's own (M1-270). Returns how many
+    sessions were stopped."""
+    return await _release(
+        factory,
+        own_id=heartbeat.id,
+        stale_seconds=heartbeat.stale if heartbeat.may_judge_stale() else None,
+        startup=False,
+    )
+
+
+async def _release(
+    factory,
+    *,
+    own_id: uuid.UUID | None,
+    stale_seconds: float | None,
+    startup: bool,
+) -> int:
+    """Stop the sessions whose process is gone (its row deleted, or not
+    written for ``stale_seconds`` when given); at ``startup`` also the
+    ``active`` ones with none recorded.
+
+    Several processes may run this at once. Each session is stopped in its
+    own transaction, which expires its pending requests and then stops it,
+    in the order a Stop and an answer write them, with an UPDATE that
+    repeats every condition it was chosen by: only the first transaction
+    stops it and writes its timeline note, and one that finds it changed
+    rolls back, leaving its requests to that change."""
+    from backend.db.repos import OrganizationRepo
+
     async with factory() as db:
-        orphans = (
-            (await db.execute(select(Session).where(Session.status == "active")))
-            .scalars()
-            .all()
-        )
-        for session in orphans:
-            for request in await ApprovalRequestRepo.list_pending(
-                db, session.org_id, session_id=session.id
-            ):
-                await ApprovalRequestRepo.resolve(
-                    db, session.org_id, request.id, status="expired"
+        live_process = exists().where(AppProcess.id == Session.runner_id)
+        if stale_seconds is not None:
+            # Judged with the database's clock, which wrote every row.
+            db_now = await db.scalar(select(func.now()))
+            live_process = live_process.where(
+                AppProcess.last_seen_at >= db_now - timedelta(seconds=stale_seconds)
+            )
+            await db.execute(
+                delete(AppProcess).where(
+                    AppProcess.last_seen_at
+                    < db_now - timedelta(seconds=FORGET_SECONDS),
+                    AppProcess.id != own_id,
                 )
-            await SessionRepo.set_status(
-                db,
-                session.org_id,
-                session.id,
-                status="stopped",
-                summary=INTERRUPTED_SUMMARY,
-                ended_at=now,
             )
-            await record_lifecycle_comment(
-                db,
-                session.org_id,
-                incident_id=session.incident_id,
-                body=(
-                    "The app restarted while an AI session was working on this "
-                    "incident, so the session was stopped. Nothing it was doing "
-                    "was retried."
-                ),
+        process_gone = and_(Session.runner_id.is_not(None), ~live_process)
+        if own_id is not None:
+            process_gone = and_(process_gone, Session.runner_id != own_id)
+        released = process_gone
+        if startup:
+            none_recorded = and_(
+                Session.runner_id.is_(None), Session.status == "active"
             )
+            released = or_(process_gone, none_recorded)
+        # Per workspace, through ix_sessions_org_status_queued.
+        org_ids = [org.id for org in await OrganizationRepo.list_all(db)]
+        chosen = (
+            await db.execute(
+                select(Session.id, Session.org_id, Session.incident_id, Session.status)
+                .where(
+                    Session.org_id.in_(org_ids),
+                    Session.status.in_(RUNNING_STATUSES),
+                    released,
+                )
+                .order_by(Session.id)
+            )
+        ).all()
         await db.commit()
-    if orphans:
-        log.warning("session.startup_release stopped=%s", len(orphans))
-    return len(orphans)
+
+    now = _utcnow()
+    stopped: list[str] = []
+    for session_id, org_id, incident_id, status in chosen:
+        try:
+            async with factory() as db:
+                for request in await ApprovalRequestRepo.list_pending(
+                    db, org_id, session_id=session_id
+                ):
+                    await ApprovalRequestRepo.resolve(
+                        db, org_id, request.id, status="expired"
+                    )
+                written = await db.execute(
+                    update(Session)
+                    .where(Session.id == session_id, Session.status == status, released)
+                    .values(status="stopped", summary=INTERRUPTED_SUMMARY, ended_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                if not written.rowcount:
+                    await db.rollback()
+                    continue
+                await record_lifecycle_comment(
+                    db, org_id, incident_id=incident_id, body=INTERRUPTED_NOTES[status]
+                )
+                await db.commit()
+        except Exception:  # noqa: BLE001
+            # Left for the next check; the others go on.
+            log.warning("session.release_failed session=%s", session_id, exc_info=True)
+            continue
+        stopped.append(status)
+    if stopped:
+        waiting = stopped.count("awaiting_approval")
+        log.warning(
+            "%s stopped=%s active=%s awaiting_approval=%s",
+            "session.startup_release" if startup else "session.gone_process_release",
+            len(stopped),
+            len(stopped) - waiting,
+            waiting,
+        )
+    return len(stopped)
 
 
 class SessionQueueScheduler:
@@ -653,6 +769,13 @@ class SessionQueueScheduler:
     async def _loop(self) -> None:
         while True:
             try:
+                # A monolith process records itself; the slots this frees
+                # are drained next (M1-270).
+                heartbeat = runner()
+                if heartbeat is not None:
+                    await release_sessions_of_gone_processes(
+                        self._app.state.session_factory, heartbeat
+                    )
                 await drain_session_queue(self._app)
                 await sweep_approval_holds(self._app)
             except Exception:

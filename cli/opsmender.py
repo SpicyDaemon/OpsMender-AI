@@ -48,6 +48,7 @@ from backend.logging_config import redact_log_text, tail_lines
 from backend.mcp.client import call_tool as mcp_call_tool
 from backend.mcp.client import connect, list_tools, tool_plan_description
 from backend.mcp.pool import MCPServerPool
+from backend.services.app_processes import ProcessHeartbeat
 from backend.tiers.enforcement import load_skill_for_mcp_server
 from backend.tiers.sandbox import build_sandbox_for_session
 from backend.workflow.rollback import (
@@ -1012,11 +1013,11 @@ class _SessionStopWatch:
     and the next model request is refused, which ends the graph. A tool call
     or a model request already in flight is never cut off; it completes. The
     graph's state is kept after every step, so the record of a stopped run is
-    the graph's own, as a finished run's is. On a single-process install the
-    app's restart marks every active session stopped, a CLI run's included,
-    and the run honours that the same way. Ctrl-C ends the run the same way
-    without a read, and the graph is cancelled only once the run's row is
-    closed (``halt``)."""
+    the graph's own, as a finished run's is. The app leaves the row while
+    this process writes its heartbeat; a row the app stopped because the
+    heartbeat stopped coming (M1-270) is honoured the same way. Ctrl-C ends
+    the run the same way without a read, and the graph is cancelled only
+    once the run's row is closed (``halt``)."""
 
     def __init__(
         self, session_factory, org_id: uuid.UUID, session_id: str, tier: int
@@ -1581,6 +1582,17 @@ async def _run_incident(cfg: Config, args: argparse.Namespace) -> int:
     db_engine = None
     session_factory = None
     approval_service = None
+    # A Tier 1 run's own process, recorded with its session row (M1-270).
+    heartbeat: ProcessHeartbeat | None = None
+    created: list[str] = []
+
+    async def close_database() -> None:
+        # The process's row goes before the engine, once it was written with
+        # the session's.
+        if heartbeat is not None and created:
+            await _to_its_end(heartbeat.stop())
+        if db_engine is not None:
+            await db_engine.dispose()
 
     # The MCP pool needs a session factory.  Create one eagerly so the pool
     # can resolve DB-backed servers even when tier != 1.
@@ -1621,16 +1633,21 @@ async def _run_incident(cfg: Config, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        created: list[str] = []
+        heartbeat = ProcessHeartbeat(session_factory, kind="cli")
 
         async def open_row() -> None:
             async with session_factory() as db:
+                # This process is recorded with the session, so the app
+                # leaves the session while the run writes its heartbeat and
+                # releases it once the run's process is gone (M1-270).
+                await heartbeat.write(db)
                 row = await SessionRepo.create(
                     db,
                     org_id,
                     tier=tier,
                     model_provider="stub" if args.dry_run else "anthropic",
                     model_id=args.model or "claude-sonnet-4-20250514",
+                    runner_id=heartbeat.id,
                 )
                 row_id = str(row.id)
                 # The incident is the session's briefing, as for a session the
@@ -1650,6 +1667,7 @@ async def _run_incident(cfg: Config, args: argparse.Namespace) -> int:
 
         try:
             await _to_its_end(open_row())
+            heartbeat.keep_fresh()
             session_id = created[0]
             approval_service = ApprovalService(
                 session_factory,
@@ -1670,12 +1688,10 @@ async def _run_incident(cfg: Config, args: argparse.Namespace) -> int:
                     status="stopped",
                     summary=INTERRUPTED_MESSAGE,
                 )
-            if db_engine is not None:
-                await db_engine.dispose()
+            await close_database()
             raise
         except Exception as exc:
-            if db_engine is not None:
-                await db_engine.dispose()
+            await close_database()
             print(
                 "Tier 1 approval flow requires a reachable database. "
                 f"Connection/setup failed: {exc}",
@@ -1703,8 +1719,7 @@ async def _run_incident(cfg: Config, args: argparse.Namespace) -> int:
                     status="failed",
                     summary=f"LLM setup failed: {exc}",
                 )
-            if db_engine is not None:
-                await db_engine.dispose()
+            await close_database()
             print(f"LLM setup failed: {exc}", file=sys.stderr)
             return 1
 
@@ -2021,8 +2036,7 @@ async def _run_incident(cfg: Config, args: argparse.Namespace) -> int:
         return 1
     finally:
         await mcp_ctx.__aexit__(None, None, None)
-        if db_engine is not None:
-            await db_engine.dispose()
+        await close_database()
 
 
 def _print_result(result: dict, held_back=()) -> None:

@@ -54,6 +54,21 @@ async def set_waiting_session_status(
     )
 
 
+# The end of a run's error for a tool call it held back because the session
+# ended (a CLI run's and an app run's, M1-231).
+NOT_SENT = "the call was not sent"
+# The field ``audited_tool_call`` sets (to True) in the recorded end of such a
+# call, so a rollback never undoes a call that was not sent (M1-231).
+NOT_SENT_FIELD = "not_sent"
+
+
+class SessionStoppedError(Exception):
+    """Raised by a run's tool caller once a person ended its session, and by
+    a stopped CLI run's model. Inside ``audited_tool_call`` it becomes the
+    call's end, with the stop as its error; from the model it ends the
+    graph."""
+
+
 def session_end_reason(session: Session | None, tier: int | None = None) -> str | None:
     """Why a run may no longer act for *session*, or ``None`` while it may.
 
@@ -179,6 +194,10 @@ class ApprovalResolution:
 
     ``guidance`` carries the operator's free-text steering when the request was
     resolved with the Tier 1 ``redirected`` decision; ``None`` otherwise.
+
+    A resolution with a ``block_reason`` is not acted on, whatever the
+    request's status: a wait the session's end cut short carries one also
+    for a request answered approved or redirected (M1-231).
     """
 
     request: ApprovalRequest
@@ -331,7 +350,12 @@ class ApprovalService:
                             "data": self._request_payload(request),
                         },
                     )
-                    if next_status is None and request.status == "expired":
+                    # The session's status was not written: a person ended
+                    # it, or an Override moved a run bound to its tier. An
+                    # answer read after that, approved included, ends the
+                    # wait as the session's end did; the request keeps the
+                    # answer as it was given (M1-231).
+                    if next_status is None:
                         session = await SessionRepo.get_by_id(
                             db, self._org_id, session_id
                         )

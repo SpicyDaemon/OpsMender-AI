@@ -205,7 +205,7 @@ At **Tier 1**, the AI pauses on **every** state-mutating action it proposes (not
 
 You can take control of any running session from the session page:
 
-- **Stop**: immediately halts the AI (use this to take over manually elsewhere; an action already in flight may still finish on the target system).
+- **Stop**: ends the AI's work on the session (use this to take over manually elsewhere). From the Stop on, the AI asks for no approval, does not act on an approval answered just before it, and runs no further action, except one already in flight, which may still finish on the target system, and one whose check of the session could not read the database. On a distributed deployment the run on the worker is not cut off at once: it may still write its summary and then record its own end (for example completed) over the stopped session, and a Tier 0 run that times out after the Stop still undoes the actions it ran before it.
 - **Override**: stops the AI's current autonomy and **continues the same session** under your control at a less-autonomous tier (**Tier 1** approval-driven or **Tier 2** advisory). Overriding assigns the incident to you.
 
 ## 6. The Audit Log

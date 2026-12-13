@@ -1064,6 +1064,59 @@ class TestTier1StopWithTheRealGraph:
         [session] = _sessions(url)
         assert session.status == "stopped"
 
+    def test_an_approval_read_after_a_stop_is_blocked_by_the_gate(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # M1-231: the operator approved and a Stop landed before the run's
+        # next read of the request. The gate blocks the action with the Stop
+        # as its reason (it approved it before, and the call was held back
+        # as not sent); the request keeps the operator's answer.
+        db_path = str(tmp_path / "cli.db")
+
+        def approve_then_stop(path):
+            con = sqlite3.connect(path, timeout=10)
+            try:
+                con.execute(
+                    "UPDATE approval_requests SET status = 'approved' "
+                    "WHERE status = 'pending'"
+                )
+                con.execute("UPDATE sessions SET status = 'stopped'")
+                con.commit()
+            finally:
+                con.close()
+
+        watcher = _stop_once_asked(db_path, approve_then_stop)
+        out_file = tmp_path / "result.json"
+        code, calls, url = self._run(
+            tmp_path,
+            monkeypatch,
+            [
+                {
+                    "tool_name": "restart_pod",
+                    "tool_parameters": {},
+                    "justification": "fix",
+                }
+            ],
+            extra=("--output", str(out_file)),
+        )
+        watcher.join(timeout=5)
+        out, err = capsys.readouterr()
+        assert code == 0, err
+        assert calls == []
+        [approval] = _approvals(url)
+        assert approval.status == "approved"
+        data = json.loads(out_file.read_text())
+        assert data["status"] == "stopped"
+        assert data["approved_actions"] == []
+        [blocked] = data["blocked_actions"]
+        assert (
+            blocked["block_reason"]
+            == "the session was stopped during the approval wait"
+        )
+        assert data["tool_calls"] == []
+        [session] = _sessions(url)
+        assert session.status == "stopped"
+
     def test_a_stop_before_a_tool_call_sends_nothing_and_audits_a_pair(
         self, tmp_path, monkeypatch, capsys
     ):

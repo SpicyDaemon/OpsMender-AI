@@ -256,24 +256,25 @@ def _write_owner_only(path: Path, text: str) -> None:
     container, a writable file in a folder this process may not write),
     that file is written in place instead (``_write_in_place``). A path
     that is there but does not name a regular file in a folder (a pipe, a
-    device, ``/dev/stdout``) is written to as before, never replaced."""
+    device, ``/dev/stdout`` sent to one) is written to as before, never
+    replaced (``_write_plain``)."""
     target = Path(os.path.realpath(path))
     try:
         opened = os.stat(path)
     except FileNotFoundError:
         opened = None
-    if opened is not None and not _names_file(target, opened):
-        path.write_text(text, encoding="utf-8")
+    if opened is not None and not _regular_at(opened, target):
+        _write_plain(path, text)
         return
     try:
         fd, temporary = tempfile.mkstemp(
             prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
         )
     except OSError as exc:
-        if opened is not None and exc.errno == errno.ENOENT:
+        if exc.errno == errno.ENOENT and _still(path, opened):
             # A folder that holds no new files, such as macOS's /dev/fd for
             # /dev/stdout sent to a file: written to as before.
-            path.write_text(text, encoding="utf-8")
+            _write_plain(path, text)
             return
         if exc.errno not in _NOT_CREATED or opened is None:
             raise
@@ -298,15 +299,34 @@ def _write_owner_only(path: Path, text: str) -> None:
     _write_in_place(path, target, text, refused)
 
 
-def _names_file(target: Path, opened: os.stat_result) -> bool:
-    """Whether ``target``, the path resolved, is the name in a folder of the
-    regular file the path opens; not so for a pipe or a device, nor for a
-    descriptor (``/dev/stdout``) whose file has no such name."""
+def _regular_at(opened: os.stat_result, target: Path) -> bool:
+    """Whether the path opens a regular file and ``target``, the path
+    resolved, names one; not so for a pipe or a device, nor for a
+    descriptor (``/dev/stdout``) whose file has no name there. Inode
+    numbers are not compared: not every file system keeps them stable."""
+    if not stat.S_ISREG(opened.st_mode):
+        return False
     try:
-        found = os.lstat(target)
+        return stat.S_ISREG(os.lstat(target).st_mode)
     except OSError:
         return False
-    return stat.S_ISREG(found.st_mode) and os.path.samestat(found, opened)
+
+
+def _still(path: Path, opened: os.stat_result | None) -> bool:
+    """Whether ``path`` still opens the file it opened when it was checked."""
+    try:
+        return opened is not None and os.path.samestat(os.stat(path), opened)
+    except OSError:
+        return False
+
+
+def _write_plain(path: Path, text: str) -> None:
+    """Write to what is at ``path``, opened as it is, as the mirror always
+    did, but never create a file: a path gone since it was checked raises,
+    and nothing else changes."""
+    fd = os.open(path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(text)
 
 
 def _write_in_place(path: Path, target: Path, text: str, reason: OSError) -> None:

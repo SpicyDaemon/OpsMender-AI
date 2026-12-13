@@ -1321,11 +1321,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure to is logged), and the log says it was written in place, not
   atomically; there a write that fails midway still truncates it. A file
   that does not exist yet is never written in place, and no other error
-  (a full disk, a read-only file system) leads to it. A path that is not
-  a regular file in a folder (a pipe, a device, `/dev/stdout`) is written
-  to as before. A replaced file belongs to the account that writes it, so
-  run `opsmender mcp export` as the account the app runs as. What is
-  written, and when, is unchanged.
+  (a full disk, a read-only file system) leads to it. A pipe or a device
+  at the path is written to as before, and so is `/dev/stdout`, except
+  that on Linux, when it is sent to a file, that file is replaced. A
+  replaced file belongs to the account that writes it, so run `opsmender
+  mcp export` as the account the app runs as. What is written, and when,
+  is unchanged.
 - The test suite now fails any test that writes a value encrypted with
   the secret key, through an SQLAlchemy insert or update, where
   `opsmender rotate-secrets` and the doctor do not read it: a column or a

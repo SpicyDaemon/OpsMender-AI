@@ -19,6 +19,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
 import signal
 import stat
 import tempfile
@@ -395,6 +396,58 @@ def test_in_place_only_the_regular_file_checked_is_written(tmp_path, monkeypatch
     assert victim.read_bytes() == b"fake-victim\n" and _mode(victim) == 0o644
 
 
+# Two races, forced by doing the other party's step inside the writer's own
+# calls. The write fails and no file is created, at the umask's mode or any.
+
+
+def test_a_file_removed_after_its_check_is_not_created_again(tmp_path, monkeypatch):
+    path = _existing(tmp_path)
+    check, removed = os.stat, []
+
+    def check_then_remove(name, *args, **kwargs):
+        found = check(name, *args, **kwargs)
+        if not removed and os.fspath(name) == os.fspath(path):
+            removed.append(name)
+            os.unlink(path)
+        return found
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "stat", check_then_remove)
+        with pytest.raises(FileNotFoundError):
+            mcp_json._write_owner_only(path, TEXT)
+
+    assert removed and os.listdir(path.parent) == []
+
+
+@posix_modes
+def test_a_symlinked_folder_switched_to_one_without_the_file_gets_none(
+    tmp_path, monkeypatch
+):
+    """As a deploy's `current -> releases/N`: switched to a new release, the
+    old one removed, before the temporary file is made."""
+    first, second = tmp_path / "releases" / "1", tmp_path / "releases" / "2"
+    first.mkdir(parents=True)
+    second.mkdir()
+    (first / "mcp.json").write_bytes(OLD.encode())
+    current = tmp_path / "current"
+    current.symlink_to(first)
+    create = tempfile.mkstemp
+
+    def switch_then_create(*args, **kwargs):
+        switched = tmp_path / "current.new"
+        switched.symlink_to(second)
+        os.replace(switched, current)
+        shutil.rmtree(first)
+        return create(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(tempfile, "mkstemp", switch_then_create)
+        with pytest.raises(FileNotFoundError):
+            mcp_json._write_owner_only(current / "mcp.json", TEXT)
+
+    assert os.listdir(second) == []
+
+
 # ---------------------------------------------------------------------------
 # What the card asks, pinned: the temporary file holds the values only while
 # it is owner-only, and so does a file written in place; a write cut short
@@ -542,9 +595,10 @@ def test_a_real_write_cut_short_by_a_size_limit_leaves_the_file_as_it_was(
     path = _existing(tmp_path)
     entries = {f"fake-{n}": {"type": "stdio", "command": "fake"} for n in range(40)}
     soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-    handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (32, hard))
+    handler = signal.getsignal(signal.SIGXFSZ)
     try:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (32, hard))
         with pytest.raises(OSError) as raised:
             mcp_json._write_entries(path, entries)
     finally:

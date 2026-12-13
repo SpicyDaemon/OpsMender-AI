@@ -51,9 +51,13 @@ Conflict semantics:
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import logging
 import os
+import stat
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -225,9 +229,146 @@ def write_to_disk(path: Path, servers: Iterable[MCPServer]) -> None:
 def _write_entries(path: Path, entries: dict[str, Any]) -> None:
     payload: dict[str, Any] = {"mcpServers": entries}
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    _write_owner_only(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+# The errors that say a temporary file cannot be created beside an existing
+# file (a folder this process may not write) or renamed over it (also EBUSY,
+# a file mounted on its own, and EXDEV): that file is then written in place.
+# Any other error (a full disk, a read-only file system) is raised.
+_NOT_CREATED = {errno.EACCES, errno.EPERM}
+_NOT_RENAMED_OVER = _NOT_CREATED | {errno.EBUSY, errno.EXDEV}
+
+
+def _write_owner_only(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` (M1-245). The file holds environment
+    values in plain text, so the text goes to a temporary file beside it,
+    created readable by its owner only, flushed to disk and renamed over
+    it: a file others could read becomes owner-only, a write that fails (a
+    full disk) leaves the earlier file as it was and removes the temporary
+    one, and a crash before the rename leaves the earlier file too. A
+    symlink is followed, as an in-place write did: the file it points to
+    is replaced and the link kept. Without POSIX modes the file gets the
+    mode the platform gives.
+
+    When the temporary file cannot be created or renamed over an existing
+    file for one of the reasons above (a file mounted on its own into a
+    container, a writable file in a folder this process may not write),
+    that file is written in place instead (``_write_in_place``). A path
+    that is there but does not name a regular file in a folder (a pipe, a
+    device, ``/dev/stdout`` sent to one) is written to as before, never
+    replaced (``_write_plain``)."""
+    target = Path(os.path.realpath(path))
+    try:
+        opened = os.stat(path)
+    except FileNotFoundError:
+        opened = None
+    if opened is not None and not _regular_at(opened, target):
+        _write_plain(path, text)
+        return
+    try:
+        fd, temporary = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+        )
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and _still(path, opened):
+            # A folder that holds no new files, such as macOS's /dev/fd for
+            # /dev/stdout sent to a file: written to as before.
+            _write_plain(path, text)
+            return
+        if exc.errno not in _NOT_CREATED or opened is None:
+            raise
+        _write_in_place(path, target, text, exc)
+        return
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        try:
+            os.replace(temporary, target)
+            return
+        except OSError as exc:
+            if exc.errno not in _NOT_RENAMED_OVER or opened is None:
+                raise
+            refused = exc
+    except BaseException:
+        _remove(temporary)
+        raise
+    _remove(temporary)
+    _write_in_place(path, target, text, refused)
+
+
+def _regular_at(opened: os.stat_result, target: Path) -> bool:
+    """Whether the path opens a regular file and ``target``, the path
+    resolved, names one; not so for a pipe or a device, nor for a
+    descriptor (``/dev/stdout``) whose file has no name there. Inode
+    numbers are not compared: not every file system keeps them stable."""
+    if not stat.S_ISREG(opened.st_mode):
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(target).st_mode)
+    except OSError:
+        return False
+
+
+def _still(path: Path, opened: os.stat_result | None) -> bool:
+    """Whether ``path`` still opens the file it opened when it was checked."""
+    try:
+        return opened is not None and os.path.samestat(os.stat(path), opened)
+    except OSError:
+        return False
+
+
+def _write_plain(path: Path, text: str) -> None:
+    """Write to what is at ``path``, opened as it is, as the mirror always
+    did, but never create a file: a path gone since it was checked raises,
+    and nothing else changes."""
+    fd = os.open(path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(text)
+
+
+def _write_in_place(path: Path, target: Path, text: str, reason: OSError) -> None:
+    """Write the existing ``target`` itself, made readable by its owner only
+    first where the platform can (a failure to is logged, not raised), and
+    log that it was written in place, with ``reason``. Not atomic: a write
+    that fails midway leaves it truncated, as an in-place write did. When
+    what is opened at ``target`` is no longer a regular file, ``reason``
+    is raised and nothing is written."""
+    # O_NOFOLLOW, O_NONBLOCK (POSIX): a symlink put at the resolved path
+    # since is not followed and a pipe not waited on; neither changes how a
+    # regular file is written. O_BINARY (Windows): newlines are translated
+    # once, by the text layer, as in the temporary file mkstemp opens.
+    flags = os.O_WRONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    fd = os.open(target, flags)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise reason
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as exc:
+                logger.warning(
+                    "mcp_json: %s could not be made readable by its owner only: %s",
+                    path,
+                    exc,
+                )
+        os.ftruncate(fd, 0)
+        file.write(text)
+        file.flush()
+        os.fsync(fd)
+    logger.warning(
+        "mcp_json: %s was written in place, not atomically: %s", path, reason
     )
+
+
+def _remove(name: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(name)
 
 
 # ---------------------------------------------------------------------------

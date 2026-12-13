@@ -13,9 +13,13 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
+from backend import logging_config
 from backend.agent.hygiene import (
     _LOG_PATTERNS,
+    _MORE_PATTERNS,
+    _SECRET_PATTERNS,
     UNTRUSTED_RULE,
+    _redact_text_fields,
     addressed_to_assistant,
     redact_secrets,
     redact_value,
@@ -395,6 +399,23 @@ def test_masking_keeps_every_earlier_mask_and_masks_once():
             ("DB_PASSWORD=x" + "[redacted secret]") * 3_300, id="runs-into-masks"
         ),
         pytest.param(('password="abc ' + "\\x" * 20) * 2_000, id="escapes-no-close"),
+        # M1-248: a long run of what each new rule repeats.
+        pytest.param("x://u:" * 16_700, id="urls-without-at"),
+        pytest.param("a://" + "u" * 100_000 + ":p", id="url-long-user"),
+        pytest.param("a://u:" + "\\" * 100_000, id="url-backslash-run"),
+        pytest.param("'Cookie: a=b " * 7_700, id="quoted-cookie-headers"),
+        pytest.param("--password " * 9_100, id="flags-without-values"),
+        pytest.param("--" + "a-" * 50_000 + "password abcdefgh1", id="long-flag"),
+        pytest.param("DB_PASS" * 14_300, id="pass-names-without-separator"),
+        pytest.param("_PASS" * 20_000 + "=", id="pass-run-then-="),
+        pytest.param("password1" * 11_100, id="numbered-names"),
+        pytest.param("'a-" * 33_000, id="quoted-name-prefixes"),
+        pytest.param("password: |\n" * 8_400, id="block-names"),
+        pytest.param("password: |\n" + "  abcdefgh'" * 9_000, id="block-no-line-end"),
+        pytest.param("x_token:\n  " * 9_000, id="names-then-next-line"),
+        pytest.param("- name: X_TOKEN\n" * 6_300, id="env-names"),
+        pytest.param("DB_PASS=abcdefghij" + " " * 100_000 + '":', id="space-run"),
+        pytest.param("DB_PASS=" + "a\\" * 50_000, id="backslash-run"),
     ],
 )
 def test_masking_a_long_line_takes_linear_time(text):
@@ -403,6 +424,370 @@ def test_masking_a_long_line_takes_linear_time(text):
     started = time.perf_counter()
     redact_secrets(text)
     assert time.perf_counter() - started < 2
+
+
+# M1-248: forms kept as written before. The rules before the card are
+# _SECRET_PATTERNS without its last entries, _MORE_PATTERNS.
+_BEFORE = _SECRET_PATTERNS[: len(_SECRET_PATTERNS) - len(_MORE_PATTERNS)]
+
+
+def _log_before(text: str) -> str:
+    """The log file's masking without the two steps M1-248 added."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(logging_config, "_MORE_PATTERNS", ())
+        patch.setattr(logging_config, "_RAN_ON", re.compile(r"()(?!)"))
+        return redact_log_text(text)
+
+
+@pytest.mark.parametrize(
+    "line,secret",
+    [
+        # A URL's password, up to the last "@" before its path.
+        ("postgresql://app:fixture-pw-0101@db:5432/app", "fixture-pw-0101"),
+        ("redis://:fixture-pw-0102@cache:6379/0", "fixture-pw-0102"),
+        (
+            "DATABASE_URL=mongodb+srv://app:fixture-pw-0103@db.example.net/?w=1",
+            "fixture-pw-0103",
+        ),
+        (
+            "git clone https://ci:fixture-tok-0104@git.example.com/org/repo.git",
+            "fixture-tok-0104",
+        ),
+        ("amqp://guest:fixture@pw-0105@rabbit:5672/", "fixture@pw-0105"),
+        # Cookie headers, to the end of the line or to the header's quote.
+        (
+            "Cookie: session=fixture-ck-0106; theme=dark",
+            "session=fixture-ck-0106; theme=dark",
+        ),
+        (
+            "< set-cookie: sid=fixture-ck-0107; Path=/; HttpOnly",
+            "sid=fixture-ck-0107; Path=/; HttpOnly",
+        ),
+        (
+            "curl -H 'Cookie: sid=fixture-ck-0108' https://api.example.com/v1",
+            "sid=fixture-ck-0108",
+        ),
+        # A flag's value.
+        ("mysql --password fixture-pw-0109 -h db", "fixture-pw-0109"),
+        ("vault login --token fixture-tok-0110", "fixture-tok-0110"),
+        ('app --client-secret "fixture sec 0111" --verbose', "fixture sec 0111"),
+        ("pg_restore --db-password fixture-pw-0112 dump.sql", "fixture-pw-0112"),
+        # Names the earlier rules do not read.
+        ("DB_PASSWORD2=fixture-pw-0113", "fixture-pw-0113"),
+        ("DB_PASS=fixture-pw-0114", "fixture-pw-0114"),
+        ("SMTP_PASS: fixture-pw-0115", "fixture-pw-0115"),
+        ("SECRET_KEY_BASE=fixture-skb-0116", "fixture-skb-0116"),
+        ("AIRFLOW__CORE__FERNET_KEY=fixture-fernet-0117", "fixture-fernet-0117"),
+        ('ENCRYPTION_KEY="fixture enc 0118"', "fixture enc 0118"),
+        ('connect(DB_PASS="fixture pw 0147")', "fixture pw 0147"),
+        # SECRET_KEY as a JSON field, in a JSON result and in text.
+        ('{"SECRET_KEY": "fixture-sk-0119", "DEBUG": false}', "fixture-sk-0119"),
+        ('loaded {"SECRET_KEY": "fixture-sk-0120", "DEBUG": false}', "fixture-sk-0120"),
+        # A quoted name: a Python repr, a header dict, a Ruby hash.
+        ("{'password': 'fixture-pw-0121'}", "fixture-pw-0121"),
+        ("{'user': 'app', 'password': 'fixture pw 0122'}", "fixture pw 0122"),
+        (
+            "headers={'X-Auth-Token': 'fixture-tok-0123', 'Accept': '*/*'}",
+            "fixture-tok-0123",
+        ),
+        ('params: {"password"=>"fixture-pw-0124"}', "fixture-pw-0124"),
+        # YAML: a block scalar, a value on the next line, an env entry.
+        ("password: |\n  fixture-pw-0125\nnext: x", "fixture-pw-0125"),
+        (
+            "stringData:\n  db-password: |-\n    fixture one 0126\n"
+            "    fixture two 0126\n  host: db",
+            "fixture one 0126\n    fixture two 0126",
+        ),
+        ("DB_PASSWORD:\n  fixture-pw-0127", "fixture-pw-0127"),
+        ('env:\n  GITHUB_TOKEN:\n    "fixture tok 0128"\n', "fixture tok 0128"),
+        ("- name: DB_PASSWORD\n  value: fixture-pw-0129", "fixture-pw-0129"),
+        ('env:\n- name: "API_TOKEN"\n  value: "fixture tok 0130"', "fixture tok 0130"),
+    ],
+)
+def test_a_secret_in_a_form_kept_before_is_masked(line, secret):
+    """M1-248: the rules before the card (main 2f3f4f7f) leave each of these
+    secrets showing. Now only the value is replaced, and masking the result
+    again changes nothing."""
+    assert secret in _redact_text_fields(line, _BEFORE)[0]
+    redacted, count = redact_value(line)
+    assert secret not in redacted
+    assert (redacted.replace("[redacted secret]", secret), count) == (line, 1)
+    assert redact_value(redacted) == (redacted, 0)
+
+
+def test_secret_key_and_the_new_names_are_masked_as_a_dicts_fields():
+    """M1-248: as a dict's key (a JSON result) or an environment entry's
+    name, SECRET_KEY and the new names are masked whole like the others; a
+    name that goes on past them, or ends in _pass in lower case, is kept."""
+    result, count = redact_value(
+        {
+            "SECRET_KEY": "fixture-sk-0131",
+            "secretKeyBase": "fixture-skb-0132",
+            "FERNET_KEY": "fixture-fernet-0133",
+            "encryptionKey": "fixture-enc-0134",
+            "DB_PASSWORD_2": "fixture-pw-0135",
+            "DB_PASS": "fixture-pw-0136",
+            "env": [
+                {"name": "SECRET_KEY", "value": "fixture-sk-0137"},
+                {"name": "SMTP_PASS", "value": "fixture-pw-0138"},
+                {"name": "LOG_LEVEL", "value": "debug"},
+            ],
+            "ENCRYPTION_KEY_ID": "projects/p/keys/k",
+            "secret_key_ref": "db-credentials",
+            "first_pass": 3,
+            "db_pass": "lower case",
+        }
+    )
+    masked = "[redacted secret]"
+    assert count == 8
+    assert result == {
+        "SECRET_KEY": masked,
+        "secretKeyBase": masked,
+        "FERNET_KEY": masked,
+        "encryptionKey": masked,
+        "DB_PASSWORD_2": masked,
+        "DB_PASS": masked,
+        "env": [
+            {"name": "SECRET_KEY", "value": masked},
+            {"name": "SMTP_PASS", "value": masked},
+            {"name": "LOG_LEVEL", "value": "debug"},
+        ],
+        "ENCRYPTION_KEY_ID": "projects/p/keys/k",
+        "secret_key_ref": "db-credentials",
+        "first_pass": 3,
+        "db_pass": "lower case",
+    }
+
+
+@pytest.mark.parametrize(
+    "line,secret",
+    [
+        ("DB_PASS=fixture-pw-0139", "fixture-pw-0139"),
+        ("SECRET_KEY_BASE: fixture-skb-0140", "fixture-skb-0140"),
+        ("mysql --password fixture-pw-0141 -h db", "fixture-pw-0141"),
+        ("DB_PASSWORD:\n  fixture-pw-0142", "fixture-pw-0142"),
+        ("- name: DB_PASSWORD\n  value: fixture-pw-0143", "fixture-pw-0143"),
+        ("{'FERNET_KEY': 'fixture-fernet-0144'}", "fixture-fernet-0144"),
+        # A quoted value that ran on to the next field's opening quote.
+        ('DB_PASSWORD="abcdefgh x API_TOKEN="fixture-tok-0145"', "fixture-tok-0145"),
+        ("DB_PASSWORD='abc def API_TOKEN='fixture-tok-0146' end", "fixture-tok-0146"),
+    ],
+)
+def test_the_log_file_masks_these_forms_too(line, secret):
+    """M1-248: the log file kept these as written. It masks them now, after
+    its own rules, and the value a quoted value ran on to (its own rule takes
+    a quoted value to the next quote on the line) no longer shows."""
+    assert secret in _log_before(line)
+    logged = redact_log_text(line)
+    assert secret not in logged
+    assert redact_log_text(logged) == logged
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param('"[redacted secret]"x' * 5_300, id="masks-then-text"),
+        pytest.param("'[redacted secret]'" + "a" * 100_000, id="long-run-on"),
+        pytest.param("DB_PASS=abcdefghij" + " " * 100_000 + '":', id="space-run"),
+        pytest.param("- name: X_TOKEN\n" * 6_300, id="env-names"),
+    ],
+)
+def test_the_log_file_masks_a_long_line_in_linear_time(text):
+    """M1-248: the two steps the log file's masking gained take
+    milliseconds on 100 kB."""
+    started = time.perf_counter()
+    redact_log_text(text)
+    assert time.perf_counter() - started < 2
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # URLs without a password, with a port, an "@" in the path.
+        "postgres://db:5432/app",
+        "http://localhost:8080/health",
+        "https://example.com/users/@me",
+        "http://[::1]:8080/",
+        "ssh://git@github.com:22/org/repo",
+        "git@github.com:org/repo.git",
+        "see https://example.com/a:b@c",
+        "postgresql://app@db/app",
+        "https://example.com:8443?next=ops@example.com",
+        # A cookie named in prose or a setting.
+        "cookie: not set",
+        "Cookie: none",
+        "session-cookie-name: route",
+        "the Cookie: header carries the session",
+        "cookie: {secure: true}",
+        # Help text, and flags without a value.
+        "  --password string   Password for basic authentication",
+        "  -p, --password PASSWORD  database password",
+        "  --client-secret CLIENT_SECRET",
+        "  --password <password>",
+        "Error: --password requires an argument",
+        "docker login --username ci --password-stdin registry.example.com",
+        "--token-file /var/run/secrets/token",
+        "pg_dump --no-password production_db",
+        "kubectl create token my-service-account",
+        "vault read --token - secret/data/app",
+        "gh auth login --with-token < token.txt",
+        "docker build --secret id=npmrc,src=/home/ci/.npmrc .",
+        # PASS as a test result, names that end in pass in lower case, names
+        # that go on past a secret's, short values.
+        "test_login PASS",
+        "PASS: 12 FAIL: 0",
+        "first_pass: completed",
+        "on_pass: notify-oncall",
+        "bypass=enabled-for-tests",
+        "ENCRYPTION_KEY_ID=projects/p/keys/k",
+        "max_tokens2=4096",
+        "DB_PASS=short",
+        # Quoted names that are not a secret's, or no value.
+        "{'password_policy': 'strict-complexity'}",
+        "{'OLDPWD': '/home/runner/work'}",
+        "{'token_type': 'bearer-tokens'}",
+        "{'password': None}",
+        # YAML that is not a secret's value.
+        "description: |\n  the password must be rotated every 90 days\n",
+        "password_policy: |\n  minimum length twelve\n",
+        "DB_PASSWORD:\n  valueFrom:\n    secretKeyRef:\n      name: db",
+        "Missing value for TOKEN:\n  see the setup guide",
+        "secrets:\n  DB_PASSWORD:\n    required: true",
+        "- name: LOG_LEVEL\n  value: debug-verbose",
+        "- name: API_TOKEN\n  description: token-for-deploys",
+        "- name: DB_PASSWORD_FILE\n  value: /run/secrets/db",
+    ],
+)
+def test_ordinary_text_next_to_the_new_forms_is_kept(line):
+    """M1-248: the ordinary texts each new rule was checked against are kept
+    as written, in tool text and in the log file."""
+    assert redact_value(line) == (line, 0)
+    assert redact_log_text(line) == _log_before(line)
+
+
+@pytest.mark.parametrize(
+    "line,masked",
+    [
+        ("DB_PASS=abcdefgh\\ijkl1234", "DB_PASS=[redacted secret]"),
+        ("DB_PASS=abcdefgh\x01ijkl1234", "DB_PASS=[redacted secret]"),
+        ('DB_PASS="abcdefgh\\"ij kl"', 'DB_PASS="[redacted secret]"'),
+        (
+            "postgres://app:abcdefgh\\ij@db/app",
+            "postgres://app:[redacted secret]@db/app",
+        ),
+        ('Cookie: sid=abcdefgh; t="x y"', "Cookie: [redacted secret]"),
+        ('password: |\n  say "abcdefgh"\n', "password: |\n  [redacted secret]\n"),
+    ],
+)
+def test_a_value_the_new_rules_leave_is_not_masked_in_part(line, masked):
+    """M1-248: what the new rules mask holds no quote, backslash or control
+    character, so that masking again changes nothing. A value they leave
+    for that reason (a backslash or a control character in it, a quote in
+    a cookie header or a YAML block) is left whole, not masked up to that
+    character."""
+    assert redact_value(line)[0] in (line, masked)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'DB_PASS="abcdefghij": "detail"',
+        '--client-secret  PASSWORD)encryptionKey = ":abcdefghij"',
+        "'api-key':\tabcdefghij'TOKEN3'=>klmnopqrst[redacted secret]'",
+        "Set-Cookie:s=[abcdefghi[redacted secret];}'api_key9: >-\n"
+        '    ":abcdefghi[redacted secret]"" ',
+        '-H \'Cookie:s=abc def \\abcdefghi\'}": "y"',
+        '  secretKey: |\n    abcdefghij\\\n  next: x" -H "x": "y"',
+        "OLDPWD:'x'abcdefghij)'/-v",
+        "token://a:;abcdefghij=]@OLD",
+        '"postgres://app:ab\\cdefgh@db [redacted secret]": "x"',
+        'postgres://:true@db:5432&DB_PASSWORD2=$abcdefghij,z\\"  @',
+        '--secret="<password>\'|": "--token  a=b" CLIENT_SECRET": "  valueFrom: |'
+        '  # c\n   \\abcdefghij\n    --klmnopqrst"}\n    /uvwxyzabcd":\n  }',
+        'token:"PASSWORD": "Cookie:  sab abcdefghij\n    t=x\'klmnopqrst":": "y"}',
+    ],
+)
+def test_masking_the_new_forms_again_changes_nothing(line):
+    """M1-248 fuzz: shapes where a second masking changed the text while the
+    rules were written. The field rule reads a quoted string that ends in a
+    mask, before '": "', as a field named like a secret; a quote, backslash
+    or tab a mask removes, or a mask next to a name, changes what a rule
+    reads on the second masking."""
+    once = redact_value(line)[0]
+    assert redact_value(once) == (once, 0)
+    logged = redact_log_text(line)
+    assert redact_log_text(logged) == logged
+
+
+def _forms(rng: random.Random) -> tuple[str, list[str]]:
+    """Text of one to five fields in the forms M1-248 masks and next to them
+    (names old and new, quoted names, flags, URLs, cookie headers, YAML
+    block scalars and env entries, values on the next line), each secret
+    value marked so it can be found."""
+    names = ["password", "DB_PASSWORD", "x_token", "secretKey", "DB_PASSWORD2"]
+    names += ["DB_PASS", "SECRET_KEY", "SECRET_KEY_BASE", "FERNET_KEY", "user"]
+    names += ["ENCRYPTION_KEY", "first_pass", "PASS", "OLDPWD", "description"]
+    seps = ["=", ": ", " => ", ":\n  ", ": |\n  ", ": >-\n    ", ":"]
+    ends = [" ", ", ", "\n", "\n  ", '": "', "'}", ")", "", "\t", "&"]
+    decor = ["", "", "ab ", "x'", 'x"', "[", "\\", ":", "@", "[redacted secret]"]
+    secrets: list[str] = []
+
+    def value() -> str:
+        if rng.random() < 0.3:
+            return rng.choice(["", "string", "PASSWORD", "a=b", "|", "-v", "it's"])
+        secrets.append(f"Q{len(secrets):03d}zzzzz")
+        return rng.choice(decor) + secrets[-1] + rng.choice(decor)
+
+    parts = ["> "]
+    for _ in range(rng.randint(1, 5)):
+        q = rng.choice(["", "", '"', "'"])
+        close = rng.choice([q, q, "", '"', "'"])
+        kind = rng.randrange(6)
+        name = rng.choice(names)
+        if kind == 0:
+            field = name + rng.choice(seps) + q + value() + close
+        elif kind == 1:
+            field = q + name + q + rng.choice(seps) + q + value() + close
+        elif kind == 2:
+            flag = rng.choice(["--password", "--client-secret", "--no-password"])
+            field = flag + rng.choice([" ", "  ", "="]) + q + value() + close
+        elif kind == 3:
+            field = rng.choice(["redis", "https"]) + "://u:" + value() + "@h/p"
+        elif kind == 4:
+            field = rng.choice(["", "-H '"]) + "Cookie: s=" + value() + close
+        else:
+            field = f"- name: {name}\n  value: {q}{value()}{close}"
+        parts.append(field + rng.choice(ends))
+    return "".join(parts), secrets
+
+
+def test_the_new_forms_keep_every_earlier_mask_and_mask_once():
+    """M1-248: over 20,000 generated texts in these forms, every value the
+    rules before the card mask is masked now, in tool text and in the log
+    file, and masking the result again changes it only where it changed
+    the earlier result too."""
+    rng = random.Random(248)
+    cases = [_forms(rng) for _ in range(20_000)]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(logging_config, "_MORE_PATTERNS", ())
+        patch.setattr(logging_config, "_RAN_ON", re.compile(r"()(?!)"))
+        logged_before = [redact_log_text(text) for text, _ in cases]
+        twice_before = [redact_log_text(text) for text in logged_before]
+    lost, unstable = [], []
+    for (text, secrets), log_before, log_twice in zip(
+        cases, logged_before, twice_before
+    ):
+        before = _redact_text_fields(text, _BEFORE)[0]
+        once, logged = redact_value(text)[0], redact_log_text(text)
+        for earlier, now in ((before, once), (log_before, logged)):
+            if any(s not in earlier and s in now for s in secrets):
+                lost.append(text)
+        if redact_value(once)[0] != once:
+            if _redact_text_fields(before, _BEFORE)[0] == before:
+                unstable.append(text)
+        if redact_log_text(logged) != logged and log_twice == log_before:
+            unstable.append(text)
+    assert lost == [] and unstable == [], (lost[:3], unstable[:3])
 
 
 def test_text_that_addresses_the_assistant_is_found():

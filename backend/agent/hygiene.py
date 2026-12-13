@@ -53,14 +53,27 @@ _SECRET_VALUE = (
     rf"|(?<=')(?:[^'\\\n\[]|(?!{_MASK})\[|\\.){{8,}}(?='(?:[\s,;]|$))"
     rf"|(?=[^\s\"',;]{{8}})(?:[^\s\"',;\[]|(?!{_MASK})\[)+(?:{_MASK})?))"
 )
+# More names a dict's key or an environment entry's name is masked by
+# (M1-248): one of those above with a number after it (DB_PASSWORD2),
+# SECRET_KEY, SECRET_KEY_BASE, FERNET_KEY, ENCRYPTION_KEY, and a name that
+# ends in _PASS in capitals (DB_PASS). Not in the text field rule: it runs
+# before the patterns, and a field it masked first could hold the name of
+# a value that runs on past the field, which would then show.
+_MORE_SECRET_KEY = re.compile(
+    r"(?:^|_)(?:(?:password|passwd|pwd|token|secret|api_key|access_key|"
+    r"private_key)_?\d+|secret_key(?:_base)?|fernet_key|encryption_key)$"
+)
+_PASS_KEY = re.compile(r"_PASS(?:_?\d+)?$")
 
 
-def _secret_key(key: Any) -> bool:
+def _secret_key(key: Any, more: bool = False) -> bool:
     if not isinstance(key, str):
         return False
     normalized = _KEY_SEPARATOR.sub("_", _CAMEL_CASE.sub(r"\1_\2", key).lower()).strip(
         "_"
     )
+    if more and (_MORE_SECRET_KEY.search(normalized) or _PASS_KEY.search(key)):
+        return True
     return normalized in {
         "accesstoken",
         "apikey",
@@ -103,6 +116,145 @@ _SHAPE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 _BARE_NAME = r"\b((?:api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*[\"']?)"
+# The forms below (M1-248) run after every pattern above, on its result,
+# and each only puts a mask where a value was, so nothing masked above can
+# show again. A secret's name as the patterns above read it:
+_NAME = (
+    r"(?:\w*?(?:(?:api|access|private|secret)[_-]?key|secret|token|password|"
+    r"passwd)|\w*_pwd|pwd)"
+)
+# and the names they do not read: one of those with a number after it
+# (DB_PASSWORD2), SECRET_KEY_BASE, FERNET_KEY, ENCRYPTION_KEY, and a name
+# that ends in _PASS in capitals only (DB_PASS; PASS is also a test result).
+_MORE_NAME = (
+    rf"{_NAME}_?\d+"
+    r"|\w*?(?:secret[_-]?key[_-]?base|fernet[_-]?key|encryption[_-]?key)"
+    r"|(?-i:\w*_PASS(?:_?\d+)?)"
+)
+_ANY_NAME = rf"{_MORE_NAME}|{_NAME}"
+# So that masking a result again changes nothing: what these rules mask
+# holds no quote, backslash or control character (a value with a
+# backslash or a control character other than whitespace in it is left
+# whole), so the quotes and escapes the field rule and the rules here
+# read stay as they were; a name right after a mask ("]") is read as one
+# right after a word, as it was before the mask; and no mask is put where
+# only spaces, punctuation and escapes would stand between it and '": "',
+# where the field rule would read the quoted text that ends in it as a
+# field named like a secret, and mask that field's value too.
+_NOT_A_NAME = r"(?!(?:[^A-Za-z0-9\"\\]|\\.)*\"\s*:\s*\")"
+# A value as above, whose closing quote may also be followed by ")", "]"
+# or "}" ({'password': 'a b'}).
+_MORE_VALUE = (
+    rf"((?!\[)(?:(?<=\")(?:[^\"'\\\x00-\x1f\[]|(?!{_MASK})\[){{8,}}"
+    r"(?=\"(?:[\s,;)\]}]|$))"
+    rf"|(?<=')(?:[^\"'\\\x00-\x1f\[]|(?!{_MASK})\[){{8,}}"
+    r"(?='(?:[\s,;)\]}]|$))"
+    rf"|(?=[^\s\"',;]{{8}})(?:[^\s\"',;\\\x00-\x1f\[]|(?!{_MASK})\[)++(?:{_MASK})?+"
+    r"(?![\\\x00-\x08\x0e-\x1b])))" + _NOT_A_NAME
+)
+# A lookahead at the start of some rules below only skips, early, a place
+# where the rule cannot match (no ":" after the word, no "|" on the line).
+# A name holds a "-" only before "key" (api-key, secret-key-base): the
+# word it reads stops at any other "-", so a run of a-a-a stays linear.
+_WORD = r"\w+(?:-key\w*(?:-base\w*)?)?"
+_MORE_PATTERNS = (
+    # A URL's password (scheme://user:password@host), up to the last "@"
+    # before a "/"; not a port (host:5432/), nor one that starts with "," or
+    # ";", where a value the rules above read stops, nor one with a
+    # backslash or a control character before that "@".
+    (
+        re.compile(
+            r"(?<![\w\]])([A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s:/@\"'<>]*:)"
+            r"(?!\d+(?:[/?#\s\"'<>]|$))(?![\[,;])"
+            r"(?![^\s/\"'<>\\\x00-\x08\x0e-\x1b]*+[\\\x00-\x08\x0e-\x1b][^\s/\"'<>]*@)"
+            r"(?>[^\s/\"'<>]+(?=@))" + _NOT_A_NAME
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # A Cookie or Set-Cookie header's cookies (name=value ...), to the end
+    # of the line, or to its quote when the header is quoted
+    # (-H 'Cookie: a=b').
+    (
+        re.compile(
+            r"(?:(?<=([\"']))|(?<![\w.\]-]))((?:set-)?cookie[ \t]*:[ \t]*)"
+            r"(?=[^\s=;,\"'\[]+=)(?>[^\"'\\\x00-\x1f]+)(?=\1|[\r\n]|\Z)" + _NOT_A_NAME,
+            re.I,
+        ),
+        rf"\2{_REDACTED}",
+    ),
+    # A flag's value in the next word (--password value, --client-secret
+    # value). Not another flag, --no-password, or what help text shows: a
+    # <placeholder>, a word of letters only or in capitals (--token
+    # string, --password PASSWORD). A quoted value is masked.
+    (
+        re.compile(
+            r"(?<![\w\]-])(--?(?!-|no-)(?:(?:[\w-]*?[_-])?(?:password|passwd|token|"
+            r"(?:api|access|secret)[_-]?key)|[\w-]*?[_-]secret)[ \t]+[\"']?)"
+            r"(?:(?<=[\"'])|(?![-<]|(?-i:[A-Z][A-Z_]*)(?![^\s\"',;])"
+            r"|[a-z]+(?![^\s\"',;])))" + _MORE_VALUE,
+            re.I,
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # A value after one of the names the patterns above do not read.
+    (
+        re.compile(
+            rf"(?<![\w\]])(?={_WORD}[ \t]*[:=])"
+            rf"((?:{_MORE_NAME})[ \t]*[:=][ \t]*[\"']?)" + _MORE_VALUE,
+            re.I,
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # A quoted name, as a Python repr or a Ruby hash writes it
+    # ({'password': '...'}, {'X-Auth-Token': '...'}, "SECRET_KEY" => "..."),
+    # also the field rule's authorization and cookie.
+    (
+        re.compile(
+            rf"(?<![\w\]])(([\"'])(?:[\w.-]*[.-])?(?:{_ANY_NAME}|"
+            r"\w*?(?:authorization|cookie))\2[ \t]*(?:=>|:)[ \t]*[\"']?)" + _MORE_VALUE,
+            re.I,
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # A YAML block scalar (password: | or >-): every line after it that is
+    # indented more than its name's line, up to a blank line; not a block
+    # that is a mask alone.
+    (
+        re.compile(
+            r"^(?=[^\n]*?:[ \t]*[|>])"
+            rf"([ \t]*+)([^\n]*?(?<![\w\]])(?:{_ANY_NAME})[\"']?[ \t]*:"
+            r"[ \t]*[|>][1-9+-]{0,2}[ \t]*(?:#[^\n]*)?\r?\n)"
+            rf"(\1[ \t]+)(?!{_MASK}[ \t]*(?:\r?\n(?!\1[ \t]+[^\s\"'\\])|\Z))"
+            r"(?>[^\s\"'\\][^\"'\\\x00-\x1f]*"
+            r"(?:\r?\n\1[ \t]+[^\s\"'\\][^\"'\\\x00-\x1f]*)*)(?=\r?\n|\Z)"
+            + _NOT_A_NAME,
+            re.I | re.M,
+        ),
+        rf"\1\2\3{_REDACTED}",
+    ),
+    # A value alone on the next line, indented, after a name and ":" (not
+    # a key of its own, such as "description:").
+    (
+        re.compile(
+            rf"(?<![\w\]])(?={_WORD}[\"']?[ \t]*:[ \t]*\r?\n)"
+            rf"((?:{_ANY_NAME})[\"']?[ \t]*:[ \t]*\r?\n[ \t]+[\"']?)"
+            + _MORE_VALUE
+            + r"(?<!:)(?=[\"']?[ \t]*(?:\r?\n|$))",
+            re.I,
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # A YAML environment entry written as text: "- name: DB_PASSWORD" with
+    # "value: ..." on the next line, as a dict's is (secret_env below).
+    (
+        re.compile(
+            rf"(?<![\w\]])(name:[ \t]*([\"']?)(?:{_ANY_NAME})\2[ \t]*\r?\n[ \t]*"
+            r"value:[ \t]*[\"']?)" + _MORE_VALUE,
+            re.I,
+        ),
+        rf"\1{_REDACTED}",
+    ),
+)
 _SECRET_PATTERNS = (
     *_SHAPE_PATTERNS,
     # A value of 8 or more characters after a secret's name and "=" or ":".
@@ -119,6 +271,7 @@ _SECRET_PATTERNS = (
         ),
         r"\1[redacted secret]",
     ),
+    *_MORE_PATTERNS,
 )
 # The log file masker (backend/logging_config.py) runs this masker, then
 # its own rule for any name that ends like a secret's, which already masks
@@ -234,10 +387,10 @@ def redact_value(value: Any) -> tuple[Any, int]:
         return items, total
     if isinstance(value, dict):
         fields, total = {}, 0
-        secret_env = _secret_key(value.get("name"))
+        secret_env = _secret_key(value.get("name"), more=True)
         for key, item in value.items():
             if (
-                _secret_key(key) or (secret_env and key == "value")
+                _secret_key(key, more=True) or (secret_env and key == "value")
             ) and item is not None:
                 item, n = _REDACTED, int(item != _REDACTED)
             else:

@@ -33,7 +33,14 @@ from pathlib import Path
 
 # The field masker tool output goes through; reused so a quoted JSON field is
 # masked the same way in the log.
-from backend.agent.hygiene import _LOG_PATTERNS, _REDACTED, _redact_text_fields
+from backend.agent.hygiene import (
+    _LOG_PATTERNS,
+    _MORE_PATTERNS,
+    _NOT_A_NAME,
+    _REDACTED,
+    _redact_text_fields,
+    redact_secrets,
+)
 
 VALID_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -186,6 +193,17 @@ _HEADER_LINE = re.compile(
 # and a Slack app-level token.
 _BEARER = re.compile(r"\b(bearer)[ \t]+(?=\S*\d)(?!\[)[A-Za-z0-9._~+/=-]+", re.I)
 _APP_TOKEN = re.compile(r"\bxapp-[A-Za-z0-9-]{10,}")
+# A quoted value runs to the next quote on its line, so one not closed
+# before the next field's opening quote (DB_PASSWORD="a b API_TOKEN="...")
+# takes that field's name, and its value is left right after the mask's
+# closing quote: it is masked to its own closing quote or the end of the
+# line, when no other quote comes first (M1-248). Not after a mask, so a
+# value masked this way is not taken as another, and not one that starts
+# with ":", which makes the quoted value a field's name ("...": "...").
+_RAN_ON = re.compile(
+    rf"(?<!{re.escape(_REDACTED)})([\"']){re.escape(_REDACTED)}\1"
+    r"(?=[^\s\"',;&)\]}\[:])(?>[^\"'\\\x00-\x1f]+)(?=\1|[\r\n]|\Z)" + _NOT_A_NAME
+)
 
 
 def _cut_url(match: re.Match[str]) -> str:
@@ -207,7 +225,9 @@ def redact_log_text(text: str) -> str:
     host; the access log's intake and query tokens; quoted JSON fields
     with a secret's name (``hygiene``'s field masker) and the token shapes
     it knows; authorization and cookie header values; any value after a
-    name that ends like a secret's; bearer and Slack app-level tokens.
+    name that ends like a secret's; bearer and Slack app-level tokens;
+    then the forms tool text masks after its own patterns, and the value
+    a quoted value ran on to.
     """
     text = _SQL_PARAMETERS.sub("[parameters: masked]", text)
     # No space in the marker: the URL cut below reads up to a space.
@@ -218,7 +238,11 @@ def redact_log_text(text: str) -> str:
     text = _HEADER_LINE.sub(rf"\1\2{_REDACTED}", text)
     text = _KEY_VALUE.sub(_mask_value, text)
     text = _BEARER.sub(rf"\1 {_REDACTED}", text)
-    return _APP_TOKEN.sub(_REDACTED, text)
+    text = _APP_TOKEN.sub(_REDACTED, text)
+    # Last, so each only adds a mask: the forms tool text masks after its
+    # own rules, then the value a quoted value ran on to.
+    text = redact_secrets(text, _MORE_PATTERNS)[0]
+    return _RAN_ON.sub(rf"\1{_REDACTED}\1{_REDACTED}", text)
 
 
 def log_file_path(

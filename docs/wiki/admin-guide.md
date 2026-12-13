@@ -277,9 +277,12 @@ including literal password values in Kubernetes environment entries. In text,
 a value after a secret's name is masked when it is 8 or more characters long:
 `DB_PASSWORD=`, `DB_PASS=`, `SECRET_KEY_BASE=`, `FERNET_KEY:`,
 `{'password': '...'}`, `--password value`, a value alone on the next line
-under the name, and a YAML environment entry's value (`- name: DB_PASSWORD`,
-then `value:`). A URL's password, a `Cookie` or `Set-Cookie` header's cookies
-and a YAML block scalar under a secret's name are masked at any length. OpsMender
+under the name, a YAML environment entry's value (`- name: DB_PASSWORD`,
+then `value:`), and a URL's password. A `Cookie` or `Set-Cookie` header's
+cookies and a YAML block scalar under a secret's name are masked at any
+length. After the newer names (`DB_PASS`, `FERNET_KEY`, `ENCRYPTION_KEY`
+and the like) a value that is plainly a reference or a resource name
+(`${...}`, `arn:...`, `projects/...`) is kept. OpsMender
 checks the serialized result against a 64 KiB limit. Oversized output is
 replaced with a marker that records the original size. Operators and admins can
 read protected tool results in Activity, CSV exports, and live sessions.

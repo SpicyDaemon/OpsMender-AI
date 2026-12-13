@@ -1602,22 +1602,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under a secret's name, a YAML block scalar (`password: |`) and a value
   alone on the next line; and a YAML environment entry written as text
   (`- name: DB_PASSWORD`, then `value: ...`). `SECRET_KEY` and these names
-  are also masked as a JSON result's fields and as an environment entry's
-  name. A value after a name or a flag is masked, as before, at 8 or more
-  characters; a URL's password and a cookie header at any length. In the
-  log file, a quoted value that ran on to the next field's opening quote
-  no longer leaves that field's value showing. Every value masked
-  before is still masked, and masking a result again changes no more than
-  it did before. To keep it so, the new rules never mask a quote, a
-  backslash or a control character: a value holding a backslash or a
-  control character other than whitespace, and a cookie header or a YAML
-  block holding a quote, are kept whole; a quoted value holding the other
-  quote or a tab is masked up to it, as one without its closing quote is.
-  Masked too, though not a secret: a key's resource name after
-  `encryptionKey:`, an ExternalSecret's `secretKey` field in JSON, and
-  text written right after a masked quoted value in the log file. The log
-  file still keeps a YAML block scalar's lines and a Ruby hash's value:
-  its own rule masks the `|` or the `>` first.
+  also mask a JSON result's field and an environment entry's value when
+  it is a string of 8 or more characters (`{"TESTS_PASS": 41}` stays). A
+  value after a name or a flag, and a URL's password, is masked at 8 or
+  more characters, as before (a URL's password holding `,` or `;` is
+  kept); a cookie header and a YAML block scalar at any length. After
+  one of the new names a value that is plainly a reference or a resource
+  name (`${...}`, `$(...)`, `{{...}}`, `arn:...`, `projects/...`) is
+  kept. In the log file, a quoted value that ran on to the next field's
+  opening quote no longer leaves that field's value showing. Every value
+  masked before is still masked. Masking a result again, as Activity and
+  the audit API do, changes it only where it changed it before: the new
+  rules leave a dict's keys and its `name` field as the earlier rules mask
+  them, and a result the masking turns into valid JSON (a masked value
+  held a raw line break) is masked as JSON at once. The new rules never
+  mask a quote or a backslash, nor a control character other than a YAML
+  block's line breaks and indentation: a value holding a backslash or a
+  control character that is not whitespace, and a cookie header or a
+  YAML block holding a quote, are kept whole; a quoted value holding the
+  other quote or a tab is masked up to it. Masked too, though not a
+  secret: a value of 8 or more characters after a name ending in `_PASS`
+  in capitals (`FIRST_PASS=complete`, `BUILD_PASS=green-build-1234`);
+  prose after a cookie header's name (`cookie: SameSite=Lax is the
+  default`); a reference the exception above does not cover
+  (`--password $DB_PASSWORD`, `DB_PASS=$DB_PASS_FROM_VAULT`); a KMS
+  alias after `encryptionKey:`; an ExternalSecret's `secretKey` field in
+  JSON; `Set-Cookie` attributes; YAML lines indented under a secret's
+  block scalar; and in the log file, text written right after a masked
+  quoted value. The log file still keeps a YAML block scalar's lines and
+  a Ruby hash's value: its own rule masks the `|` or the `>` first.
 
 ## [1.3.0] - 2026-11-01
 

@@ -4,10 +4,12 @@ text addresses the assistant is flagged at intake and never acted on."""
 
 from __future__ import annotations
 
+import json
 import random
 import re
 import time
 import uuid
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,8 +18,7 @@ from sqlalchemy import select
 from backend import logging_config
 from backend.agent.hygiene import (
     _LOG_PATTERNS,
-    _MORE_PATTERNS,
-    _SECRET_PATTERNS,
+    _EARLIER_PATTERNS,
     UNTRUSTED_RULE,
     _redact_text_fields,
     addressed_to_assistant,
@@ -379,6 +380,105 @@ def test_masking_keeps_every_earlier_mask_and_masks_once():
     assert lost == [] and unstable == [], (lost[:3], unstable[:3])
 
 
+def _rep(unit: str, size: int, tail: str = "") -> str:
+    return unit * ((size - len(tail)) // len(unit)) + tail
+
+
+def _nest(size: int, tail: str = "'") -> str:
+    k = int((size / 2) ** 0.5)
+    names = "".join(" " * i + "password: |\n" for i in range(k))
+    return names + " " * (k + 1) + "a" * (size - len(names) - k - 2) + tail
+
+
+# M1-248: about 100 kB of each new rule's worst case, built from its
+# structure: wherever a run is followed by a check that can refuse, a long
+# run reaching that check and refused, repeated so many starts share it.
+_N = 100_000
+_M = "[redacted secret]"
+_LONG_SHAPES = {
+    "url-user-no-colon": _rep("-a", 62) + "://" + "u" * _N,
+    "url-port-digits": _rep("-a", 62) + "://u:" + "1" * _N + "a",
+    "url-backslash-late": "-a" * 31
+    + "://u:"
+    + "a" * (_N // 2)
+    + "\\"
+    + "b" * (_N // 2)
+    + "@",
+    "url-no-at": "-a" * 31 + "://u:" + "a" * _N,
+    "url-guard-run": "x://u:abc@" + "!" * _N + '": "',
+    "url-repeat": _rep("x://u:", _N),
+    "url-at-run": "a://u:" + _rep("x@", _N) + "/",
+    "cookie-spaces": "cookie:" + " " * _N + "x",
+    "cookie-colon-run": _rep("cookie:", _N),
+    "cookie-name-no-eq": "Cookie: " + "a" * _N,
+    "cookie-run-tab": _rep("Cookie: a=b ", _N, "\t"),
+    "cookie-run-backslash": _rep("Cookie: a=b ", _N, "\\"),
+    "cookie-run-guard": _rep("Cookie: a=b ", _N, '": "'),
+    "cookie-quoted-run": _rep("'Cookie: a=b ", _N),
+    "cookie-quoted-other": _rep("'Cookie: a=b\" ", _N),
+    "flag-dash": "--" + _rep("a-", _N) + "password abcdefgh1",
+    "flag-spaces": "--password" + " " * _N + "abcdefgh1",
+    "flag-caps": "--password " + "A" * _N + "x",
+    "flag-letters": "--password " + "a" * _N + "1",
+    "flag-run-backslash": "--password " + _rep("DB_PASS=", _N, "\\"),
+    "flag-repeat": _rep("--password ", _N),
+    "name-word": "DB" + "_" * _N + "PASS=abcdefghij",
+    "name-spaces": "DB_PASS" + " " * _N + "=abcdefghij",
+    "name-run-backslash": _rep("DB_PASS=", _N, "\\"),
+    "name-run-control": _rep("DB_PASS=", _N, "\x01"),
+    "name-run-guard": _rep("DB_PASS=", _N, '": "'),
+    "name-run-key-base": _rep("SECRET_KEY_BASE:", _N, "\\"),
+    "name-run-digits": _rep("TOKEN3=", _N, "\\"),
+    "name-quoted-run": _rep('DB_PASS="', _N),
+    "name-quoted-open": 'DB_PASS="' + "a" * _N + "\\",
+    "name-guard-punct": "DB_PASS=abcdefghij" + "." * _N + '": "',
+    "name-guard-escapes": "DB_PASS=abcdefghij" + _rep("\\u0020", _N) + "x",
+    "name-without-separator": _rep("DB_PASS", _N),
+    "pass-run-then-=": _rep("X_PASS", _N) + "=",
+    "pass-digits": "X_PASS" + "1" * _N + "x=",
+    "dash-key-run": _rep("a-key", _N) + ":",
+    "quoted-prefix": "'" + _rep("a-", _N) + "password': 'abcdefghij'",
+    "quoted-prefix-run": _rep("'a-a-a-a-", _N),
+    "quoted-dots": "'" + _rep("a.", _N),
+    "quoted-names": _rep("'password", _N),
+    "quoted-value-run": "'password': " + _rep("DB_PASS=", _N, "\\"),
+    "quoted-repeat": _rep("'password': '", _N),
+    "ruby-arrows": _rep("'password'=>", _N),
+    # 300 kB: refused and read again from each name, this shape takes about
+    # a second at 100 kB, and ten at 300 kB.
+    "block-comment-names": _rep("password: | #", 3 * _N // 2)
+    + "\n  "
+    + "a" * (3 * _N // 2)
+    + "'",
+    "block-nest": _nest(_N),
+    "block-nest-guard": _nest(_N, '\n": "x'),
+    # A block's indentation must not give back: the name line's text would
+    # read the spaces again from each shorter indentation.
+    "block-indent-run": " " * _N + ": |\n",
+    "block-many-lines": "password: |\n" + _rep("  abcdefgh\n", _N) + "  x'",
+    "block-colon-line": _rep("a: ", _N) + "|",
+    "block-names-line": _rep("password: x ", _N) + "password: |",
+    "block-names": _rep("password: |\n", _N),
+    "block-one-line": _rep("password:|", _N),
+    "next-run-backslash": "x_token:\n  " + _rep("DB_PASS=", _N, "\\"),
+    "next-repeat": _rep("x_token:\n  ", _N),
+    "next-spaces": "x_token:" + " " * _N + "\n  abcdefghij",
+    "env-run-backslash": "name: X_TOKEN\nvalue: " + _rep("DB_PASS=", _N, "\\"),
+    "env-repeat": _rep("name: X_TOKEN\nvalue:", _N),
+    "env-spaces": "name:" + " " * _N + "X_TOKEN\nvalue: abcdefghij",
+    "name-colons": _rep("name:", _N),
+    "ran-on-run": _rep("'" + _M + "'a", _N),
+    "ran-on-long": "'" + _M + "'" + "a" * _N + "\\",
+    "ran-on-other-quote": _rep("'" + _M + "'abc\" ", _N),
+    "guard-quote-run": "DB_PASS=abcdefghij " + _rep('"', _N),
+    "mask-run": _rep(_M, _N),
+    "bracket-run": "DB_PASS=" + _rep("[", _N),
+}
+# Shapes main's own log rules (its URL rules) take seconds on at 100 kB;
+# the log's twin below leaves them out (M1-248 follow-up).
+_MAIN_LOG_SLOW = {"flag-dash", "quoted-prefix", "quoted-dots", "dash-key-run"}
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -399,28 +499,12 @@ def test_masking_keeps_every_earlier_mask_and_masks_once():
             ("DB_PASSWORD=x" + "[redacted secret]") * 3_300, id="runs-into-masks"
         ),
         pytest.param(('password="abc ' + "\\x" * 20) * 2_000, id="escapes-no-close"),
-        # M1-248: a long run of what each new rule repeats.
-        pytest.param("x://u:" * 16_700, id="urls-without-at"),
-        pytest.param("a://" + "u" * 100_000 + ":p", id="url-long-user"),
-        pytest.param("a://u:" + "\\" * 100_000, id="url-backslash-run"),
-        pytest.param("'Cookie: a=b " * 7_700, id="quoted-cookie-headers"),
-        pytest.param("--password " * 9_100, id="flags-without-values"),
-        pytest.param("--" + "a-" * 50_000 + "password abcdefgh1", id="long-flag"),
-        pytest.param("DB_PASS" * 14_300, id="pass-names-without-separator"),
-        pytest.param("_PASS" * 20_000 + "=", id="pass-run-then-="),
-        pytest.param("password1" * 11_100, id="numbered-names"),
-        pytest.param("'a-" * 33_000, id="quoted-name-prefixes"),
-        pytest.param("password: |\n" * 8_400, id="block-names"),
-        pytest.param("password: |\n" + "  abcdefgh'" * 9_000, id="block-no-line-end"),
-        pytest.param("x_token:\n  " * 9_000, id="names-then-next-line"),
-        pytest.param("- name: X_TOKEN\n" * 6_300, id="env-names"),
-        pytest.param("DB_PASS=abcdefghij" + " " * 100_000 + '":', id="space-run"),
-        pytest.param("DB_PASS=" + "a\\" * 50_000, id="backslash-run"),
+        *(pytest.param(text, id=name) for name, text in _LONG_SHAPES.items()),
     ],
 )
 def test_masking_a_long_line_takes_linear_time(text):
     """M1-163: no input of 100 kB makes the key and value pattern backtrack
-    for long; a linear pass takes milliseconds."""
+    for long; a linear pass takes milliseconds. M1-248: nor any new rule."""
     started = time.perf_counter()
     redact_secrets(text)
     assert time.perf_counter() - started < 2
@@ -428,7 +512,7 @@ def test_masking_a_long_line_takes_linear_time(text):
 
 # M1-248: forms kept as written before. The rules before the card are
 # _SECRET_PATTERNS without its last entries, _MORE_PATTERNS.
-_BEFORE = _SECRET_PATTERNS[: len(_SECRET_PATTERNS) - len(_MORE_PATTERNS)]
+_BEFORE = _EARLIER_PATTERNS
 
 
 def _log_before(text: str) -> str:
@@ -517,8 +601,10 @@ def test_a_secret_in_a_form_kept_before_is_masked(line, secret):
 
 def test_secret_key_and_the_new_names_are_masked_as_a_dicts_fields():
     """M1-248: as a dict's key (a JSON result) or an environment entry's
-    name, SECRET_KEY and the new names are masked whole like the others; a
-    name that goes on past them, or ends in _pass in lower case, is kept."""
+    name, SECRET_KEY and the new names mask a string of 8 or more
+    characters, as in text. Kept: a shorter value or one that is not a
+    string ({"TESTS_PASS": 41} is a test result), a reference or a resource
+    name, a name that goes on past them, or ends in _pass in lower case."""
     result, count = redact_value(
         {
             "SECRET_KEY": "fixture-sk-0131",
@@ -536,6 +622,13 @@ def test_secret_key_and_the_new_names_are_masked_as_a_dicts_fields():
             "secret_key_ref": "db-credentials",
             "first_pass": 3,
             "db_pass": "lower case",
+            "TESTS_PASS": 41,
+            "ALL_PASS": True,
+            "secret_key": "short",
+            "encryption_key": "projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            "FERNET_KEY_1": "${FERNET_KEY}",
+            "secretKey": "arn:aws:kms:eu-west-1:000000000000:key/abc",
+            "diskEncryptionKey": {"kmsKeyName": "projects/p/cryptoKeys/k"},
         }
     )
     masked = "[redacted secret]"
@@ -556,7 +649,102 @@ def test_secret_key_and_the_new_names_are_masked_as_a_dicts_fields():
         "secret_key_ref": "db-credentials",
         "first_pass": 3,
         "db_pass": "lower case",
+        "TESTS_PASS": 41,
+        "ALL_PASS": True,
+        "secret_key": "short",
+        "encryption_key": "projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        "FERNET_KEY_1": "${FERNET_KEY}",
+        "secretKey": "arn:aws:kms:eu-west-1:000000000000:key/abc",
+        "diskEncryptionKey": {"kmsKeyName": "projects/p/cryptoKeys/k"},
     }
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # A: a key or an environment entry's name in a new form; the newer
+        # rules leave keys and names as the earlier ones mask them.
+        {"DB_PASS=abcdefghij": "hello"},
+        {"Cookie: sid=abc": "hello"},
+        {"--password abcdefgh1": "hello"},
+        {"name": "DB_PASS=abcdefghij", "value": "hello"},
+        '{"DB_PASS=abcdefghij": "hello"}',
+        # A': a key the earlier rules mask, read by the new names.
+        {"token=abcdefghij 2": "plain-value"},
+        {"token=abcdefghij key": "plain-value"},
+        [{"name": "token=abcdefghij 2", "value": "plain-value"}],
+        # B: a JSON escape between a new mask and '": "'.
+        'x "DB_PASS=abcdefghij \\u005f": "hello world"',
+        'x "--password abcdefgh1 \\u0020": "hello world"',
+        # C: text a first masking turns into JSON.
+        '{"password": "line1\nline2", "SECRET_KEY": "s3cr3t\\\\value"}',
+        '{"password": "a\nb", "SECRET_KEY": "short"}',
+        '{"password": "a\nb", "x": {"name": "DB_PASS", "value": "fixture-pw-0151"}}',
+    ],
+)
+def test_masking_a_structure_again_changes_nothing(value):
+    """M1-248 review: Activity and the audit API mask stored results again
+    on read. For these the earlier rules' second masking changes nothing,
+    so the new rules' must not either: a dict's keys and its "name" field
+    are masked by the earlier rules only, the new names never read a name
+    holding the mask's words, the guard reads JSON escapes, and text the
+    masking turns into JSON is masked as JSON at once."""
+    before = redact_value(value, more=False)[0]
+    assert redact_value(before, more=False)[0] == before
+    once = redact_value(value)[0]
+    assert redact_value(once) == (once, 0)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Would be masked if a double-quoted value could hold a single quote:
+        # the new rules never mask a quote, so a later masking reads the
+        # same quotes.
+        'DB_PASS="it\'s a pass phrase"',
+        # Would be masked if a name right after "]" were read: a mask ends
+        # in "]", and a name after one must read as it did before the mask.
+        "[note]DB_PASS=fixture-pw-0152",
+        "[note]'password': 'fixture-pw-0153'",
+        # Would be masked if a YAML block could hold a quote.
+        'password: |\n  say "fixture-pw-0155"\n',
+    ],
+)
+def test_values_the_new_rules_keep_on_purpose(line):
+    """M1-248: the conservative choices, each pinned by a row."""
+    assert redact_value(line) == (line, 0)
+
+
+@pytest.mark.parametrize(
+    ("line", "masked"),
+    [
+        # The value rules run before the cookie header's: a new name's quoted
+        # value that starts with a header is masked whole.
+        ('TESTS_PASS="Cookie: sid=fixture-ck-0156"', 'TESTS_PASS="[redacted secret]"'),
+        # The cookie header's rule runs before the YAML block's and the next
+        # line's: a name inside a header is the header's text, masked with it,
+        # and the lines after it are not read as its value.
+        (
+            "Set-Cookie: s=abc password: |\n  fixture-pw-0157\n",
+            "Set-Cookie: [redacted secret]\n  fixture-pw-0157\n",
+        ),
+        (
+            "Set-Cookie: s=abc x_token:\n  fixture-tok-0158",
+            "Set-Cookie: [redacted secret]\n  fixture-tok-0158",
+        ),
+    ],
+)
+def test_the_new_rules_run_in_their_order(line, masked):
+    """M1-248: where two of the new rules read the same text, the one that
+    runs first decides what is masked."""
+    assert redact_value(line)[0] == masked
+
+
+def test_the_log_keeps_a_run_on_value_that_holds_the_other_quote():
+    """M1-248: the log file's run-on value is masked only when no other
+    quote comes first, so the new step never masks a quote either."""
+    line = 'DB_PASSWORD="abcdefgh x API_TOKEN="ijkl\'mnop" end'
+    assert redact_log_text(line) == _log_before(line)
 
 
 @pytest.mark.parametrize(
@@ -586,15 +774,14 @@ def test_the_log_file_masks_these_forms_too(line, secret):
 @pytest.mark.parametrize(
     "text",
     [
-        pytest.param('"[redacted secret]"x' * 5_300, id="masks-then-text"),
-        pytest.param("'[redacted secret]'" + "a" * 100_000, id="long-run-on"),
-        pytest.param("DB_PASS=abcdefghij" + " " * 100_000 + '":', id="space-run"),
-        pytest.param("- name: X_TOKEN\n" * 6_300, id="env-names"),
+        pytest.param(text, id=name)
+        for name, text in _LONG_SHAPES.items()
+        if name not in _MAIN_LOG_SLOW
     ],
 )
 def test_the_log_file_masks_a_long_line_in_linear_time(text):
-    """M1-248: the two steps the log file's masking gained take
-    milliseconds on 100 kB."""
+    """M1-248: the log file masks each of those 100 kB inputs in linear time
+    (main's own URL rules are quadratic on four of them, left out)."""
     started = time.perf_counter()
     redact_log_text(text)
     assert time.perf_counter() - started < 2
@@ -612,6 +799,12 @@ def test_the_log_file_masks_a_long_line_in_linear_time(text):
         "git@github.com:org/repo.git",
         "see https://example.com/a:b@c",
         "postgresql://app@db/app",
+        "amqp://guest:guest@rabbit:5672/",
+        # A reference or a resource name after a new name.
+        "ENCRYPTION_KEY=arn:aws:kms:eu-west-1:000000000000:key/abc",
+        "encryptionKey: projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        "FERNET_KEY: ${FERNET_KEY}",
+        "{'SECRET_KEY_BASE': '{{ .Values.skb }}'}",
         "https://example.com:8443?next=ops@example.com",
         # A cookie named in prose or a setting.
         "cookie: not set",
@@ -702,6 +895,20 @@ def test_a_value_the_new_rules_leave_is_not_masked_in_part(line, masked):
         "token://a:;abcdefghij=]@OLD",
         '"postgres://app:ab\\cdefgh@db [redacted secret]": "x"',
         'postgres://:true@db:5432&DB_PASSWORD2=$abcdefghij,z\\"  @',
+        # The order of the rules: a flag's value holding a cookie header that
+        # hid a second one, a cookie header holding a YAML block's name line
+        # that hid a nested block, more after a value on the next line that a
+        # cookie header's mask takes away.
+        "--password https://h/?h=Cookie: a=b\tx -H 'Cookie: sid=abcdefghij'",
+        "-H 'cookie:s=abc client_secret: |\n  ab cd' secretKey: |\n    abcdefghij\n",
+        "x_token:\n  Set-Cookie:--no-password=\xa0more",
+        # A URL password a value the earlier rules read would reach (short,
+        # or holding a comma); a refused value hiding a flag whose own name
+        # a later rule masks, found by the next round.
+        "token://:--@(",
+        "CLIENT_SECRET: a://:a,abcdefghij:@h next",
+        '{"PGPASSWORD"=>abcdefghijkl}--db-password\t`:klmnopqrst\\`--PASSWORD '
+        '"postgresql://u:abcdefghij@h/x',
         '--secret="<password>\'|": "--token  a=b" CLIENT_SECRET": "  valueFrom: |'
         '  # c\n   \\abcdefghij\n    --klmnopqrst"}\n    /uvwxyzabcd":\n  }',
         'token:"PASSWORD": "Cookie:  sab abcdefghij\n    t=x\'klmnopqrst":": "y"}',
@@ -712,23 +919,31 @@ def test_masking_the_new_forms_again_changes_nothing(line):
     rules were written. The field rule reads a quoted string that ends in a
     mask, before '": "', as a field named like a secret; a quote, backslash
     or tab a mask removes, or a mask next to a name, changes what a rule
-    reads on the second masking."""
+    reads on the second masking. Where the earlier rules' second masking
+    changes nothing, neither may the new rules'."""
+    before = redact_value(line, more=False)[0]
+    assert redact_value(before, more=False)[0] == before
     once = redact_value(line)[0]
     assert redact_value(once) == (once, 0)
-    logged = redact_log_text(line)
-    assert redact_log_text(logged) == logged
+    log_before = _log_before(line)
+    if _log_before(log_before) == log_before:
+        logged = redact_log_text(line)
+        assert redact_log_text(logged) == logged
 
 
-def _forms(rng: random.Random) -> tuple[str, list[str]]:
+def _forms(rng: random.Random) -> tuple[Any, list[str]]:
     """Text of one to five fields in the forms M1-248 masks and next to them
     (names old and new, quoted names, flags, URLs, cookie headers, YAML
-    block scalars and env entries, values on the next line), each secret
-    value marked so it can be found."""
+    block scalars and env entries, values on the next line, JSON escapes
+    before '": "'), or a dict or JSON text whose keys and env names are
+    such text or hold the mask's words, sometimes with a raw line break
+    that only a first masking takes out. Each secret value is marked."""
     names = ["password", "DB_PASSWORD", "x_token", "secretKey", "DB_PASSWORD2"]
     names += ["DB_PASS", "SECRET_KEY", "SECRET_KEY_BASE", "FERNET_KEY", "user"]
     names += ["ENCRYPTION_KEY", "first_pass", "PASS", "OLDPWD", "description"]
     seps = ["=", ": ", " => ", ":\n  ", ": |\n  ", ": >-\n    ", ":"]
     ends = [" ", ", ", "\n", "\n  ", '": "', "'}", ")", "", "\t", "&"]
+    ends += [' \\u005f": "x"', '\\u0020": "x"']
     decor = ["", "", "ab ", "x'", 'x"', "[", "\\", ":", "@", "[redacted secret]"]
     secrets: list[str] = []
 
@@ -738,53 +953,74 @@ def _forms(rng: random.Random) -> tuple[str, list[str]]:
         secrets.append(f"Q{len(secrets):03d}zzzzz")
         return rng.choice(decor) + secrets[-1] + rng.choice(decor)
 
-    parts = ["> "]
-    for _ in range(rng.randint(1, 5)):
+    def field() -> str:
         q = rng.choice(["", "", '"', "'"])
         close = rng.choice([q, q, "", '"', "'"])
         kind = rng.randrange(6)
         name = rng.choice(names)
         if kind == 0:
-            field = name + rng.choice(seps) + q + value() + close
-        elif kind == 1:
-            field = q + name + q + rng.choice(seps) + q + value() + close
-        elif kind == 2:
+            return name + rng.choice(seps) + q + value() + close
+        if kind == 1:
+            return q + name + q + rng.choice(seps) + q + value() + close
+        if kind == 2:
             flag = rng.choice(["--password", "--client-secret", "--no-password"])
-            field = flag + rng.choice([" ", "  ", "="]) + q + value() + close
-        elif kind == 3:
-            field = rng.choice(["redis", "https"]) + "://u:" + value() + "@h/p"
-        elif kind == 4:
-            field = rng.choice(["", "-H '"]) + "Cookie: s=" + value() + close
+            return flag + rng.choice([" ", "  ", "="]) + q + value() + close
+        if kind == 3:
+            return rng.choice(["redis", "https"]) + "://u:" + value() + "@h/p"
+        if kind == 4:
+            return rng.choice(["", "-H '"]) + "Cookie: s=" + value() + close
+        return f"- name: {name}\n  value: {q}{value()}{close}"
+
+    if rng.random() < 0.6:
+        text = "> " + "".join(
+            field() + rng.choice(ends) for _ in range(rng.randint(1, 5))
+        )
+        return text, secrets
+    keys = names + ["token=[redacted secret] 2", "x [redacted secret] key"]
+    data: dict[str, Any] = {}
+    for _ in range(rng.randint(1, 4)):
+        key = rng.choice([rng.choice(keys), field()])
+        if rng.random() < 0.3:
+            data.setdefault("env", []).append({"name": key, "value": value()})
         else:
-            field = f"- name: {name}\n  value: {q}{value()}{close}"
-        parts.append(field + rng.choice(ends))
-    return "".join(parts), secrets
+            data[key] = rng.choice([value(), value(), 41, True, [value()]])
+    if rng.random() < 0.5:
+        return data, secrets
+    text = json.dumps(data)
+    if rng.random() < 0.5:
+        text = text.replace(", ", ', "password": "a\nb", ', 1)
+    return text, secrets
 
 
 def test_the_new_forms_keep_every_earlier_mask_and_mask_once():
-    """M1-248: over 20,000 generated texts in these forms, every value the
-    rules before the card mask is masked now, in tool text and in the log
-    file, and masking the result again changes it only where it changed
-    the earlier result too."""
+    """M1-248: over 20,000 generated texts, dicts and JSON texts in these
+    forms, every value the rules before the card mask (redact_value with
+    more=False, which masks as main 2f3f4f7f does) is masked now, in tool
+    text and in the log file; and masking the result again changes it only
+    where masking the earlier result again changed that too."""
     rng = random.Random(248)
     cases = [_forms(rng) for _ in range(20_000)]
+    texts = [(value, secrets) for value, secrets in cases if isinstance(value, str)]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(logging_config, "_MORE_PATTERNS", ())
         patch.setattr(logging_config, "_RAN_ON", re.compile(r"()(?!)"))
-        logged_before = [redact_log_text(text) for text, _ in cases]
+        logged_before = [redact_log_text(text) for text, _ in texts]
         twice_before = [redact_log_text(text) for text in logged_before]
     lost, unstable = [], []
-    for (text, secrets), log_before, log_twice in zip(
-        cases, logged_before, twice_before
-    ):
-        before = _redact_text_fields(text, _BEFORE)[0]
-        once, logged = redact_value(text)[0], redact_log_text(text)
-        for earlier, now in ((before, once), (log_before, logged)):
-            if any(s not in earlier and s in now for s in secrets):
-                lost.append(text)
+    for value, secrets in cases:
+        before = redact_value(value, more=False)[0]
+        once = redact_value(value)[0]
+        if any(s not in repr(before) and s in repr(once) for s in secrets):
+            lost.append(value)
         if redact_value(once)[0] != once:
-            if _redact_text_fields(before, _BEFORE)[0] == before:
-                unstable.append(text)
+            if redact_value(before, more=False)[0] == before:
+                unstable.append(value)
+    for (text, secrets), log_before, log_twice in zip(
+        texts, logged_before, twice_before
+    ):
+        logged = redact_log_text(text)
+        if any(s not in log_before and s in logged for s in secrets):
+            lost.append(text)
         if redact_log_text(logged) != logged and log_twice == log_before:
             unstable.append(text)
     assert lost == [] and unstable == [], (lost[:3], unstable[:3])

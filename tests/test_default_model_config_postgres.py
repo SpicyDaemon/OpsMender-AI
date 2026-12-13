@@ -10,8 +10,10 @@ and leave one default, the last one, none failing. A writer that does not
 take turns (the release before, still running during a rolling upgrade,
 or SQL by hand) and chooses an existing config leaves one default too; one
 that inserts a new default meanwhile makes this release's choice fail on
-the index, which the routes answer with 409. Run with PART4_PG_URL pointed
-at a disposable database. The URL is not logged.
+the index, which the routes answer with 409. A change of default and an AI
+session start that wait for the same row both finish: the change locks the
+workspace's configs in id order, as the session start does (M1-236). Run
+with PART4_PG_URL pointed at a disposable database. The URL is not logged.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from backend.db.models import Base, ModelConfig, Organization
 from backend.db.repos import ModelConfigRepo
+from backend.llm.selection import choose_model_for_incident_service
 
 pytestmark = pytest.mark.integration
 
@@ -400,3 +403,100 @@ async def test_a_writer_that_does_not_take_turns(pg, other):
             with pytest.raises(IntegrityError):
                 await task
             assert await _default_names(factory, org_id) == ["inserted"]
+
+
+# ---------------------------------------------------------------------------
+# A change of default and an AI session start (M1-236)
+# ---------------------------------------------------------------------------
+
+# A statement that waits longer fails instead of hanging the run.
+STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '10s'"
+
+
+@pytest.mark.parametrize("change", ["chooses", "saves"])
+@pytest.mark.parametrize("first", ["the session start", "the change"])
+async def test_a_change_of_default_and_a_session_start_both_finish(pg, first, change):
+    """An AI session start locks a workspace's configs in id order. An edit
+    of the middle one is open, and the session start and a change of default
+    wait for it, the one named first before the other. The change used to
+    update the rows in the order its scan met them, here the highest id
+    first, and once the edit committed the two waited on each other and
+    PostgreSQL cancelled one as a deadlock. The change now locks them in id
+    order first. "saves" is PUT /config/model of the config with the highest
+    id: its row is written before the default is chosen."""
+    engine, factory = pg
+    org_id = await _workspace(factory, "Default change and session start")
+    base = uuid.uuid4().int & ~0xFFFF
+    low, middle, high = (uuid.UUID(int=base + n) for n in (1, 2, 3))
+    async with engine.begin() as connection:
+        # Added and named in the reverse of id order.
+        await connection.execute(
+            CONFIGS.insert(),
+            [
+                {
+                    "id": config_id,
+                    "org_id": org_id,
+                    "name": name,
+                    "provider": "ollama",
+                    "model_id": "m",
+                    "is_default": config_id == low,
+                }
+                for config_id, name in (
+                    (high, "a-high"),
+                    (middle, "b-middle"),
+                    (low, "c-low"),
+                )
+            ],
+        )
+    pids: dict[str, list[int]] = {"the session start": [], "the change": []}
+
+    async def session_start() -> None:
+        async with factory() as db:
+            await db.execute(sa.text(STATEMENT_TIMEOUT))
+            pid = await db.scalar(sa.text("SELECT pg_backend_pid()"))
+            pids["the session start"].append(pid)
+            chosen = await choose_model_for_incident_service(
+                db, org_id, service_id=None, respect_capacity=True
+            )
+            assert chosen is not None
+            await db.commit()
+
+    async def change_the_default() -> None:
+        async with factory() as db:
+            await db.execute(sa.text(STATEMENT_TIMEOUT))
+            # PostgreSQL chooses the order a scan meets rows in. Without
+            # sequential and bitmap scans it reads them through the
+            # (org_id, name) index, in name order: here the highest id first.
+            await db.execute(sa.text("SET LOCAL enable_seqscan = off"))
+            await db.execute(sa.text("SET LOCAL enable_bitmapscan = off"))
+            pid = await db.scalar(sa.text("SELECT pg_backend_pid()"))
+            pids["the change"].append(pid)
+            if change == "saves":
+                await ModelConfigRepo.upsert(
+                    db, org_id, name="a-high", provider="ollama", model_id="m"
+                )
+            await ModelConfigRepo.set_default(db, org_id, high)
+            await db.commit()
+
+    starts = {"the session start": session_start, "the change": change_the_default}
+    order = [first, *(name for name in starts if name != first)]
+    tasks: list[asyncio.Task] = []
+    async with engine.connect() as edit:
+        await edit.execute(
+            CONFIGS.update()
+            .where(CONFIGS.c.id == middle)
+            .values(max_tokens=CONFIGS.c.max_tokens + 1)
+        )
+        try:
+            for name in order:
+                tasks.append(asyncio.create_task(starts[name]()))
+                await _until_waiting(engine, pids[name])
+        finally:
+            await edit.commit()
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True), 30
+            )
+
+    failed = [result for result in results if isinstance(result, BaseException)]
+    assert not failed, failed
+    assert await _default_names(factory, org_id) == ["a-high"]

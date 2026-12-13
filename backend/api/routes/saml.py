@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.auth import create_access_token, hash_password
 from backend.api.deps import get_db
+from backend.api.routes.sso import is_sso_source, link_existing_account
 from backend.auth.signin_throttle import sign_in_attempt
 from backend.auth.saml import (
     SAMLError,
@@ -294,6 +295,8 @@ async def _saml_acs(slug: str, request: Request, db: AsyncSession):
             role=saml_row.default_role,
             primary_org_id=org.id,
         )
+    elif not is_sso_source(user.auth_source):
+        user = await link_existing_account(db, user, org, auth_source)
     elif user.auth_source != auth_source:
         user = (
             await UserRepo.update_fields(db, user.id, auth_source=auth_source) or user

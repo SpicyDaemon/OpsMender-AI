@@ -288,7 +288,12 @@ class WorkflowExecutor:
                 # An approved step runs with the parameters the request
                 # holds, which name the target read before asking (M1-152).
                 inputs = asked_parameters(resolution.request, inputs)
-                if resolution.request.status != "approved":
+                # An approval read after a Stop carries the Stop as its block
+                # reason and is not run (M1-231).
+                if (
+                    resolution.request.status != "approved"
+                    or resolution.block_reason is not None
+                ):
                     guidance = (resolution.guidance or "").strip()
                     reason = resolution.block_reason or (
                         f"Workflow step approval {resolution.request.status}"

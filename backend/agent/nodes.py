@@ -1613,7 +1613,11 @@ def _build_tier_gate(
                 )
                 if req_status == "rejected":
                     rejected_now.append(rejected_record(resolution.request.action))
-                if req_status == "approved":
+                # A wait the session's end cut short carries a block reason
+                # whatever the answer was, so an approval or a redirect read
+                # after a Stop is blocked like any other (M1-231).
+                answer = req_status if resolution.block_reason is None else None
+                if answer == "approved":
                     # The call runs with the parameters the request holds:
                     # with a target read before asking, they name what the
                     # operator saw (M1-152).
@@ -1626,9 +1630,7 @@ def _build_tier_gate(
                             "approval_request_id": str(resolution.request.id),
                         }
                     )
-                elif (
-                    req_status == "redirected" and redirect_count < MAX_TIER1_REDIRECTS
-                ):
+                elif answer == "redirected" and redirect_count < MAX_TIER1_REDIRECTS:
                     # Operator steered the AI. Abandon the rest of this plan
                     # pass and loop back to the plan node with the guidance in
                     # context - the conditional edge after tier_gate routes on
@@ -1650,11 +1652,11 @@ def _build_tier_gate(
                         update["operator_guidance"] = [guidance]
                     return update
                 else:
-                    # rejected, expired, or a redirect past the loop cap.
+                    # rejected, expired, ended, or a redirect past the loop cap.
                     block_reason = resolution.block_reason or _tier_block_reason(
                         req_status
                     )
-                    if req_status == "redirected":
+                    if answer == "redirected":
                         block_reason = (
                             f"Maximum Tier 1 redirects reached "
                             f"({MAX_TIER1_REDIRECTS}); redirect loop stopped."

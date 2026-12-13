@@ -546,6 +546,14 @@ class Incident(Base):
 
     sessions: Mapped[list[Session]] = relationship(back_populates="incident")
 
+    __table_args__ = (
+        # The incident list (M1-255): the first gives its page in update
+        # order, the second holds every column of its counts by status and
+        # severity.
+        Index("ix_incidents_org_updated_created", "org_id", "updated_at", "created_at"),
+        Index("ix_incidents_org_status_severity", "org_id", "status", "severity"),
+    )
+
 
 class SAMLAssertionReplay(Base):
     """Accepted assertion IDs, shared across workers for the assertion lifetime."""

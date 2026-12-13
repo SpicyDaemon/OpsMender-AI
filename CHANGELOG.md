@@ -281,6 +281,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and 2, and a Tier 1 session with no approval service, are unchanged: a
   later round there runs only reads and asks nobody. Adds the nullable
   `approval_requests.evidence` column (migration `b6c7d8e9f0a1`).
+- The incident list's default request and its counts by status and
+  severity no longer read every incident. Two indexes on the incidents
+  table serve them: `ix_incidents_org_updated_created` (workspace, last
+  update, creation) gives the list's page in its order, and
+  `ix_incidents_org_status_severity` (workspace, status, severity) holds
+  every column of the counts, which are read from the index alone.
+  Measured with 50,000 incidents in one workspace, the two statements of
+  the dashboard's request took 4.2 ms instead of 18.7 ms on PostgreSQL,
+  and 2.7 ms instead of 35 ms on SQLite. A filtered request whose few
+  matches are all old, such as the dashboard's request for the "Critical,
+  open" card when one to three critical incidents are open and all are
+  old, can still read every incident of the workspace on PostgreSQL, at
+  about its earlier cost. On SQLite a search, a source, service or team
+  filter, or a report, that matches few of a large workspace's incidents
+  now reads them through an index, and some are slower: a search that
+  matches nothing took 182 ms instead of 134 ms, and the response report
+  of 30 days 31 ms instead of 16 ms. Each new incident and each change of
+  one also writes the two indexes (on PostgreSQL, a change of an
+  incident, which always moves its last update, also adds an entry to its
+  other indexes). Migration `66f330764b86` creates them and changes no
+  row; on PostgreSQL the incidents table takes no writes until the
+  upgrade commits, and reads go on. The downgrade drops them. A SQLite
+  evaluation database created before this release does not get them at
+  `opsmender serve`.
 
 ### Fixed
 
@@ -443,6 +467,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this release gets no index (`opsmender serve` builds SQLite from the
   models and adds no index to an existing table); there the writers keep
   one default as before, and the doctor still names a workspace with two.
+- A change of the default model config and an AI session start in the
+  same workspace can no longer deadlock on PostgreSQL. The session start
+  locks the workspace's model configs in id order, while a change of the
+  default (the Models page's Default button, saving the default model
+  config, or `opsmender config model set`) wrote them in whatever order
+  PostgreSQL met them. When both waited for a config that a third
+  transaction held, such as an edit of it, each could then wait for the
+  other, and PostgreSQL cancelled one of them: the change failed (500 from
+  the API) or the session start did. A change of the default now locks the
+  workspace's configs in id order before it writes any, and on PostgreSQL
+  clears only the configs it locked. SQLite takes no row locks, so there
+  it still clears every config of the workspace as it finds them when it
+  writes, as before.
 - `OPSMENDER_SECRET_KEY` written only in the env file is now in force
   outside Docker, as `.env.example` suggests, for the server and every
   command alike. Before, it was read from the process environment only,
@@ -1238,6 +1275,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out its session, a waiting one included; when another answer or an
   expiry lands just before its own, it names that status, where it named
   its own decision.
+- An AI session no longer calls a tool after a Stop. The Stop cancels the
+  app's run on a single-process install, but not a run on a distributed
+  worker, and nothing in that run read the session before a tool call: each
+  call it still had to make was sent after the Stop, an approved action
+  included. The app's run now reads its session before each tool call of its
+  plans, at every tier, and before each step of a Skill's own workflow, as a
+  CLI run does. Once a person has stopped or cancelled the session, or it no
+  longer exists, the call is not sent, and the audit log records its end
+  with "the session was stopped; the call was not sent". A read that fails
+  lets the call run as before and logs a warning. The undo calls of the Tier
+  0 automatic rollback are not checked this way. No rollback, the automatic
+  one or one an administrator starts, undoes a call that was not sent. An
+  approval answered just before a Stop was also handed to the run waiting on
+  it, which read it at its next check, about a second later, and ran the
+  action, planned again on a redirect, or ran the step of a Skill workflow.
+  Such a wait now ends as a wait the Stop cut short does, whatever the
+  answer was: the action is blocked with "the session was stopped during the
+  approval wait" as its reason (a cancel, and for a CLI run an Override, is
+  named the same way), the request keeps the answer as it was given and the
+  session stays as the Stop left it. A CLI run records such an action as
+  blocked, where it recorded its call as not sent. A call already in flight
+  when the Stop lands still completes. A run on a worker still asks the
+  model for its summary after a Stop and then writes its own end over the
+  stopped session, as before, and an Override does not end such a run.
 - With `OPSMENDER_MCP_JSON_SYNC` on, saving or deleting an MCP server no
   longer leaves `mcp.json` as it was while one server's stored environment
   values cannot be read with this server's secret key. The export failed
@@ -1615,6 +1676,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `secret_name`), `OLDPWD`, and an empty `DB_PASSWORD=` followed by
   another line are kept as written. The server's log file already masked
   these names, and its masking is unchanged.
+- OIDC and SAML sign-in no longer link an account with MFA to the
+  provider. Both find the account by the email the provider signs in, and
+  an existing account that did not sign in through that provider was
+  linked to it with no MFA check, no audit entry and nothing said to its
+  owner, so an admin who could change the SSO settings, by session or by
+  API token, could point them at a provider of their own and sign in as
+  any user, past their MFA. Such a sign-in is now refused (HTTP 403,
+  "This account is protected by MFA, so single sign-on can't link it.")
+  before anything about the account changes. Its owner can turn MFA off
+  under Profile & Settings, or an admin can reset its MFA from People,
+  which is audited and told to them; the next sign-in through the
+  provider then links it. A link that goes ahead now writes one
+  `sso_account_linked` audit entry in the same transaction, naming the
+  account by id with its earlier and new auth method, and tells the user
+  in their Inbox, under Account (a user who muted Account gets no notice;
+  the entry is still written). An MFA setup the account started and never
+  confirmed is removed by the link, and an SSO account can no longer
+  confirm one (HTTP 400, as setting one up already was): confirmed, it
+  showed MFA on while no sign-in asked for it. A first sign-in that
+  creates an account is unchanged, and so is an account that already
+  signs in through OIDC or SAML, also through the other protocol or after
+  the workspace slug changed: it is not linked again, refused or recorded.
+  An admin locked out of MFA can no longer get back in through OIDC or
+  SAML sign-in.
 
 ## [1.3.0] - 2026-11-01
 

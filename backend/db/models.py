@@ -633,6 +633,11 @@ class Session(Base):
     ended_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # The app process that runs the session, an ``app_processes`` id written
+    # as the session becomes active there (M1-270). No foreign key: a process
+    # that is gone must stay distinguishable from none recorded (NULL: a row
+    # from an earlier release, the demo seed, a distributed deployment).
+    runner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
 
     incident: Mapped[Incident | None] = relationship(back_populates="sessions")
     workflow_profile: Mapped["WorkflowProfile | None"] = relationship()
@@ -642,6 +647,24 @@ class Session(Base):
     audit_entries: Mapped[list[AuditEntry]] = relationship(back_populates="session")
     approval_requests: Mapped[list[ApprovalRequest]] = relationship(
         back_populates="session"
+    )
+
+
+class AppProcess(Base):
+    """An app process that runs AI sessions, and when it was last seen
+    (M1-270). The process writes ``last_seen_at`` with the database's clock
+    every few seconds and deletes its row when it shuts down in order. It
+    belongs to no workspace: one process runs every workspace's sessions."""
+
+    __tablename__ = "app_processes"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)  # server | cli
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
     )
 
 

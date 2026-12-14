@@ -173,17 +173,22 @@ async def _lifespan(app: FastAPI):
             )
 
     if deployment.mode == "monolith":
-        # A monolith runs every AI session in this one process, so sessions
-        # still marked active were cut off when the last process stopped and
-        # keep holding their model slots. Release them before the queue drain
+        # A monolith runs AI sessions in its own process, and other app
+        # processes may share the database. It records itself first, so every
+        # session it makes active names a process the others can see alive
+        # (M1-270). Then the sessions whose process is gone, which keep
+        # holding their model slots, are released before the queue drain
         # starts. In distributed mode sessions run on workers that may still
-        # be up, so nothing is released here.
+        # be up, so nothing is recorded or released here.
+        from backend.services.app_processes import start_runner
+
+        heartbeat = await start_runner(factory)
         try:
             from backend.services.session_orchestration import (
                 release_interrupted_sessions,
             )
 
-            await release_interrupted_sessions(factory)
+            await release_interrupted_sessions(factory, own_id=heartbeat.id)
         except Exception as exc:  # noqa: BLE001
             import logging
 
@@ -333,6 +338,16 @@ async def _lifespan(app: FastAPI):
 
         await asyncio.gather(*session_tasks, return_exceptions=True)
 
+    # Its row goes once its session tasks have ended: the sessions it still
+    # holds are released at once by the other processes or by the next
+    # start (M1-270). Before the background tasks and schedulers are
+    # cancelled: on SQLite a query a cancellation cuts off keeps its lock.
+    # A session the queue drain admits after this carries an id with no row,
+    # so it is released at once too.
+    from backend.services.app_processes import forget_runner, stop_runner
+
+    await stop_runner()
+
     background_tasks = list(getattr(app.state, "background_tasks", set()))
     for task in background_tasks:
         task.cancel()
@@ -350,6 +365,7 @@ async def _lifespan(app: FastAPI):
 
     for stop in reversed(scheduler_stoppers):
         await stop()
+    forget_runner()
     await engine.dispose()
     app.state.engine = None
 

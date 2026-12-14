@@ -52,6 +52,29 @@ are each claimed per row before they run, and a claim lasts one interval, so
 every job runs once across all processes and a process that dies mid-run
 hands its job to another after that interval. SQLite serves one process.
 
+An AI session runs in the app process that starts it, or, for a queued
+session, in the process whose queue sweep admits it. Each process that runs
+sessions (every monolith instance, each `uvicorn` worker, and a Tier 1
+`opsmender run`) records itself in the database's `app_processes` table and
+writes a heartbeat there every 15 seconds, with the database's clock, and
+each session records the process that runs it. A starting, scaling or
+rolling instance leaves the sessions the other instances run. When a process
+shuts down in order it deletes its record, and its sessions that are still
+running or waiting for an approval are stopped at once, at the next start or
+by any instance's queue sweep (every 30 seconds by default). When one
+crashes, its sessions are stopped once its heartbeat is 90 seconds old on
+the database's clock, by an instance whose own heartbeats have come on time
+for 90 seconds and whose last one is recent, measured on its own steady
+clock and on the database's. So a database outage does not make live
+instances stop each other's sessions, and neither do processes that slept
+together on one host (a laptop, a suspended virtual machine): after waking,
+a process judges nothing until it has written on time for 90 seconds again.
+A process whose host slept, or was cut off from the database, for over 90
+seconds is still judged gone by the instances on other hosts, as after a
+crash, and so is a process on a woken host that cannot write its heartbeat
+for 90 seconds, even by a process on its own host. The hosts' wall clocks
+are never read. In distributed mode nothing is recorded or stopped this way.
+
 SQLite, the standalone binary's default database, serves one app process. That
 process takes incoming alerts one at a time, so identical alerts that arrive
 together open one incident. Several app processes on one database, the

@@ -1700,6 +1700,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the workspace slug changed: it is not linked again, refused or recorded.
   An admin locked out of MFA can no longer get back in through OIDC or
   SAML sign-in.
+- A tool result now masks secrets in forms that were kept as written: a
+  URL's password (`postgres://app:...@db`), a flag's value in the next word
+  (`--password ...`, `--token ...`, `--client-secret ...`), and a value
+  after a secret's name with a number (`DB_PASSWORD2`, `TOKEN_3`), a name
+  that ends in `_PASS` in capitals (`DB_PASS`, `SMTP_PASS`),
+  `SECRET_KEY_BASE`, `FERNET_KEY` or `ENCRYPTION_KEY`, written `NAME=...`,
+  `NAME: ...` or as a quoted JSON field, where `SECRET_KEY` is now masked
+  too. As a dict's key or an environment entry's name, these names and
+  `SECRET_KEY` mask a string value. Each value is replaced with
+  `[redacted secret]` when it is 8 or more characters long, as after the
+  older names. After the newer names and flags, a value that is plainly a
+  reference or a resource name (`${...}`, `$(...)`, `{{...}}`, `arn:...`,
+  `projects/...`) is kept, and so is help text (`--token string`,
+  `--password PASSWORD`). A URL's password is masked even when it is a
+  reference; one under 8 characters, or holding `@`, `,`, `;`, `/`, `<`,
+  `>`, a quote, a backslash, `[`, `…`, a space or other whitespace, a
+  control character or DEL, one with a quote in its user part, and one whose
+  scheme is glued to a word before it are kept as written. In text after the
+  newer names and flags, a value holding a control character (a tab
+  included), a backslash or, quoted, the other kind of quote is never masked
+  whole: at most its first word of 8 or more characters is; and a
+  double-quoted value that starts with `:`, `,`, `]` or `}` is kept, as that
+  quote may close a JSON string. A JSON field's, a dict's or an environment
+  entry's value under the newer names is masked whole, with any quote or
+  escape in it, and in a dict any control character. The server's log file
+  now masks the flag's value and the new names the same way. Masked now
+  though not always a secret: a value of 8 or more characters after a
+  `_PASS` name in capitals (`FIRST_PASS=complete`, `STATUS_PASS=finished`),
+  a KMS key alias after `encryptionKey`, a Kubernetes secret's name as a
+  JSON `secretKey` field, and prose or placeholders after the new names and
+  flags (`DB_PASS: required`, `~ encryption_key = (sensitive value)`,
+  `--token (string)`). A JSON result in which only these forms are masked is
+  now written back as JSON, as one the older rules mask always was, so its
+  spacing and escapes change and a result near the 64 KiB limit can be left
+  out. A result is masked a second time in two places: Activity, the session
+  page and the audit export mask a stored tool result again on read, and a
+  workflow step's output, masked when its call is recorded, is masked again
+  before it enters the session (its tool calls, its snapshot, the postmortem
+  draft). Where that second masking changed nothing before, it changes
+  nothing now, except in text that the older rules' masking turns into JSON
+  (a secret field's value holding a raw line break): there an environment
+  entry under one of the new names, or a field's name or value that reads
+  otherwise once its JSON string is decoded (an escape in it), is masked on
+  the second pass; and a value the older rules mask on that pass can stay
+  shown, as the first masking left it, when a new mask on its name or inside
+  its value is what that pass reads. A workflow step's output in the session
+  can then hold such a value, which the step's stored audit row holds under
+  both versions. `opsmender doctor`, which masks the log file's lines again,
+  can now show text after a masked URL that its second masking used to
+  remove by accident. Still kept as written: shorter values, a Python repr's
+  quoted names, YAML block scalars, a value on the next line, a YAML
+  environment entry written as text, and `Cookie` and `Set-Cookie` headers.
 
 ## [1.3.0] - 2026-11-01
 

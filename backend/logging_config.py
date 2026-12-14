@@ -33,7 +33,12 @@ from pathlib import Path
 
 # The field masker tool output goes through; reused so a quoted JSON field is
 # masked the same way in the log.
-from backend.agent.hygiene import _LOG_PATTERNS, _REDACTED, _redact_text_fields
+from backend.agent.hygiene import (
+    _LOG_PATTERNS,
+    _REDACTED,
+    _mask_more,
+    _redact_text_fields,
+)
 
 VALID_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -207,7 +212,9 @@ def redact_log_text(text: str) -> str:
     host; the access log's intake and query tokens; quoted JSON fields
     with a secret's name (``hygiene``'s field masker) and the token shapes
     it knows; authorization and cookie header values; any value after a
-    name that ends like a secret's; bearer and Slack app-level tokens.
+    name that ends like a secret's; bearer and Slack app-level tokens;
+    then, on that result, the forms tool text masks after its own rules
+    (M1-273: a flag's value, the newer secret names).
     """
     text = _SQL_PARAMETERS.sub("[parameters: masked]", text)
     # No space in the marker: the URL cut below reads up to a space.
@@ -218,7 +225,8 @@ def redact_log_text(text: str) -> str:
     text = _HEADER_LINE.sub(rf"\1\2{_REDACTED}", text)
     text = _KEY_VALUE.sub(_mask_value, text)
     text = _BEARER.sub(rf"\1 {_REDACTED}", text)
-    return _APP_TOKEN.sub(_REDACTED, text)
+    text = _APP_TOKEN.sub(_REDACTED, text)
+    return _mask_more(text)[0]
 
 
 def log_file_path(

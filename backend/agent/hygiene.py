@@ -55,12 +55,14 @@ _SECRET_VALUE = (
 )
 
 
+def _normalized_key(key: str) -> str:
+    return _KEY_SEPARATOR.sub("_", _CAMEL_CASE.sub(r"\1_\2", key).lower()).strip("_")
+
+
 def _secret_key(key: Any) -> bool:
     if not isinstance(key, str):
         return False
-    normalized = _KEY_SEPARATOR.sub("_", _CAMEL_CASE.sub(r"\1_\2", key).lower()).strip(
-        "_"
-    )
+    normalized = _normalized_key(key)
     return normalized in {
         "accesstoken",
         "apikey",
@@ -133,6 +135,113 @@ _LOG_PATTERNS = (
     ),
 )
 
+# M1-273: forms the rules above keep as written. Each rule below is one
+# substitution on the text those rules give, found independently of the
+# others on that same text; the spans found are masked together, once
+# (_mask_more). None reads a mask: no value holds "[" or "…", the first
+# character of every mask, and no name, flag or scheme is read right after
+# "]". What these text rules mask holds no control character (a tab
+# included, so no mask makes a JSON string or a field's name decodable that
+# was not), no quote or backslash, and unquoted no space, comma or
+# semicolon (a JSON field's string value is masked whole, between its
+# quotes), and never starts at the closing quote of a JSON string, so the
+# rules above read the same text around it when a result is masked again;
+# and no mask is put where only punctuation, spaces or escapes stand
+# before '":', where the field rule would read the quoted text ending in it
+# as a field named like a secret.
+_REFERENCE = r"\$[{(]|\{\{|arn:|projects/"
+_NOT_A_FIELD_NAME = r"(?!(?:[^A-Za-z0-9\"\\]|\\u[0-9A-Fa-f]{4}|\\.)*+\"\s*:)"
+_QUOTED = r"[^\"'\\\[\x00-\x1f\x7f\u2026]"
+_UNQUOTED = r"[^\s\"',;\\\[\x00-\x1f\x7f\u2026]"
+# A value of 8 or more characters, as the rules above read one: to its
+# closing quote on the line, or a run up to a space, a quote, a comma or a
+# semicolon. Kept: a reference or a resource name (${...}, $(...), {{...}},
+# arn:, projects/), its prefix taken; a value that starts with ":", ",",
+# "]" or "}" (spaces before it aside) right after a double quote, where
+# that quote may close a JSON string (only these follow one) and a rule
+# reads '":' as a field's name; and a run holding a backslash, "[", "…" or
+# a control character, taken up to that character, or of 8 or more refused
+# by the guard, taken whole, so a name inside it is not read again from
+# each start: any such name's value is refused for the same reason (a name
+# after it is read).
+_MORE_VALUE = (
+    rf"(?:(?:{_REFERENCE})|(?!(?<=\")\s*[:,\]}}])"
+    rf"(?:(?P<v>(?<=\"){_QUOTED}{{8,}}+(?=\"(?:[\s,;)\]}}]|\Z))"
+    rf"|(?<='){_QUOTED}{{8,}}+(?='(?:[\s,;)\]}}]|\Z))"
+    rf"|{_UNQUOTED}{{8,}}+(?![^\s\"',;])){_NOT_A_FIELD_NAME}"
+    rf"|{_UNQUOTED}*+[\\\[\x00-\x08\x0e-\x1b\x7f\u2026]|{_UNQUOTED}{{8,}}+))"
+)
+_MORE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # A URL's password (scheme://user:password@host), up to the first "@";
+    # not a port (host:5432/).
+    re.compile(
+        r"(?<![\w\]])[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s:/@\"'<>\[\u2026]*:"
+        r"(?!\d++(?:[/?#\s\"'<>]|\Z))"
+        r"(?P<v>[^\s/@\"'<>,;\\\[\x00-\x1f\x7f\u2026]{8,}+)(?=@)" + _NOT_A_FIELD_NAME
+    ),
+    # A flag's value in the next word (--password value, --client-secret
+    # value; --password=value is read above). Not another flag,
+    # --no-password, or what help text shows: a <placeholder>, a word of
+    # letters only or in capitals (--token string, --password PASSWORD).
+    # It starts with its "-" (not after a word, "]" or "-"), so a search
+    # skips to one.
+    re.compile(
+        r"-(?<![\w\]-]-)-?(?!-|no-)(?:(?:[\w-]*?[_-])?(?:password|passwd|token|"
+        r"(?:api|access|secret)[_-]?key)|[\w-]*?[_-]secret)[ \t]++[\"']?"
+        r"(?:(?<=[\"'])|(?![-<]|(?-i:[A-Z][A-Z_]*+)(?![^\s\"',;])"
+        r"|[a-z]++(?![^\s\"',;])))" + _MORE_VALUE,
+        re.I,
+    ),
+    # A value after a name the rules above do not read: one of theirs with
+    # a number after it (DB_PASSWORD2, TOKEN_3), SECRET_KEY_BASE,
+    # FERNET_KEY, ENCRYPTION_KEY, and a name that ends in _PASS in capitals
+    # only (DB_PASS; PASS alone is a test result). The two lookaheads only
+    # skip, early, a word with no ":" or "=" after it, or without key,
+    # secret, token, pwd or pass in it, which every such name holds.
+    re.compile(
+        r"\b(?<!\])(?=\w++(?:-key\w*+(?:-base\w*+)?)?[ \t]*+[:=])"
+        r"(?=[\w-]*?(?:key|secret|token|pwd|pass))"
+        r"(?:(?:\w*?(?:(?:api|access|private|secret)[_-]?key|secret|"
+        r"token|password|passwd)|\w*_pwd|pwd)_?\d++"
+        r"|\w*?(?:secret[_-]?key[_-]?base|fernet[_-]?key|encryption[_-]?key)"
+        r"|(?-i:\w*_PASS(?:_?\d++)?))[ \t]*+[:=][ \t]*+[\"']?" + _MORE_VALUE,
+        re.I,
+    ),
+)
+# A quoted field ("NAME": "value") in text, as the field rule reads one,
+# for the names below; a name without an escape, so no run is read again
+# from each quote in it, and a value not followed by ":", so its mask is
+# never read as a field's name where the field rule pairs the quotes
+# otherwise (after a name with an escape).
+_MORE_FIELD = re.compile(r"\"([^\"\\]++)\"\s*+:\s*+(\"(?:[^\"\\]|\\.)*+\")(?!\s*:)")
+# The same names as a dict's key, a JSON field's name or an environment
+# entry's name (with SECRET_KEY, which text reads above), when the name
+# holds no mask; their value is masked when it is a string the value above
+# would mask: 8 or more characters, not a reference, no mask in it.
+_MORE_SECRET_KEY = re.compile(
+    r"(?:^|_)(?:(?:password|passwd|pwd|token|secret|api_key|access_key|"
+    r"private_key|secret_key)_?\d+|secret_key(?:_base)?|fernet_key|"
+    r"encryption_key)$"
+)
+_PASS_KEY = re.compile(r"_PASS(?:_?\d+)?$")
+
+
+def _more_secret_key(key: Any) -> bool:
+    if not isinstance(key, str) or "[" in key or "\u2026" in key:
+        return False
+    return bool(_MORE_SECRET_KEY.search(_normalized_key(key)) or _PASS_KEY.search(key))
+
+
+def _new_name_value(item: Any) -> bool:
+    return (
+        isinstance(item, str)
+        and len(item) >= 8
+        and not re.match(_REFERENCE, item, re.I)
+        and "[" not in item
+        and "\u2026" not in item
+    )
+
+
 _ADDRESSED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|your\s+|the\s+)?"
@@ -203,8 +312,11 @@ def redact_secrets(text: str, patterns=_SECRET_PATTERNS) -> tuple[str, int]:
     return text, count
 
 
-def redact_value(value: Any) -> tuple[Any, int]:
-    """Mask credential-shaped values, secret fields, and literal env values."""
+def redact_value(value: Any, *, more: bool = True) -> tuple[Any, int]:
+    """Mask credential-shaped values, secret fields, and literal env values.
+
+    ``more=False`` leaves out the forms M1-273 added (``_mask_more`` and
+    the new dict names)."""
     if isinstance(value, str):
         if value.lstrip().startswith(("{", "[")):
             duplicate_key = False
@@ -220,28 +332,44 @@ def redact_value(value: Any) -> tuple[Any, int]:
             except ValueError:
                 pass
             else:
-                cleaned, count = redact_value(decoded)
+                cleaned, count = redact_value(decoded, more=more)
                 if count or duplicate_key:
                     return json.dumps(cleaned), count or 1
                 return value, 0
-        return _redact_text_fields(value)
+        text, count = _redact_text_fields(value)
+        if not more:
+            return text, count
+        text, added = _mask_more(text)
+        return text, count + added
     if isinstance(value, (list, tuple)):
         items, total = [], 0
         for item in value:
-            item, n = redact_value(item)
+            item, n = redact_value(item, more=more)
             items.append(item)
             total += n
         return items, total
     if isinstance(value, dict):
         fields, total = {}, 0
         secret_env = _secret_key(value.get("name"))
+        more_env = more and _more_secret_key(value.get("name"))
         for key, item in value.items():
             if (
                 _secret_key(key) or (secret_env and key == "value")
             ) and item is not None:
                 item, n = _REDACTED, int(item != _REDACTED)
+            elif (
+                more
+                and (_more_secret_key(key) or (more_env and key == "value"))
+                and _new_name_value(item)
+            ):
+                item, n = _REDACTED, 1
             else:
-                item, n = redact_value(item)
+                # A "name" string is read above as a secret's name (as a
+                # key is, which only the rules before M1-273 mask): a new
+                # mask at its end would mask its value on a second masking.
+                item, n = redact_value(
+                    item, more=more and not (key == "name" and isinstance(item, str))
+                )
             safe_key, key_count = (
                 redact_secrets(key) if isinstance(key, str) else (key, 0)
             )
@@ -270,6 +398,40 @@ def _redact_text_fields(text: str, patterns=_SECRET_PATTERNS) -> tuple[str, int]
     text = _QUOTED_FIELD.sub(replace, text)
     text, count = redact_secrets(text, patterns)
     return text, fields + count
+
+
+def _mask_more(text: str) -> tuple[str, int]:
+    """M1-273: mask the values the rules of ``_MORE_PATTERNS`` find in
+    ``text`` (the result of the rules before them), and a quoted JSON
+    field's string value under a new name, each found on that same text.
+    Spans that overlap are masked as one; returns the text and how many."""
+    spans = [
+        match.span("v")
+        for pattern in _MORE_PATTERNS
+        for match in pattern.finditer(text)
+        if match["v"] is not None
+    ]
+    for match in _MORE_FIELD.finditer(text):
+        if not _more_secret_key(match[1]) or "\x7f" in match[2]:
+            continue
+        try:
+            # Refuses a value holding any other raw control character.
+            value = json.loads(match[2])
+        except ValueError:
+            continue
+        if _new_name_value(value):
+            spans.append((match.start(2) + 1, match.end(2) - 1))
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    pieces, cursor = [], 0
+    for start, end in merged:
+        pieces += (text[cursor:start], _REDACTED)
+        cursor = end
+    return "".join(pieces) + text[cursor:], len(merged)
 
 
 def addressed_to_assistant(text: str) -> list[str]:

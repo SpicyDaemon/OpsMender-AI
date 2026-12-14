@@ -65,11 +65,15 @@ by any instance's queue sweep (every 30 seconds by default). When one
 crashes, its sessions are stopped once its heartbeat is 90 seconds old on
 the database's clock, by an instance whose own heartbeats have come on time
 for 90 seconds and whose last one is recent, measured on its own steady
-clock and on the database's. So neither a database outage nor a host that
-slept (a laptop, a suspended virtual machine) makes live instances stop each
-other's sessions: after waking, an instance judges nothing until it has
-written on time for 90 seconds again. The hosts' wall clocks are never read.
-In distributed mode nothing is recorded or stopped this way.
+clock and on the database's. So a database outage does not make live
+instances stop each other's sessions, and neither do processes that slept
+together on one host (a laptop, a suspended virtual machine): after waking,
+a process judges nothing until it has written on time for 90 seconds again.
+A process whose host slept, or was cut off from the database, for over 90
+seconds is still judged gone by the instances on other hosts, as after a
+crash, and so is a process on a woken host that cannot write its heartbeat
+for 90 seconds, even by a process on its own host. The hosts' wall clocks
+are never read. In distributed mode nothing is recorded or stopped this way.
 
 SQLite, the standalone binary's default database, serves one app process. That
 process takes incoming alerts one at a time, so identical alerts that arrive

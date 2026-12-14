@@ -1266,8 +1266,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by the sweep of a process whose own heartbeat has come on time for 90
   seconds and is recent, on its own steady clock and on the database's, once
   the crashed process's heartbeat is 90 seconds old, so about two minutes
-  later instead of at the next start. Neither a database outage nor a host
-  that slept makes live processes stop each other's sessions. A waiting
+  later instead of at the next start. A database outage does not make live
+  processes stop each other's sessions, and neither do processes that slept
+  together on one host. A process whose host slept or was cut off from the
+  database for over 90 seconds is still judged gone by processes on other
+  hosts, as after a crash, and so is one that cannot write its heartbeat for
+  90 seconds after waking, even by a process on its own host. A waiting
   session is now released too: its run died with its process and nothing
   resumes it, so an answer used to make it active with nothing running,
   holding its model slot. Sessions that record no process (written by an

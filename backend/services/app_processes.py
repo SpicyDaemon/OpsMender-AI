@@ -10,9 +10,11 @@ runs: the process deleted its row, or its row was not written for
 ``STALE_SECONDS``.
 
 A process judges another one's row stale only once its own writes have
-come on time for at least ``STALE_SECONDS``: a database outage holds up
-every process's writes, its own included, and a stalled loop its own, so
-neither makes live processes stop each other's sessions.
+come on time for at least ``STALE_SECONDS``, on its monotonic clock and on
+the database's, and its own last write is fresh on the database's clock:
+a database outage holds up every process's writes, its own included, and
+a stalled loop or a host that slept its own, so none of them makes live
+processes stop each other's sessions.
 """
 
 from __future__ import annotations
@@ -22,8 +24,9 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from datetime import datetime
 
-from sqlalchemy import delete, func, insert, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.db.models import AppProcess, Session
@@ -36,9 +39,27 @@ RUNNING_STATUSES = ("active", "awaiting_approval")
 HEARTBEAT_SECONDS = 15.0
 # How long a row may go unwritten before its process is judged gone.
 STALE_SECONDS = 90.0
+# How long an orderly shutdown waits for a write in flight, and then for
+# the delete of the row.
+STOP_WAIT_SECONDS = 5.0
 # A row not written for a day is deleted: its sessions were released long
 # before, and a crashed process's row is kept no longer.
 FORGET_SECONDS = 24 * 3600.0
+
+
+async def database_clock(
+    db: AsyncSession, process_id: uuid.UUID
+) -> tuple[datetime, datetime | None]:
+    """The database's ``now()`` and, as the database holds it, when the
+    process last wrote its row (None when it has no row), in one statement
+    of the caller's transaction."""
+    own = (
+        select(AppProcess.last_seen_at)
+        .where(AppProcess.id == process_id)
+        .scalar_subquery()
+    )
+    db_now, seen = (await db.execute(select(func.now(), own))).one()
+    return db_now, seen
 
 
 class ProcessHeartbeat:
@@ -53,6 +74,8 @@ class ProcessHeartbeat:
         interval: float = HEARTBEAT_SECONDS,
         stale: float = STALE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        write_timeout: float | None = None,
+        stop_wait: float = STOP_WAIT_SECONDS,
     ) -> None:
         self.id = uuid.uuid4()
         self.kind = kind
@@ -60,6 +83,9 @@ class ProcessHeartbeat:
         self.stale = stale
         self._factory = factory
         self._clock = clock
+        # A write that has not finished in time counts as failed.
+        self._write_timeout = interval if write_timeout is None else write_timeout
+        self._stop_wait = stop_wait
         # On the local monotonic clock: the start of the current run of
         # writes that each came on time, and the last write that succeeded.
         self._on_time_since: float | None = None
@@ -85,14 +111,24 @@ class ProcessHeartbeat:
                 )
             )
 
+    async def _beat_once(self) -> float | None:
+        """Write the row in its own transaction; how long it had gone
+        unwritten on the database's clock (None when it had no row)."""
+        async with self._factory() as db:
+            db_now, seen = await database_clock(db, self.id)
+            await self.write(db)
+            await db.commit()
+        return None if seen is None else (db_now - seen).total_seconds()
+
     async def beat(self) -> bool:
-        """One heartbeat in its own transaction. A failed write, or one that
-        comes more than two intervals after the last, starts the run of
-        on-time writes again."""
+        """One heartbeat in its own transaction, given at most
+        ``write_timeout`` seconds. A failed or timed-out write, or one that
+        comes more than two intervals after the last on either the local
+        monotonic clock or the database's, starts the run of on-time writes
+        again: the monotonic clock stands still while the host sleeps, the
+        database's does not."""
         try:
-            async with self._factory() as db:
-                await self.write(db)
-                await db.commit()
+            gap = await asyncio.wait_for(self._beat_once(), self._write_timeout)
         except Exception:  # noqa: BLE001
             log.warning("app_process.heartbeat_failed id=%s", self.id, exc_info=True)
             self._on_time_since = None
@@ -102,6 +138,8 @@ class ProcessHeartbeat:
             self._on_time_since is None
             or self._last_write is None
             or now - self._last_write > 2 * self.interval
+            or gap is None
+            or gap > 2 * self.interval
         ):
             self._on_time_since = now
         self._last_write = now
@@ -109,7 +147,8 @@ class ProcessHeartbeat:
 
     def on_time_for(self) -> float:
         """For how many seconds every write of this process has come on time,
-        up to now: 0 after a failed write, and while a write is overdue."""
+        up to now, on the local monotonic clock: 0 after a failed or late
+        write, and while a write is overdue."""
         if self._on_time_since is None or self._last_write is None:
             return 0.0
         now = self._clock()
@@ -117,9 +156,18 @@ class ProcessHeartbeat:
             return 0.0
         return now - self._on_time_since
 
-    def may_judge_stale(self) -> bool:
-        """Whether this process may judge another process's row stale."""
-        return self.on_time_for() >= self.stale
+    def may_judge_stale(self, db_now: datetime, own_seen: datetime | None) -> bool:
+        """Whether this process may judge another process's row stale: its
+        writes have come on time for the stale period, and its own last
+        write, as the database holds it (``own_seen``), is within two
+        intervals of the database's ``now()`` read in the judging
+        transaction. After the host slept, the second is false until the
+        process writes again, and that write starts its count again."""
+        return (
+            self.on_time_for() >= self.stale
+            and own_seen is not None
+            and (db_now - own_seen).total_seconds() <= 2 * self.interval
+        )
 
     async def start(self) -> None:
         """Write the row, then keep it fresh. Raises when the first write
@@ -138,19 +186,27 @@ class ProcessHeartbeat:
         )
 
     async def stop(self) -> None:
-        """End the loop, letting a write in flight complete, and delete the
-        row: the sessions this process still has are then released at once
-        by the others or by the next start."""
+        """End the loop and delete the row: the sessions this process still
+        has are then released at once by the others or by the next start. A
+        write in flight gets ``stop_wait`` seconds to complete and is then
+        cut off, and so does the delete: a database that does not answer
+        cannot hold up a shutdown (the row is then judged stale later)."""
         self._stopping.set()
-        if self._task is not None:
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
+        task, self._task = self._task, None
+        if task is not None:
+            done, _ = await asyncio.wait({task}, timeout=self._stop_wait)
+            if not done:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         try:
-            async with self._factory() as db:
-                await db.execute(delete(AppProcess).where(AppProcess.id == self.id))
-                await db.commit()
+            await asyncio.wait_for(self._delete_row(), self._stop_wait)
         except Exception:  # noqa: BLE001
             log.warning("app_process.delete_failed id=%s", self.id, exc_info=True)
+
+    async def _delete_row(self) -> None:
+        async with self._factory() as db:
+            await db.execute(delete(AppProcess).where(AppProcess.id == self.id))
+            await db.commit()
 
     async def _loop(self) -> None:
         while not self._stopping.is_set():

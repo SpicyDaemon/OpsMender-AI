@@ -4,8 +4,10 @@ Releases that run at once (two processes starting together, periodic
 checks of several processes) stop each session once and write one timeline
 note for it, none failing: each session is stopped in its own transaction,
 its requests first and then the session, with an UPDATE that repeats the
-conditions it was chosen by, so a second release waits for the first and
-then finds nothing to do. An answer to the request and a release of the same
+conditions it was chosen by, the process id included, so a second release
+waits for the first and then finds nothing to do, and a release that waited
+on a takeover or an Override by a live process leaves the session to it.
+An answer to the request and a release of the same
 session at once both finish, in either order, as they write in the same
 order. The heartbeat and the stale judgement use the database's clock. The
 migration adds the table and the column to a populated sessions table
@@ -138,7 +140,7 @@ async def _judge(factory) -> ProcessHeartbeat:
     clock = Clock()
     heartbeat = ProcessHeartbeat(factory, kind="server", clock=clock)
     assert await heartbeat.beat()
-    while not heartbeat.may_judge_stale():
+    while heartbeat.on_time_for() < heartbeat.stale:
         clock.now += heartbeat.interval
         assert await heartbeat.beat()
     return heartbeat
@@ -236,6 +238,60 @@ async def test_a_second_release_waits_for_the_first_and_stops_nothing(pg, monkey
     }
 
 
+async def _until_a_lock_wait(engine) -> None:
+    async with engine.connect() as watcher:
+        for _ in range(400):
+            if await watcher.scalar(
+                sa.text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+            ):
+                return
+            await asyncio.sleep(0.025)
+    pytest.fail("the release never waited for the row")
+
+
+@pytest.mark.parametrize("check", ["startup", "periodic"])
+async def test_a_session_taken_over_while_the_release_waits_is_left(pg, check):
+    """A session of a gone process is taken over or overridden by a live
+    one: only its process id changes, its status stays active. A release
+    that chose it waits on the row; when the takeover commits, PostgreSQL
+    rechecks the release's conditions on the new row, and the process id it
+    read no longer matches, so it writes nothing. Before, the periodic
+    check stopped the session the live process now runs: its condition on
+    app_processes was planned as an anti-join, which the recheck does not
+    read again."""
+    engine, factory = pg
+    org_id = await _workspace(factory)
+    live = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    async with factory() as db:
+        db.add(AppProcess(id=live, kind="server", started_at=now, last_seen_at=now))
+        await db.commit()
+    [(session_id, incident_id, _)] = await _sessions(
+        factory, org_id, ["active"], uuid.uuid4()
+    )
+    judge = await _judge(factory) if check == "periodic" else None
+
+    async with engine.connect() as takeover:
+        transaction = await takeover.begin()
+        await takeover.execute(
+            update(Session).where(Session.id == session_id).values(runner_id=live)
+        )
+        release = asyncio.create_task(
+            release_interrupted_sessions(factory)
+            if judge is None
+            else release_sessions_of_gone_processes(factory, judge)
+        )
+        await _until_a_lock_wait(engine)
+        assert not release.done()
+        await transaction.commit()
+
+    assert await asyncio.wait_for(release, timeout=10) == 0
+    async with factory() as db:
+        row = await db.get(Session, session_id)
+    assert (row.status, row.runner_id) == ("active", live)
+    assert await _notes(factory, [incident_id]) == {incident_id: []}
+
+
 async def test_an_answer_and_a_release_at_once_both_finish(pg):
     """Both write the request and then the session: whichever comes second
     waits and finishes, never a deadlock. A session answered first is active
@@ -272,9 +328,13 @@ async def test_an_answer_and_a_release_at_once_both_finish(pg):
     )
     assert not [r for r in results if isinstance(r, BaseException)], results
     released, outcomes = results[0], results[1:]
-    answered_first = outcomes.count("decided")
-    assert released == len(made) - answered_first
-    assert await release_interrupted_sessions(factory) == answered_first
+    # An answer that committed before the release chose the session made it
+    # active, and the release stopped it as such; one that committed after
+    # the choice and before its write left it active for the next release.
+    # Between the two, each session is released once.
+    again = await release_interrupted_sessions(factory)
+    assert released + again == len(made)
+    assert again <= outcomes.count("decided")
     async with factory() as db:
         for (session_id, _, request_id), outcome in zip(made, outcomes):
             # Released either way: its run is gone. The answer was recorded

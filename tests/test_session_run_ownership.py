@@ -44,7 +44,11 @@ from backend.db.models import (
 )
 from backend.db.repos import ModelConfigRepo, SessionRepo
 from backend.services import app_processes
-from backend.services.app_processes import ProcessHeartbeat, record_runner
+from backend.services.app_processes import (
+    ProcessHeartbeat,
+    database_clock,
+    record_runner,
+)
 from backend.services.session_orchestration import (
     INTERRUPTED_NOTES,
     admit_session,
@@ -168,6 +172,24 @@ async def _judge(factory, *, on_time_for: float) -> ProcessHeartbeat:
     return heartbeat
 
 
+async def _may_judge(factory, heartbeat: ProcessHeartbeat) -> bool:
+    """Whether ``heartbeat`` may judge staleness now, by the database's
+    clock, as the periodic check asks it."""
+    async with factory() as db:
+        db_now, own_seen = await database_clock(db, heartbeat.id)
+    return heartbeat.may_judge_stale(db_now, own_seen)
+
+
+async def _sleep_host(factory, seconds: float) -> None:
+    """The host sleeps for ``seconds``: the database's clock moves on, the
+    monotonic clock of the processes on it does not. Modelled by moving
+    every row's last write back by that long."""
+    async with factory() as db:
+        for row in (await db.execute(select(AppProcess))).scalars().all():
+            row.last_seen_at = row.last_seen_at - timedelta(seconds=seconds)
+        await db.commit()
+
+
 LEFT_RUNNING = ("active", None, [])
 LEFT_WAITING = ("awaiting_approval", "pending", [])
 RELEASED_RUNNING = ("stopped", None, [INTERRUPTED_NOTES["active"]])
@@ -218,11 +240,11 @@ async def test_writes_count_as_on_time_until_one_fails_or_comes_late(
         clock.now += 15
         assert await heartbeat.beat()
     assert heartbeat.on_time_for() == 75
-    assert not heartbeat.may_judge_stale()
+    assert not await _may_judge(factory, heartbeat)
     clock.now += 15
     assert await heartbeat.beat()
     assert heartbeat.on_time_for() == 90
-    assert heartbeat.may_judge_stale()
+    assert await _may_judge(factory, heartbeat)
 
     # A write overdue by more than an interval: nothing is judged meanwhile,
     # and when it comes, late, the count starts again.
@@ -284,6 +306,111 @@ async def test_a_missing_row_is_written_again(factory):
     assert await heartbeat.beat()
     async with factory() as db:
         assert (await db.get(AppProcess, heartbeat.id)).kind == "server"
+
+
+@pytest.mark.parametrize("own_write_first", [False, True])
+async def test_a_host_that_slept_judges_nothing_until_on_time_again(
+    factory, own_write_first
+):
+    """The monotonic clock stands still while the host sleeps and the
+    database's clock moves on. On waking, the judge's own last write is old
+    on the database's clock, and its next write, late on that clock, starts
+    its count again: it releases nothing of a live process on the same host
+    and deletes no row, even after two days, until it has written on time
+    for the stale period again."""
+    clock = Clock()
+    judge = ProcessHeartbeat(factory, kind="server", clock=clock)
+    assert await judge.beat()
+    for _ in range(6):
+        clock.now += 15
+        assert await judge.beat()
+    assert await _may_judge(factory, judge)
+    # A Tier 1 run on the same host, running a session.
+    other = ProcessHeartbeat(factory, kind="cli", clock=Clock())
+    assert await other.beat()
+    running = await _session(factory, "active", other.id)
+
+    await _sleep_host(factory, 2 * 24 * 3600)
+    clock.now += 5
+    assert judge.on_time_for() == 95  # the monotonic count alone is fooled
+    if own_write_first:
+        assert await judge.beat()
+        assert judge.on_time_for() == 0
+    assert not await _may_judge(factory, judge)
+    assert await release_sessions_of_gone_processes(factory, judge) == 0
+    assert await _state(factory, running) == LEFT_RUNNING
+    async with factory() as db:
+        assert await db.get(AppProcess, other.id) is not None
+
+    # The judge writes on time again for the stale period; the other
+    # process never wrote again, so now it is gone.
+    if not own_write_first:
+        assert await judge.beat()
+        assert judge.on_time_for() == 0
+    for _ in range(6):
+        clock.now += 15
+        assert await judge.beat()
+    assert await _may_judge(factory, judge)
+    assert await release_sessions_of_gone_processes(factory, judge) == 1
+    assert await _state(factory, running) == RELEASED_RUNNING
+
+
+async def test_judging_needs_its_own_last_write_fresh_on_the_database_clock():
+    heartbeat = ProcessHeartbeat(None, kind="server", clock=Clock())
+    heartbeat._on_time_since, heartbeat._last_write = 900.0, 1000.0
+    now = datetime(2026, 12, 14, 12, 0, 0)
+    assert heartbeat.on_time_for() == 100
+    assert heartbeat.may_judge_stale(now, now - timedelta(seconds=30))
+    assert not heartbeat.may_judge_stale(now, now - timedelta(seconds=31))
+    assert not heartbeat.may_judge_stale(now, None)
+
+
+async def test_a_write_that_hangs_counts_as_failed(factory, monkeypatch):
+    clock = Clock()
+    heartbeat = ProcessHeartbeat(
+        factory, kind="server", clock=clock, write_timeout=0.05
+    )
+    assert await heartbeat.beat()
+    never = asyncio.Event()
+
+    async def hangs(db):
+        await never.wait()
+
+    monkeypatch.setattr(heartbeat, "write", hangs)
+    clock.now += 15
+    started = asyncio.get_running_loop().time()
+    assert not await heartbeat.beat()
+    assert asyncio.get_running_loop().time() - started < 0.5
+    assert heartbeat.on_time_for() == 0
+
+
+async def test_stop_does_not_wait_on_a_hung_write_or_delete(factory, monkeypatch):
+    """An orderly shutdown, and the CLI's exit, are not held up by a
+    database that stopped answering."""
+    heartbeat = ProcessHeartbeat(
+        factory, kind="server", interval=0.02, write_timeout=60, stop_wait=0.1
+    )
+    await heartbeat.start()
+    never = asyncio.Event()
+
+    async def hangs(*args):
+        await never.wait()
+
+    monkeypatch.setattr(heartbeat, "write", hangs)
+    await asyncio.sleep(0.1)  # the loop is now in a write that never ends
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(heartbeat.stop(), timeout=1)
+    assert asyncio.get_running_loop().time() - started < 0.5
+    async with factory() as db:
+        assert await db.get(AppProcess, heartbeat.id) is None
+
+    # A delete that never ends is cut off too; the row then goes stale.
+    second = ProcessHeartbeat(factory, kind="server", stop_wait=0.1)
+    await second.start()
+    monkeypatch.setattr(second, "_delete_row", hangs)
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(second.stop(), timeout=1)
+    assert asyncio.get_running_loop().time() - started < 0.5
 
 
 async def test_a_session_admitted_as_the_process_shuts_down_is_released(
@@ -349,7 +476,7 @@ async def test_a_process_that_shut_down_has_its_sessions_released_at_once(factor
     later_gone = uuid.uuid4()
     later = await _session(factory, "awaiting_approval", later_gone)
     just_started = await _judge(factory, on_time_for=0)
-    assert not just_started.may_judge_stale()
+    assert not await _may_judge(factory, just_started)
     assert await release_sessions_of_gone_processes(factory, just_started) == 1
     assert await _state(factory, later) == RELEASED_WAITING
 
@@ -538,6 +665,109 @@ async def test_a_failure_on_one_session_leaves_the_others_released(
     assert f"session.release_failed session={broken[0]}" in caplog.text
     assert await _state(factory, broken) == LEFT_RUNNING
     assert await _state(factory, released) == RELEASED_RUNNING
+
+
+# ---------------------------------------------------------------------------
+# The periodic check in the queue sweep
+# ---------------------------------------------------------------------------
+
+
+def _sweeping_app(factory):
+    return SimpleNamespace(
+        state=SimpleNamespace(
+            session_factory=factory,
+            background_tasks=set(),
+            session_tasks=set(),
+            config=SimpleNamespace(
+                deployment=SimpleNamespace(mode="monolith", service_role="all"),
+                sessions=SimpleNamespace(approval_warning_seconds=60),
+            ),
+        )
+    )
+
+
+async def _sweep_until(scheduler, done, *, seconds: float = 2.0) -> None:
+    await scheduler.start()
+    try:
+        for _ in range(int(seconds / 0.02)):
+            if await done():
+                return
+            await asyncio.sleep(0.02)
+    finally:
+        await scheduler.stop()
+
+
+async def test_the_queue_sweep_runs_the_periodic_check(factory, monkeypatch):
+    """The only path that releases a crashed process's sessions while the
+    app is up."""
+    from backend.services.session_orchestration import SessionQueueScheduler
+
+    heartbeat = ProcessHeartbeat(factory, kind="server")
+    assert await heartbeat.beat()
+    monkeypatch.setattr(app_processes, "_runner", heartbeat)
+    orphan = await _session(factory, "awaiting_approval", uuid.uuid4())
+
+    async def released() -> bool:
+        return (await _state(factory, orphan))[0] == "stopped"
+
+    await _sweep_until(
+        SessionQueueScheduler(_sweeping_app(factory), poll_interval_seconds=0.02),
+        released,
+    )
+    assert await _state(factory, orphan) == RELEASED_WAITING
+
+
+async def test_a_failing_check_leaves_the_drain_and_the_hold_sweep(
+    factory, monkeypatch, caplog
+):
+    from backend.services import session_orchestration
+
+    monkeypatch.setattr(app_processes, "_runner", SimpleNamespace(id=uuid.uuid4()))
+    calls: list[str] = []
+
+    async def fails(*args):
+        raise RuntimeError("release failed")
+
+    async def drain(app, **kwargs):
+        calls.append("drain")
+        return 0
+
+    async def sweep(app):
+        calls.append("sweep")
+        return 0
+
+    monkeypatch.setattr(
+        session_orchestration, "release_sessions_of_gone_processes", fails
+    )
+    monkeypatch.setattr(session_orchestration, "drain_session_queue", drain)
+    monkeypatch.setattr(session_orchestration, "sweep_approval_holds", sweep)
+
+    async def swept() -> bool:
+        return "sweep" in calls
+
+    await _sweep_until(
+        session_orchestration.SessionQueueScheduler(
+            _sweeping_app(factory), poll_interval_seconds=0.02
+        ),
+        swept,
+    )
+    assert calls[:2] == ["drain", "sweep"]
+    assert "session release check failed" in caplog.text
+
+
+async def test_the_choice_binds_no_parameter_per_workspace(factory, engine):
+    """More workspaces than a statement can take parameters for (SQLite
+    32,766, asyncpg 32,767): the check still runs and releases."""
+    orgs = [uuid.uuid4() for _ in range(33_000)]
+    async with engine.begin() as conn:
+        await conn.execute(
+            Organization.__table__.insert(),
+            [{"id": org, "name": "w", "slug": f"w-{org.hex}"} for org in orgs],
+        )
+    gone = await _session(factory, "active", uuid.uuid4())
+    judge = await _judge(factory, on_time_for=0)
+    assert await release_sessions_of_gone_processes(factory, judge) == 1
+    assert await _state(factory, gone) == RELEASED_RUNNING
 
 
 # ---------------------------------------------------------------------------

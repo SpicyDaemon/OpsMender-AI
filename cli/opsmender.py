@@ -2035,8 +2035,10 @@ async def _run_incident(cfg: Config, args: argparse.Namespace) -> int:
         print(f"\nWorkflow failed: {exc}", file=sys.stderr)
         return 1
     finally:
-        await mcp_ctx.__aexit__(None, None, None)
-        await close_database()
+        try:
+            await mcp_ctx.__aexit__(None, None, None)
+        finally:
+            await close_database()
 
 
 def _print_result(result: dict, held_back=()) -> None:

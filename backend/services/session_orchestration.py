@@ -8,12 +8,18 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, delete, exists, func, or_, select, update
+from sqlalchemy import and_, delete, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.approvals.service import set_waiting_session_status
 from backend.bots.notifier import schedule_session_chat_event
-from backend.db.models import AppProcess, Incident, ModelConfig, Session
+from backend.db.models import (
+    AppProcess,
+    Incident,
+    ModelConfig,
+    Organization,
+    Session,
+)
 from backend.db.repos import (
     ApprovalRequestRepo,
     AuditEntryRepo,
@@ -38,6 +44,7 @@ from backend.services.app_processes import (
     FORGET_SECONDS,
     RUNNING_STATUSES,
     ProcessHeartbeat,
+    database_clock,
     runner,
     runner_id,
 )
@@ -624,61 +631,59 @@ async def release_interrupted_sessions(
     staleness (``release_sessions_of_gone_processes``). Returns how many
     sessions were stopped.
     """
-    return await _release(factory, own_id=own_id, stale_seconds=None, startup=True)
+    return await _release(factory, own_id=own_id, judge=None)
 
 
 async def release_sessions_of_gone_processes(
     factory, heartbeat: ProcessHeartbeat
 ) -> int:
     """The periodic check, with the queue drain in every monolith process:
-    stop the sessions of a process that deleted its row, and, once this
-    process's own writes have come on time for the stale period, of one
-    whose row was not written for that long; such rows not written for a day
-    are deleted. A session no process is recorded for is never touched
-    here, and neither are this process's own (M1-270). Returns how many
-    sessions were stopped."""
-    return await _release(
-        factory,
-        own_id=heartbeat.id,
-        stale_seconds=heartbeat.stale if heartbeat.may_judge_stale() else None,
-        startup=False,
-    )
+    stop the sessions of a process that deleted its row, and, while this
+    process may judge staleness (``ProcessHeartbeat.may_judge_stale``), of
+    one whose row was not written for the stale period by the database's
+    clock; such rows not written for a day are deleted. A session no
+    process is recorded for is never touched here, and neither are this
+    process's own (M1-270). Returns how many sessions were stopped."""
+    return await _release(factory, own_id=heartbeat.id, judge=heartbeat)
 
 
 async def _release(
     factory,
     *,
     own_id: uuid.UUID | None,
-    stale_seconds: float | None,
-    startup: bool,
+    judge: ProcessHeartbeat | None,
 ) -> int:
-    """Stop the sessions whose process is gone (its row deleted, or not
-    written for ``stale_seconds`` when given); at ``startup`` also the
-    ``active`` ones with none recorded.
+    """Stop the sessions whose process is gone: its row deleted, or, when
+    ``judge`` (the periodic check) may judge, not written for its stale
+    period. Without a judge (at startup) also the ``active`` ones with no
+    process recorded.
 
     Several processes may run this at once. Each session is stopped in its
     own transaction, which expires its pending requests and then stops it,
     in the order a Stop and an answer write them, with an UPDATE that
-    repeats every condition it was chosen by: only the first transaction
-    stops it and writes its timeline note, and one that finds it changed
-    rolls back, leaving its requests to that change."""
-    from backend.db.repos import OrganizationRepo
-
+    repeats every condition it was chosen by, the process id it read
+    included: only the first transaction stops it and writes its timeline
+    note, and one that finds it changed (stopped, answered, taken over or
+    overridden by a live process) rolls back, leaving its requests to that
+    change."""
+    startup = judge is None
     async with factory() as db:
         live_process = exists().where(AppProcess.id == Session.runner_id)
-        if stale_seconds is not None:
-            # Judged with the database's clock, which wrote every row.
-            db_now = await db.scalar(select(func.now()))
-            live_process = live_process.where(
-                AppProcess.last_seen_at >= db_now - timedelta(seconds=stale_seconds)
-            )
-            await db.execute(
-                delete(AppProcess).where(
-                    AppProcess.last_seen_at
-                    < db_now - timedelta(seconds=FORGET_SECONDS),
-                    AppProcess.id != own_id,
+        if judge is not None and judge.on_time_for() >= judge.stale:
+            # Judged with the database's clock, which wrote every row, and
+            # only while this process's own last write is fresh on it.
+            db_now, own_seen = await database_clock(db, judge.id)
+            if judge.may_judge_stale(db_now, own_seen):
+                live_process = live_process.where(
+                    AppProcess.last_seen_at >= db_now - timedelta(seconds=judge.stale)
                 )
-            )
+                await db.execute(
+                    delete(AppProcess).where(
+                        AppProcess.last_seen_at
+                        < db_now - timedelta(seconds=FORGET_SECONDS),
+                        AppProcess.id != own_id,
+                    )
+                )
         process_gone = and_(Session.runner_id.is_not(None), ~live_process)
         if own_id is not None:
             process_gone = and_(process_gone, Session.runner_id != own_id)
@@ -688,24 +693,40 @@ async def _release(
                 Session.runner_id.is_(None), Session.status == "active"
             )
             released = or_(process_gone, none_recorded)
-        # Per workspace, through ix_sessions_org_status_queued.
-        org_ids = [org.id for org in await OrganizationRepo.list_all(db)]
-        chosen = (
-            await db.execute(
-                select(Session.id, Session.org_id, Session.incident_id, Session.status)
-                .where(
-                    Session.org_id.in_(org_ids),
-                    Session.status.in_(RUNNING_STATUSES),
-                    released,
+        # Through ix_sessions_org_status_queued, one workspace at a time,
+        # with no parameter per workspace. In id order, sorted here: no
+        # ORDER BY that could make the planner read every session by its
+        # primary key instead.
+        chosen = sorted(
+            (
+                await db.execute(
+                    select(
+                        Session.id,
+                        Session.org_id,
+                        Session.incident_id,
+                        Session.status,
+                        Session.runner_id,
+                    ).where(
+                        Session.org_id.in_(select(Organization.id)),
+                        Session.status.in_(RUNNING_STATUSES),
+                        released,
+                    )
                 )
-                .order_by(Session.id)
-            )
-        ).all()
+            ).all()
+        )
         await db.commit()
 
     now = _utcnow()
     stopped: list[str] = []
-    for session_id, org_id, incident_id, status in chosen:
+    for session_id, org_id, incident_id, status, chosen_runner in chosen:
+        # Another transaction that wrote the session meanwhile (an Override
+        # or a takeover writes only the process id) makes this one write
+        # nothing: PostgreSQL rechecks these conditions on the new row.
+        same_runner = (
+            Session.runner_id.is_(None)
+            if chosen_runner is None
+            else Session.runner_id == chosen_runner
+        )
         try:
             async with factory() as db:
                 for request in await ApprovalRequestRepo.list_pending(
@@ -716,7 +737,12 @@ async def _release(
                     )
                 written = await db.execute(
                     update(Session)
-                    .where(Session.id == session_id, Session.status == status, released)
+                    .where(
+                        Session.id == session_id,
+                        Session.status == status,
+                        same_runner,
+                        released,
+                    )
                     .values(status="stopped", summary=INTERRUPTED_SUMMARY, ended_at=now)
                     .execution_options(synchronize_session=False)
                 )
@@ -768,14 +794,18 @@ class SessionQueueScheduler:
 
     async def _loop(self) -> None:
         while True:
-            try:
-                # A monolith process records itself; the slots this frees
-                # are drained next (M1-270).
-                heartbeat = runner()
-                if heartbeat is not None:
+            # A monolith process records itself; the slots this frees are
+            # drained next (M1-270). A failure here does not hold up the
+            # drain and the approval hold sweep.
+            heartbeat = runner()
+            if heartbeat is not None:
+                try:
                     await release_sessions_of_gone_processes(
                         self._app.state.session_factory, heartbeat
                     )
+                except Exception:
+                    log.exception("session release check failed")
+            try:
                 await drain_session_queue(self._app)
                 await sweep_approval_holds(self._app)
             except Exception:

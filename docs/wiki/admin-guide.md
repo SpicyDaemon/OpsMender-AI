@@ -52,20 +52,24 @@ are each claimed per row before they run, and a claim lasts one interval, so
 every job runs once across all processes and a process that dies mid-run
 hands its job to another after that interval. SQLite serves one process.
 
-AI sessions run in the process that started them. Each such process (every
-monolith instance, each `uvicorn` worker, and a Tier 1 `opsmender run`)
-records itself in the database's `app_processes` table and writes a
-heartbeat there every 15 seconds, with the database's clock, and each
-session records the process that runs it. A starting, scaling or rolling
-instance leaves the sessions the other instances run. When a process shuts
-down in order it deletes its record, and its sessions that are still running
-or waiting for an approval are stopped at once, at the next start or by any
-instance's queue sweep (every 30 seconds by default). When one crashes, its
-sessions are stopped once its heartbeat is 90 seconds old, by an instance
-whose own heartbeat has come on time for 90 seconds, so a database outage
-does not make live instances stop each other's sessions. Only the database's
-clock is read, so the hosts' clocks do not matter. In distributed mode
-nothing is recorded or stopped this way.
+An AI session runs in the app process that starts it, or, for a queued
+session, in the process whose queue sweep admits it. Each process that runs
+sessions (every monolith instance, each `uvicorn` worker, and a Tier 1
+`opsmender run`) records itself in the database's `app_processes` table and
+writes a heartbeat there every 15 seconds, with the database's clock, and
+each session records the process that runs it. A starting, scaling or
+rolling instance leaves the sessions the other instances run. When a process
+shuts down in order it deletes its record, and its sessions that are still
+running or waiting for an approval are stopped at once, at the next start or
+by any instance's queue sweep (every 30 seconds by default). When one
+crashes, its sessions are stopped once its heartbeat is 90 seconds old on
+the database's clock, by an instance whose own heartbeats have come on time
+for 90 seconds and whose last one is recent, measured on its own steady
+clock and on the database's. So neither a database outage nor a host that
+slept (a laptop, a suspended virtual machine) makes live instances stop each
+other's sessions: after waking, an instance judges nothing until it has
+written on time for 90 seconds again. The hosts' wall clocks are never read.
+In distributed mode nothing is recorded or stopped this way.
 
 SQLite, the standalone binary's default database, serves one app process. That
 process takes incoming alerts one at a time, so identical alerts that arrive

@@ -73,13 +73,26 @@ are acknowledgment-gated, if capacity is full at that point, wait for a slot or
 use the explicit audited **Force start** override rather than leaving delayed
 work behind.
 
-If OpsMender restarts while an AI session is running, that session stops: it
-is marked stopped with the summary "Stopped: the app restarted while this
-session was running.", and the incident timeline says so. Nothing the session
-was doing is retried, and its model slot is freed for queued sessions. Queued
-sessions stay in the queue, and a session waiting for an approval keeps its
-hold until the hold expires. Start a new session if the incident still needs
-one. This applies to the single-process (monolith) deployment.
+If OpsMender restarts while an AI session is running or waiting for an
+approval, that session stops: it is marked stopped with the summary
+"Stopped: the app restarted while this session was running.", and the
+incident timeline says so. Nothing the session was doing is retried, and its
+model slot is freed for queued sessions. Its pending approval requests
+expire, because the run that would have acted on the answer ended with the
+restart: the action it asked for is not run, an answer is refused with
+"Approval request is already expired", as after a Stop, and the session can
+no longer be overridden. Queued sessions stay in the queue. Start a new
+session if the incident still needs one.
+
+After an orderly restart this happens at once. After a crash (the process
+was killed or its host failed) it happens about two minutes later, once a
+running app process has seen that the crashed one stopped writing its
+heartbeat; until then the session still shows as running or waiting. With
+several app instances on one database, an instance that starts or stops
+leaves the sessions the others are running. A session started before the
+upgrade to this release is treated as before: a restart stops it if it is
+running and leaves it if it is waiting. This applies to the single-process
+(monolith) deployment.
 
 ### The session plans again after its reads
 

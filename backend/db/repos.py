@@ -1293,6 +1293,7 @@ class SessionRepo:
         force_started_by: uuid.UUID | None = None,
         force_start_occupancy: int | None = None,
         force_start_cap: int | None = None,
+        runner_id: uuid.UUID | None = None,
     ) -> Session:
         session = Session(
             org_id=org_id,
@@ -1311,6 +1312,7 @@ class SessionRepo:
             force_started_by=force_started_by,
             force_start_occupancy=force_start_occupancy,
             force_start_cap=force_start_cap,
+            runner_id=runner_id,
         )
         db.add(session)
         await db.flush()
@@ -1485,6 +1487,7 @@ class SessionRepo:
         model_provider: str,
         model_id: str,
         started_at: datetime,
+        runner_id: uuid.UUID | None = None,
     ) -> bool:
         result = await db.execute(
             update(Session)
@@ -1500,6 +1503,7 @@ class SessionRepo:
                 model_id=model_id,
                 started_at=started_at,
                 queue_reason=None,
+                runner_id=runner_id,
             )
         )
         return bool(result.rowcount)

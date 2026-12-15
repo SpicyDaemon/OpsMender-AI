@@ -293,6 +293,20 @@ def _sessions(url):
     return asyncio.run(rows())
 
 
+def _processes(url):
+    """The recorded app processes (M1-270)."""
+    from backend.db.models import AppProcess
+
+    async def rows():
+        engine = create_async_engine(url)
+        async with engine.connect() as conn:
+            found = (await conn.execute(select(AppProcess.id, AppProcess.kind))).all()
+        await engine.dispose()
+        return found
+
+    return asyncio.run(rows())
+
+
 class TestRunWithWorkspace:
     def test_tier_1_starts_a_session_in_the_workspace(self, tmp_path, capsys):
         """Before, the session and the approval service were created without
@@ -325,6 +339,65 @@ class TestRunWithWorkspace:
         assert session.ended_at is not None
         assert f"Session:  {session.id}" in out
         assert "INCIDENT RESPONSE COMPLETE" in out
+
+    def test_a_tier_1_run_records_its_process_while_it_runs(
+        self, tmp_path, monkeypatch
+    ):
+        """The run's process is recorded with its session, so an app that
+        starts meanwhile leaves the session; the row goes when the run ends.
+        Before, the app's start stopped the session the run was working on
+        (M1-270)."""
+        import backend.agent.graph as graph_module
+        from backend.db.models import AppProcess
+        from backend.services.session_orchestration import (
+            release_interrupted_sessions,
+        )
+
+        cfg, url, _ = _workspace_config(tmp_path)
+        seen = {}
+
+        async def look(factory):
+            async with factory() as db:
+                seen["processes"] = (
+                    await db.execute(select(AppProcess.id, AppProcess.kind))
+                ).all()
+                seen["session"] = (
+                    await db.execute(select(Session.status, Session.runner_id))
+                ).one()
+
+        class FakeGraph:
+            async def astream(self, state, stream_mode=None):
+                engine = create_async_engine(url)
+                factory = async_sessionmaker(engine, expire_on_commit=False)
+                # As an app process starting now would.
+                seen["released"] = await release_interrupted_sessions(factory)
+                await look(factory)
+                await engine.dispose()
+                yield {**state, "status": "completed", "summary": "Done."}
+
+        monkeypatch.setattr(graph_module, "build_graph", lambda **kw: FakeGraph())
+        with pytest.raises(SystemExit) as exc_info:
+            main(
+                [
+                    "--config",
+                    str(cfg),
+                    "run",
+                    "--incident",
+                    "pods crashing",
+                    "--tier",
+                    "1",
+                    "--dry-run",
+                ]
+            )
+
+        assert exc_info.value.code == 0
+        [(process_id, kind)] = seen["processes"]
+        assert kind == "cli"
+        assert seen["released"] == 0
+        assert seen["session"] == ("active", process_id)
+        [session] = _sessions(url)
+        assert (session.status, session.runner_id) == ("completed", process_id)
+        assert _processes(url) == []
 
     def test_tier_2_plans_with_the_servers_tools(self, tmp_path, capsys, monkeypatch):
         """Before, no tool list reached the graph at Tiers 2 and 3, so the
@@ -1576,6 +1649,8 @@ class TestTier1StopWithTheRealGraph:
         [session] = _sessions(url)
         assert session.status == "stopped" and session.ended_at is not None
         assert "interrupted" in session.summary
+        # The run's process row goes with it (M1-270).
+        assert _processes(url) == []
 
     @pytest.mark.parametrize("query", ["approval_wait", "stop_poll"])
     def test_a_ctrl_c_during_a_query_still_closes_the_row(
@@ -2152,6 +2227,8 @@ class TestTier1StopWithTheRealGraph:
         assert self.prompts == [] and calls == []
         [session] = _sessions(url)
         assert session.status == "stopped" and "interrupted" in session.summary
+        # The process row written with it goes too (M1-270).
+        assert _processes(url) == []
 
     def test_a_ctrl_c_as_an_unknown_server_closes_the_row_keeps_its_end(
         self, tmp_path, monkeypatch, capsys

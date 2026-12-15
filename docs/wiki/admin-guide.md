@@ -296,7 +296,17 @@ time in the time zone of the browser that saved it: a monthly report for the
 ## 8. Audit retention and archive
 
 Tool output is masked for recognized credential patterns and secret fields,
-including literal password values in Kubernetes environment entries. OpsMender
+including literal password values in Kubernetes environment entries. In text,
+a value of 8 or more characters is masked after a secret's name such as
+`DB_PASSWORD=`, one with a number (`DB_PASSWORD2=`), a name that ends in
+`_PASS` in capitals (`DB_PASS=`), `SECRET_KEY_BASE`, `FERNET_KEY` or
+`ENCRYPTION_KEY`; after a flag (`--password value`, not help text such as
+`--token string`); as a URL's password (`postgres://app:...@db`); and as a
+quoted JSON field under these newer names or `SECRET_KEY`. As a dict's key or
+an environment entry's name, the newer names and `SECRET_KEY` mask a string
+value of 8 or more characters. After the newer names and flags, a value that
+is plainly a reference or a resource name (`${...}`, `arn:...`,
+`projects/...`) is kept. OpsMender
 checks the serialized result against a 64 KiB limit. Oversized output is
 replaced with a marker that records the original size. Operators and admins can
 read protected tool results in Activity, CSV exports, and live sessions.

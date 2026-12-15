@@ -1833,72 +1833,207 @@ diagnosis or plan, so it adds only its times.
 
 ## Secret masking
 
-What main masks, and where. A masked value reads `[redacted secret]` (a
-private key block reads `[redacted private key]`).
+A masked value reads `[redacted secret]` (a private key block reads
+`[redacted private key]`). One masking function serves tool results and the
+chat line; the log file has its own rules and then runs the same last step
+(see The log file). Every example below was run through the masking code;
+all values are fakes.
 
-**Tool results.** Every result a tool returns is masked before the session,
-the model, the audit log (`tool_call_end`), the session page or a ticket
-sees it. A result over 64 KiB of JSON (65,536 bytes) is replaced by "Tool
-result omitted because it exceeds 65536 bytes."; one that cannot be encoded
-by "Tool result omitted because it could not be safely encoded.". The error
-text of a call that raised is masked the same way. A Skill workflow step's
-output, error and inputs are masked again in the session's saved result.
+### What is masked
 
-**Forms masked in tool results and the chat approval list:**
-- The value of any field whose name, once camel case is split and every
-  other separator becomes `_`, is `accesstoken`, `apikey`, `clientsecret`,
-  `docker_auth_config`, `pgpassword`, `privatekey` or `refreshtoken`, or
-  is, or ends in `_` followed by, `password`, `passwd`, `pwd`, `token`,
-  `secret`, `api_key`, `access_key`, `private_key`, `authorization` or
-  `cookie`. So `DB_PASSWORD`, `dbPassword` and `x-api-key` are masked, but
-  `dbpassword`, `mytoken` and `secret_key` are not. Also the `value` of an
-  object whose `name` is such a name (an environment variable entry). A
-  string that holds JSON is read as JSON and masked the same way. Such a
-  field written as quoted JSON inside text is masked too.
-- PEM private key blocks; AWS access key ids (`AKIA` and 16 characters);
-  JSON Web Tokens; keys starting `sk-` (with 16 or more characters after
-  it); tokens starting `ghp_`, `gho_`, `ghu_`, `ghs_` or `ghr_` with 20 or
-  more characters after it; tokens starting `glpat-`, `ntn_` or
-  `github_pat_` with 12 or more; Slack `xoxa-`, `xoxb-`, `xoxp-` and
-  `xoxs-` tokens; a `Bearer` token of 16 or more characters; HTTP Basic
-  credentials that decode to `user:password`.
-- In text, a value of 8 or more characters after `api_key`, `api-key`,
-  `apikey`, `secret`, `token`, `password`, `passwd` or `pwd` followed by
-  `=` or `:`, and after a longer name ending in one of them on the same
-  line (for example `DB_PASSWORD=`, `api_token:`,
-  `AWS_SECRET_ACCESS_KEY=`). A value shorter than 8 characters after such a
-  name is not masked.
+**Shapes anywhere in text:** PEM private key blocks; AWS access key ids
+(`AKIA` and 16 characters); JSON Web Tokens; keys starting `sk-` (with 16
+or more characters after it); tokens starting `ghp_`, `gho_`, `ghu_`,
+`ghs_` or `ghr_` with 20 or more characters after it; tokens starting
+`glpat-`, `ntn_` or `github_pat_` with 12 or more; Slack `xoxa-`, `xoxb-`,
+`xoxp-` and `xoxs-` tokens; `Bearer` followed by 16 or more characters;
+`Basic` followed by credentials that decode to `user:password`.
 
-**Prompts.** The model sees tool results and error text only as masked
-above, inside marked untrusted blocks. The incident description, the
-operator's chat messages, the planned parameters and the co-pilot's prompt
-are not masked.
+**A value after a name in text.** The value must have 8 or more
+characters, after the name and `=` or `:` (no other separator).
 
-**Audit rows.** `tool_call_end` results are masked. The parameters in
-`tool_call_start`, `tool_call_blocked`, workflow step entries and rollback
-entries, and the action stored on an approval request, are kept as the
-model or the Skill wrote them, unmasked.
+| Name | Masked | Shown |
+|---|---|---|
+| `password`, `passwd`, `pwd`, `token`, `secret`, `api_key`, `api-key` or `apikey` as a word of its own; the value may be on the next line | `password=fixture-pw-0101`, `token:` with the value on the next line | `password=short12` (7 characters) |
+| A longer name ending in `password`, `passwd`, `token` or `secret`, in `_pwd` or `-pwd`, or in `api`, `access`, `private` or `secret` followed by `key` (`_`, `-` or nothing between); the value on the same line | `DB_PASSWORD=fixture-pw-0101`, `dbpassword=...`, `mytoken=...`, `api_token: ...`, `AWS_SECRET_ACCESS_KEY=...`, `secretKey=...`, `DB_PWD=...`, `--password=...` | `OLDPWD=fixture-pw-0101`, `DBPWD=...`, `DB_PASSWORD:` with the value on the next line |
+| `SECRET_KEY_BASE`, `FERNET_KEY`, `ENCRYPTION_KEY` | `FERNET_KEY=fixture-pw-0101`, `ENCRYPTION_KEY: ...` | `FERNET_KEYS=...`, `ENCRYPTION_KEY_2=...`, `MASTER_KEY=...` |
+| A name of the first two rows with a number right after it or after `_` (`pwd` only alone or after `_`) | `DB_PASSWORD2=fixture-pw-0101`, `TOKEN_3=...`, `secret_key_2=...`, `DB_PWD2=...` | `mypwd2=...`, `TOKEN-3=...`, `DB-PASSWORD-2=...`, `DB_PASSWORD_V2=...` |
+| A name ending in `_PASS` in capitals, with or without a number | `DB_PASS=fixture-pw-0101`, `SMTP_PASS=...`, `DB_PASS2=...` | `db_pass=...`, `PASS=...`, `DbPass=...`, `X_PASSPHRASE=...` |
 
-**Session record.** The summary "Workflow failed: {error}" of a failed run
-and the model's own summary are stored as written.
+After the names of the last three rows, a reference is kept: a value that
+starts with `${`, `$(`, `{{`, `arn:` or `projects/` (`FERNET_KEY:
+${FERNET_KEY}` is shown). After the names of the first two rows it is
+masked (`SECRET_KEY: ${SECRET_KEY}` is masked).
 
-**The log.** The log file the server keeps (`OPSMENDER_LOG_FILE`, or `off`
-for none; by default `opsmender.log` beside the audit log,
-`opsmender-{role}.log` on a distributed install) is masked: the token
-shapes and quoted secret fields above, SQL parameters, the user and
-password of a URL and everything after a URL's host, intake path tokens
-past their first eight characters,
-`token` and `access_token` query values, `Authorization` and `Cookie`
-header values, any value after a name ending like a secret's (any length),
-bearer tokens that contain a digit, and Slack `xapp-` tokens. The console
-output is not masked, except that the access log masks intake path tokens
-and `token` and `access_token` query values.
+**A flag's value in the next word,** of 8 or more characters, with one or
+two dashes before the flag:
+
+| Flag | Masked | Shown |
+|---|---|---|
+| A flag whose name is, or ends after `-` or `_` in, `password`, `passwd`, `token`, `api-key`, `access-key` or `secret-key` (`-`, `_` or nothing before `key`), or ends in `-secret` or `_secret` after a prefix | `--password fixture-pw-0109`, `--db-password ...`, `--auth-token ...`, `--client-secret ...`, `--api_key ...`, `--secretkey ...`, `-password ...`, `--password "fixture pw 0109"` | `--dbpassword ...`, `--authtoken ...`, `--clientsecret ...` |
+| Flags not read | | `--pass`, `-p`, `--secret`, `--pwd`, `--private-key`, `--passphrase`, `--no-password` |
+| Values taken for help text or kept | | `--password secretpass` (letters only), `--password PASSWORD` (capitals), `--token <token>`, `--password ${DB_PASSWORD}` (a reference) |
+
+**A URL's password:** `scheme://user:password@host`, 8 or more characters
+up to the first `@`, also when it is a reference.
+`postgresql://app:fixture-pw-0101@db:5432/app` becomes
+`postgresql://app:[redacted secret]@db:5432/app`; a port (`host:5432/`) is
+not read as a password.
+
+**Fields, keys and environment entries.** These are read in a result's
+JSON, in a string that is wholly JSON (read as JSON, and written back as
+JSON when anything in it is masked), as a quoted `"NAME": "value"` field in
+text, and as an environment entry (`{"name": ..., "value": ...}`, whose
+`value` is masked when its `name` is read) in a result's JSON or in a
+string that is wholly JSON. A name is first folded: it is split where a
+lower-case letter or digit meets a capital (`dbPassword` becomes
+`db_password`), lower-cased, and every other separator becomes `_`. A run
+of capitals joined to the next word is not split (`DBPassword` folds to
+`dbpassword`). The `_PASS` rule reads the name as written.
+
+| Name, after folding | Value masked | Masked | Shown |
+|---|---|---|---|
+| `accesstoken`, `apikey`, `clientsecret`, `docker_auth_config`, `pgpassword`, `privatekey`, `refreshtoken`, or a name that is, or ends in `_` followed by, `password`, `passwd`, `pwd`, `token`, `secret`, `api_key`, `access_key`, `private_key`, `authorization` or `cookie` | As a dict key or environment entry: any value but null, however short. As a quoted field in text: a quoted string, however short | `DB_PASSWORD`, `dbPassword`, `x-api-key`, `Authorization`; `"password": "abc"` in text | `dbpassword`, `mytoken`, `DBPassword`, `APIToken`, `MYSQLPassword`, `AWSSecret` |
+| `secret_key`, `secret_key_base`, `fernet_key`, `encryption_key`, a name of the row above with a number after it, or a name ending in `_PASS` in capitals (as written) | A string of 8 or more characters that is not a reference and holds no `[` or `…`; as a quoted field in text, also no raw control character, DEL or bad escape | `secret_key`, `secretKey`, `SECRET_KEY`, `FERNET_KEY`, `DB_PASSWORD2`, `DB_PASS` | `db_pass`; `SECRET_KEY` with a 7-character value; `FERNET_KEY` with a number |
+
+### What is still shown in tool results and the chat line
+
+**Short values.** Under 8 characters in text after a name (except an older
+name's quoted `"NAME": "value"` field, which is masked at any length),
+after a flag, or in a URL (`postgres://app:fake-07@db/app`); under 8
+characters under the newer names as a field, key or entry.
+
+**Shapes not read:**
+- a flag and its value as separate list items, such as a container's
+  `args` (`["--password", "fixture-pw-0109"]`), as a dict and as JSON text;
+- an environment entry inside other text (`pod spec: "env": [{"name":
+  "DB_PASSWORD", "value": "fixture-pw-0101"}]`, or cut-off JSON);
+- an `Authorization` header other than `Bearer` or `Basic`
+  (`Authorization: Token fixture-tok-0101`, a raw key, `Digest`,
+  `Proxy-Authorization`), and `Cookie` and `Set-Cookie` headers;
+- the separators `=>` and ` := ` (`password => 'fixture-pw-0101'`), and a
+  quoted name with an unquoted value (`"DB_PASS": fixture-0101`);
+- a value on the next line after a longer name (`DB_PASSWORD:` then a line
+  break), a Python repr's quoted names (`{'FERNET_KEY': '...'}`), YAML
+  block scalars, and a YAML environment entry written as text;
+- a name, flag or scheme right after `]` (`[x]DB_PASS=...`,
+  `]postgres://...`), a scheme right after a digit (`1postgres://...`), a
+  scheme after a word holding a character no scheme holds
+  (`TESTS_PASSpostgres://...`), and `user:password@host` with no scheme.
+
+**Values kept whole or in part:**
+- a URL password holding `,`, `;`, `/`, `<`, `>`, a quote, a backslash,
+  `[`, `…`, whitespace or a control character, or with a quote in its user
+  part; one holding `@` is masked only up to its first `@` when that part
+  has 8 or more characters (`postgres://app:fixture-pw@0101@db/app` becomes
+  `postgres://app:[redacted secret]@0101@db/app`);
+- after a newer name or a flag, a double-quoted value that starts, spaces
+  aside, with `:`, `,`, `]` or `}` (`DB_PASS="}fixture-0101"`; the same
+  value after `DB_PASSWORD` is masked);
+- after a newer name or a flag, a quoted value holding the other quote, a
+  backslash, `[`, `…` or a control character: its first run of 8 or more
+  characters is masked when that run ends at whitespace (a space, a tab, a
+  line break, `\x1c` to `\x1f`), a comma or a semicolon, and the rest is
+  shown
+  (`DB_PASS="fixturehorse battery it's"` becomes
+  `DB_PASS="[redacted secret] battery it's"`); when its first word is
+  shorter, or a backslash, `[`, `…` or another control character follows
+  it, the whole value is shown (`DB_PASS="fixturehorse[battery]"`);
+- after a newer name or a flag, an unquoted value holding a backslash,
+  `[`, `…` or a control character that is not whitespace
+  (`DB_PASS=fixture[horse01`);
+- a newer name's quoted field in text whose value holds a raw control
+  character (a tab included), DEL or a bad escape.
+
+**Names and keys:** the names in the Shown columns above; every dict's
+`name` string, which is masked only by the shapes and the older names'
+rules, so `{"name": "Run psql postgresql://app:fixture-pw-0101@db/app"}`
+keeps the password; a dict key that holds a secret itself
+(`{"DB_PASS=fixture-pw-0101": "x"}`); and a newer name written with an
+escape in a quoted field in text (`"DB_PASS": "..."`; an older name
+with an escape is read).
+
+### Where masking happens, and how many times
+- **When a call is recorded,** its result (or the error of a call that
+  raised) is masked once. That masked result is what the `tool_call_end`
+  row stores, what the live event on the session page carries, what the
+  session's state holds for a planned call and what the model's prompts
+  show. A result over 64 KiB of JSON (65,536 bytes) is replaced by "Tool
+  result omitted because it exceeds 65536 bytes.", one that cannot be
+  encoded by "Tool result omitted because it could not be safely
+  encoded.". The size is measured again after masking. A mask is 17
+  characters, so masking a shorter value adds bytes, and JSON text inside
+  a result that has a mask in it is written back with its spacing and
+  escapes changed, which can add bytes. So a result just under the limit
+  can be left out; its receipt then gives the size before masking.
+- **On read,** Activity, the session page when it loads its history, and
+  the audit CSV export mask a stored `tool_call_end` or workflow step
+  result again. Activity shows results to admins and operators only. The
+  incident page's timeline returns the stored result as it is, without
+  masking it again.
+- **A Skill workflow step's** output and error are masked a second time,
+  and its inputs for the first time, before they enter the session's
+  state: its tool calls, its workflow result and the saved progress. The
+  model writes its verification and summary from them; the postmortem
+  draft does not use them.
+- **Once only:** a planned tool call's result, the live event's result and
+  the chat approval line (the tool name and the facts it shows).
+
+A second masking can mask more than the first: text the first masking made
+into valid JSON is then read field by field. In rare shapes of malformed
+JSON text, what a second masking adds can also differ from what it added
+before the newer forms were masked, and leave shown a value that the first
+masking showed too. Nothing a first masking hides is ever shown by a second:
+the hidden text is no longer there.
+
+### What is not masked
+- **Prompts:** the incident description, the operator's chat messages, the
+  planned parameters and the co-pilot's prompt.
+- **Audit rows and live events:** the parameters in `tool_call_start`,
+  `tool_call_blocked`, workflow step entries and rollback entries, the
+  same parameters in the live events, the inputs of a workflow step's
+  audit row, a workflow step's template error, and the action stored on an
+  approval request (which the Approvals page shows).
+- **Errors:** the summary "Workflow failed: {error}" of a failed run and the
+  live error event that carries the same text; a failed rollback's
+  exception text, stored in `tool_call_blocked` as "rollback failed:
+  {error}" and returned in the rollback report.
+- **The model's own summary,** stored as written.
+
+### The log file
+The log file the server keeps (`OPSMENDER_LOG_FILE`, or `off` for none; by
+default `opsmender.log` beside the audit log, `opsmender-{role}.log` on a
+distributed install) is masked with its own rules first: the token shapes
+and quoted secret fields above; SQL parameters (`[parameters: masked]`);
+the user and password of a URL and everything after a URL's host; intake
+path tokens past their first eight characters (cut with `…`); `token` and
+`access_token` query values (`[redacted]`); every `Authorization` and
+`Cookie` header value; any value after a name ending like a secret's (any
+length, so `OLDPWD=` too); bearer tokens that contain a digit; and Slack
+`xapp-` tokens. Then the same last step tool text gets masks a flag's
+value, a value of 8 or more characters after a newer name, and a newer
+name's quoted JSON field (a URL is already cut to its host by then). The
+log never reads environment entries. `opsmender doctor` masks each log
+line again when it shows it. The console output is not masked, except that
+the access log masks intake path tokens and `token` and `access_token`
+query values.
 
 *In the code:* `backend/agent/hygiene.py` (`redact_value`, `redact_secrets`,
-`_secret_key`, `untrusted`), `backend/audit/tool_results.py`
-(`protect_tool_result`), `backend/audit/executor.py` (`audited_tool_call`),
+`_redact_text_fields`, `_secret_key`, `_normalized_key`, `_BARE_NAME`,
+`_SECRET_PATTERNS`, `_mask_more`, `_MORE_PATTERNS`, `_MORE_VALUE`,
+`_MORE_FIELD`, `_more_secret_key`, `_new_name_value`, `untrusted`),
+`backend/audit/tool_results.py` (`protect_tool_result`),
+`backend/audit/executor.py` (`audited_tool_call`),
+`backend/api/routes/audit.py` (`_visible_result`),
+`backend/api/routes/incidents.py` (`get_incident_timeline`),
+`backend/agent/nodes.py` (`_build_workflow_plan`),
+`backend/agent/workflow_executor.py` (`WorkflowExecutor._log_step`),
+`backend/api/session_runner.py` (`LiveAuditLogger`,
+`_run_session_workflow_inner`), `backend/workflow/rollback.py`
+(`_log_attempt_blocked`, `replay_compensating_inverses`),
 `backend/logging_config.py` (`redact_log_text`, `_MaskingFormatter`,
-`AccessSecretFilter`), `backend/bots/dispatcher.py` (`_chat_text`)
+`AccessSecretFilter`), `backend/bots/dispatcher.py` (`_chat_text`),
+`cli/opsmender.py` (`_say`)
 
 ## Audit log entries a session writes
 
@@ -1909,9 +2044,9 @@ to the JSONL file at `OPSMENDER_AUDIT_LOG`.
 |---|---|---|
 | `session_start` | A run begins, after its tools are set up | Session, tier |
 | `tool_call_start` | Before each call the executor is given, ahead of its own tier check (so also for a call it then refuses and a call held back after a Stop), and before each rollback attempt | Tool, parameters as sent (for an approved action, those the request holds), unmasked; `_rollback_of` for a rollback attempt |
-| `tool_call_end` | After each call | Masked result or omission receipt, duration; `not_sent: true` for a call held back after a Stop |
+| `tool_call_end` | After each call | Masked result or omission receipt (masked again when Activity, the session page or the CSV export reads it; returned as stored on the incident timeline), duration; `not_sent: true` for a call held back after a Stop |
 | `tool_call_blocked` | The gate refuses a planned action; the executor's own check refuses a call; a rollback skips or fails | Tool, parameters, `block_reason`, the class as the result |
-| `workflow.step.completed`, `workflow.step.blocked`, `workflow.step.failed` | Each Skill workflow step | Step id, description, inputs, output or error, block reason |
+| `workflow.step.completed`, `workflow.step.blocked`, `workflow.step.failed` | Each Skill workflow step | Step id, description, inputs (unmasked), output or error (a call's output or error masked as the call was recorded, a template error unmasked; both masked again on read), block reason |
 | `session_end` | A run ends normally (not on an error, not when a Stop, an Override, a takeover, a resolve that stops sessions or an incident deletion cancelled it in its own process, not when its process stopped under it) | Session, tier |
 | `approval_decision` | An approval, rejection or redirect from the web or chat (not the CLI) | `tool_name` `approval.decide`, actor, request id, route, status before and after |
 | `tier_override` | An Override | Actor, route, tier before and after |

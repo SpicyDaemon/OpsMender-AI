@@ -109,7 +109,7 @@ Where to find each step:
 * [Session chat](product-behavior-ai-sessions.md#session-chat) (2 flows)
 * [Restarts](product-behavior-ai-sessions.md#restarts) (1 flows)
 * [Memory and postmortem drafts](product-behavior-ai-sessions.md#memory-and-postmortem-drafts) (3 flows)
-* [Secret masking](product-behavior-ai-sessions.md#secret-masking)
+* [Secret masking](product-behavior-ai-sessions.md#secret-masking) (5 flows)
 * [Audit log entries a session writes](product-behavior-ai-sessions.md#audit-log-entries-a-session-writes)
 
 ### Signing in, people and administration

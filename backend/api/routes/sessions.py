@@ -68,6 +68,7 @@ from backend.tiers.resolution import resolve_session_tier_for_incident
 from backend.tiers.sandbox import Tier0Sandbox
 from backend.bots.notifier import schedule_session_chat_event
 from backend.llm.selection import choose_model_for_incident_service
+from backend.services.app_processes import runner_id
 from backend.services.session_orchestration import (
     admit_session,
     dispatch_session_ready,
@@ -539,6 +540,8 @@ async def force_start_queued_session(
     )
     cap = int(model.max_concurrent_sessions or 0)
     session.status = "active"
+    # This process runs it (M1-270).
+    session.runner_id = runner_id()
     session.model_config_id = model.id
     session.model_provider = model.provider
     session.model_id = model.model_id
@@ -775,6 +778,8 @@ async def override_session(
     # re-run workflow drives under operator supervision.
     await SessionRepo.set_status(db, org_id, session_id, status="active")
     session.tier = target_tier
+    # The workflow is re-run in this process (M1-270).
+    session.runner_id = runner_id()
 
     # A human is now in control. An unowned incident becomes theirs (mirrors
     # the Tier 1/2 ack-then-start gate); an owner keeps it, refreshing the lock

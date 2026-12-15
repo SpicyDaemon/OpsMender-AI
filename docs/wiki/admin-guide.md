@@ -52,6 +52,29 @@ are each claimed per row before they run, and a claim lasts one interval, so
 every job runs once across all processes and a process that dies mid-run
 hands its job to another after that interval. SQLite serves one process.
 
+An AI session runs in the app process that starts it, or, for a queued
+session, in the process whose queue sweep admits it. Each process that runs
+sessions (every monolith instance, each `uvicorn` worker, and a Tier 1
+`opsmender run`) records itself in the database's `app_processes` table and
+writes a heartbeat there every 15 seconds, with the database's clock, and
+each session records the process that runs it. A starting, scaling or
+rolling instance leaves the sessions the other instances run. When a process
+shuts down in order it deletes its record, and its sessions that are still
+running or waiting for an approval are stopped at once, at the next start or
+by any instance's queue sweep (every 30 seconds by default). When one
+crashes, its sessions are stopped once its heartbeat is 90 seconds old on
+the database's clock, by an instance whose own heartbeats have come on time
+for 90 seconds and whose last one is recent, measured on its own steady
+clock and on the database's. So a database outage does not make live
+instances stop each other's sessions, and neither do processes that slept
+together on one host (a laptop, a suspended virtual machine): after waking,
+a process judges nothing until it has written on time for 90 seconds again.
+A process whose host slept, or was cut off from the database, for over 90
+seconds is still judged gone by the instances on other hosts, as after a
+crash, and so is a process on a woken host that cannot write its heartbeat
+for 90 seconds, even by a process on its own host. The hosts' wall clocks
+are never read. In distributed mode nothing is recorded or stopped this way.
+
 SQLite, the standalone binary's default database, serves one app process. That
 process takes incoming alerts one at a time, so identical alerts that arrive
 together open one incident. Several app processes on one database, the
@@ -273,7 +296,17 @@ time in the time zone of the browser that saved it: a monthly report for the
 ## 8. Audit retention and archive
 
 Tool output is masked for recognized credential patterns and secret fields,
-including literal password values in Kubernetes environment entries. OpsMender
+including literal password values in Kubernetes environment entries. In text,
+a value of 8 or more characters is masked after a secret's name such as
+`DB_PASSWORD=`, one with a number (`DB_PASSWORD2=`), a name that ends in
+`_PASS` in capitals (`DB_PASS=`), `SECRET_KEY_BASE`, `FERNET_KEY` or
+`ENCRYPTION_KEY`; after a flag (`--password value`, not help text such as
+`--token string`); as a URL's password (`postgres://app:...@db`); and as a
+quoted JSON field under these newer names or `SECRET_KEY`. As a dict's key or
+an environment entry's name, the newer names and `SECRET_KEY` mask a string
+value of 8 or more characters. After the newer names and flags, a value that
+is plainly a reference or a resource name (`${...}`, `arn:...`,
+`projects/...`) is kept. OpsMender
 checks the serialized result against a 64 KiB limit. Oversized output is
 replaced with a marker that records the original size. Operators and admins can
 read protected tool results in Activity, CSV exports, and live sessions.

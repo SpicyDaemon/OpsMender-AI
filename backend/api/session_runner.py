@@ -67,6 +67,7 @@ from backend.skills.parser import (
 from backend.tiers.enforcement import check as tier_check, normalize_tier
 from backend.tiers.sandbox import build_sandbox_for_session
 from backend.bots.notifier import schedule_session_chat_event
+from backend.services.app_processes import record_runner
 from backend.services.incident_timeline import record_lifecycle_comment
 from backend.integrations.tools import (
     IntegrationToolRuntime,
@@ -890,6 +891,7 @@ async def _run_session_workflow_inner(
             raise RuntimeError(f"Session not found: {session_id}")
 
         org_id = session.org_id
+        await record_runner(factory, session_id)
 
         llm = await _resolve_llm(factory, session)
         incident, pending_messages = await _resolve_incident_and_messages(

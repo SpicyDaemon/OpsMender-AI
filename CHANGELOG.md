@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A product behavior reference in the wiki
+  (`docs/wiki/product-behavior.md`). It says what the product does at each
+  action and event and what result to expect: who may do it, the steps in
+  the order the product performs them, what you should see afterwards, and
+  every case in which it is refused, with the exact response. Flow charts
+  show the flows that branch. It has an overview and three parts: alerts,
+  incidents and paging; AI sessions, approvals and what the AI may do;
+  signing in, people and administration. It is written from the code, not
+  from the guides, and describes the product as it is, including where two
+  ways of doing the same thing behave differently. No product change.
 - `opsmender doctor` now shows the evidence for what it finds. Every server
   process keeps a copy of its log in `opsmender.log` beside the audit log
   (`opsmender-api.log` and so on for each role of a distributed

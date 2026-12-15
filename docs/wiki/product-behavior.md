@@ -115,7 +115,7 @@ Where to find each step:
 ### Signing in, people and administration
 
 * [At a glance: accounts, roles and administration objects](product-behavior-administration.md#at-a-glance-accounts-roles-and-administration-objects)
-* [First start](product-behavior-administration.md#first-start) (3 flows)
+* [First start](product-behavior-administration.md#first-start) (4 flows)
 * [Signing in with a password](product-behavior-administration.md#signing-in-with-a-password) (10 flows)
 * [Signing in through OIDC and SAML](product-behavior-administration.md#signing-in-through-oidc-and-saml) (5 flows)
 * [People](product-behavior-administration.md#people) (10 flows)

@@ -21,12 +21,12 @@ Every session has one of eight statuses:
 | Status | Meaning |
 |---|---|
 | `queued` | Waiting for a model slot. Holds no slot. |
-| `active` | Admitted. Its run is working, or waiting for its turn in this process. Holds a slot. |
+| `active` | Admitted. Its run is working, or waiting for its turn in the process that runs it. Holds a slot. |
 | `awaiting_approval` | Its run is waiting for an answer to an approval request. Holds a slot. |
 | `completed` | The run reached its end without a failure or a time limit. |
 | `failed` | The run stopped on an error. |
 | `timed_out` | An approval request expired, or a Tier 0 time limit was hit. |
-| `stopped` | A person pressed Stop, the incident was resolved or combined in a way that stops its sessions (not from a chat card, a signed link or Slack `/resolve`), the app restarted, or a CLI Tier 1 run was interrupted with Ctrl-C. |
+| `stopped` | A person pressed Stop, the incident was resolved or combined in a way that stops its sessions (not from a chat card, a signed link or Slack `/resolve`), a single-process app released it because the process running it was gone (an orderly shutdown or restart, a crash, a killed CLI run, or a live process judged gone; see Restarts), or a CLI Tier 1 run was interrupted with Ctrl-C. |
 | `cancelled` | A queued session was removed before it started. |
 
 Only `active` and `awaiting_approval` sessions count toward a model's
@@ -56,24 +56,28 @@ stateDiagram-v2
   Active --> Completed : run ends
   Active --> TimedOut : Tier 0 time limit or an earlier expiry
   Active --> Failed : run error
-  Active --> Stopped : Stop, a resolve that stops sessions, or restart
-  Awaiting --> Stopped : Stop or a resolve that stops sessions
+  Active --> Stopped : Stop, a resolve that stops sessions, or a release
+  Awaiting --> Stopped : Stop, a resolve that stops sessions, or a release
   Active --> Active : Override or takeover runs it again
 ```
 
+A release is the stop of a session whose process is gone (see Restarts).
 Four writes do not follow the chart and are described where they happen: a
-run on a distributed worker that keeps going after a Stop writes its own end
-status over `stopped`; on a distributed install, the worker's run that was
-waiting on an approval when an Override or a takeover expired it writes
-`timed_out` over the session the new run is working on; a takeover of a
-session in `awaiting_approval` leaves that status as it is while the new
-run works, until the new run asks for an approval or ends; and a later
-approval request in the same plan pass moves a session from `timed_out`
-back to `awaiting_approval`.
+run in another process than the one that took a Stop (a distributed worker,
+or another app process on the same database), or a run of a live process
+that a release judged gone, keeps going and writes its own end status over
+`stopped`; a run in another process than the one that took an Override or
+a takeover, if it was waiting on an approval that the Override or takeover
+expired, writes `timed_out` over the session the new run is working on; a
+takeover of a session in `awaiting_approval` leaves that status as it is
+while the new run works, until the new run asks for an approval or ends;
+and a later approval request in the same plan pass moves a session from
+`timed_out` back to `awaiting_approval`.
 
 *In the code:* `backend/db/models.py` (`Session`), `backend/db/repos.py`
 (`SessionRepo.active_occupancy_by_model_config`,
-`SessionRepo.get_nonterminal_for_incident`)
+`SessionRepo.get_nonterminal_for_incident`),
+`backend/services/session_orchestration.py` (`_release`)
 
 ## AI Autonomy Tiers and what a tool call may do
 
@@ -389,7 +393,8 @@ table above). A session with no incident: admins only, through the API.
 8. When the person starting is the incident's owner, the start extends their
    acknowledgement lock.
 9. The session's run is started: in this process on a single-process
-   install or a worker, else announced to the workers with a PostgreSQL
+   install (which records itself as the session's runner, see Restarts)
+   or a worker, else announced to the workers with a PostgreSQL
    notification that reaches every listening worker, and each one that
    receives it starts a run of the session without checking for another.
 
@@ -420,8 +425,11 @@ each stage and tool call.
 - A session with no incident is created `active` but no run is started for
   it: the start is dispatched only for sessions linked to an incident. When
   the request named a saved model with a free slot, the session is placed
-  on that model and counts against its cap until it is stopped (by a person
-  or, on a single-process install, by the next restart).
+  on that model and counts against its cap until it is stopped: by a
+  person, or, on a single-process install, by a release once the process
+  that created it is gone (after an orderly shutdown, at the next start or
+  another live process's next check; after a crash, by a check once its row
+  is stale; see Restarts).
 
 ```mermaid
 flowchart TD
@@ -458,9 +466,11 @@ flowchart TD
    tier (which can be more autonomous than before) and its workflow profile
    the workspace's.
 3. If it was `active` or `awaiting_approval`: its run in this process is
-   cancelled and its pending approval requests are expired. Its status is
-   not changed, so a session in `awaiting_approval` stays so, with no
-   pending request, until the new run asks for an approval or ends.
+   cancelled, its pending approval requests are expired, and, on a
+   single-process install, this process is recorded as its runner. Its
+   status is not changed, so a session in `awaiting_approval` stays so,
+   with no pending request, until the new run asks for an approval or
+   ends.
 4. The audit log gets `session_takeover` with the actor.
 5. If it was `queued` and `force` is set, it is force-started: `active` on
    the first candidate model past its cap, an audit `session_force_start`
@@ -483,13 +493,18 @@ run without looking for one already running, so two or more runs of the
 same session can work at once. If the worker's old run was waiting on an
 approval, the expiry of that request ends its wait as an expiry: it writes
 `timed_out` and `ended_at` over the session the new run is working on,
-posts "AI session failed" to channels and drains the queue.
+posts "AI session failed" to channels and drains the queue. With several
+single-process app processes on one database, the same holds for an old
+run in another process than the one that took the takeover: it is not
+cancelled and goes on beside the new run, which runs in the process that
+took the takeover.
 
 *In the code:* `backend/api/routes/sessions.py` (`create_session`),
 `backend/services/session_orchestration.py` (`admit_session`,
 `dispatch_session_ready`), `backend/api/session_runner.py`
 (`cancel_session_workflow`), `backend/services/incident_events.py`
-(`start_incident_created_subscriber`)
+(`start_incident_created_subscriber`), `backend/services/app_processes.py`
+(`runner_id`)
 
 ### When a person starts a session from a chat card or a signed action link
 
@@ -561,7 +576,10 @@ its configuration. No OpsMender role is checked.
    3 is read as 2.
 2. Only a Tier 1 run writes a session row: in the workspace (the oldest
    organization), status `active`, with the incident text as its first chat
-   message. Tier 0 and Tier 2 runs write no session row.
+   message. In the same transaction it records its own process (a row in
+   `app_processes`, kind `cli`) as the session's runner, and from then on
+   writes that row every 15 seconds. Tier 0 and Tier 2 runs write no
+   session row and record no process.
 3. The model is the Anthropic client (`--model` to choose), or a stub with
    `--dry-run`.
 4. The MCP server is `--mcp-server`, else the first active workspace server,
@@ -591,7 +609,17 @@ its configuration. No OpsMender role is checked.
    approvals expired." and expires its pending requests.
 8. At the end a Tier 1 row is closed with the run's status and summary, and
    its pending requests expire, unless a person already stopped it or an
-   Override moved it.
+   Override moved it. On every way out (the end, an error, Ctrl-C, a
+   refusal after the row was written) the run then stops writing its
+   process row and deletes it, giving each at most 5 seconds.
+9. Because its process is recorded, a restart of a single-process app
+   leaves the run's session alone while the run keeps writing its row. If
+   the CLI process dies without that cleanup (killed), its row stops being
+   written, and a single-process app's periodic check stops the session once
+   the row has gone 90 seconds unwritten (see Restarts); a distributed
+   install never does. If the row was deleted but the session is still
+   `active` or `awaiting_approval`, the next start or check of a
+   single-process app stops it at once.
 
 **What you should see:** the printed session id, tier and Skill, then the
 summary, diagnosis, verification, and counts of planned, approved, blocked,
@@ -604,12 +632,12 @@ workspace (start `opsmender serve` once to create it)."; "Tier 1 approval
 flow requires a reachable database. Connection/setup failed: {error}";
 "LLM setup failed: {error}"; "MCP server '{name}' is not an active server
 of the workspace or the environment."; a failed connection prints "MCP
-connection failed:
-{error}" and the run continues without tools; any other error prints
-"Workflow failed: {error}". Each refusal exits with code 1.
+connection failed: {error}" and the run continues without tools; any
+other error prints "Workflow failed: {error}". Each refusal exits with code 1.
 
 *In the code:* `cli/opsmender.py` (`_run_incident`, `_SessionStopWatch`,
-`_close_cli_session`)
+`_close_cli_session`), `backend/services/app_processes.py`
+(`ProcessHeartbeat`)
 
 ## The capacity queue
 
@@ -684,11 +712,15 @@ transaction of its own:
 4. With a slot: `active`, the model recorded, `started_at` now, Inbox "AI
    session started: {title}" ("Capacity became available on {model}."),
    channel post "AI session started after waiting for capacity", and its
-   run starts.
+   run starts. On a single-process install the process whose drain
+   admitted the session is recorded as its runner and runs it; on a
+   distributed install the session is announced to the workers.
 
-The scheduler tick runs the drain, then the approval hold sweep (see
-Approvals). A tick that fails is logged ("session queue scheduler tick
-failed") and the next tick runs on time.
+On a single-process install the scheduler tick first runs the release
+check (see Restarts), then the drain, then the approval hold sweep (see
+Approvals). A failing release check is logged ("session release check
+failed") and the drain still runs; a failing drain or sweep is logged
+("session queue scheduler tick failed"); the next tick runs on time.
 
 ```mermaid
 flowchart TD
@@ -702,7 +734,8 @@ flowchart TD
 ```
 
 *In the code:* `backend/services/session_orchestration.py`
-(`drain_session_queue`, `schedule_queue_drain`, `SessionQueueScheduler`),
+(`drain_session_queue`, `schedule_queue_drain`, `SessionQueueScheduler`,
+`release_sessions_of_gone_processes`),
 `backend/db/repos.py` (`SessionRepo.list_queued_for_drain`,
 `SessionRepo.admit_queued`)
 
@@ -721,8 +754,9 @@ queued session is also open to its incident's owner.
   they do not move one place.
 - **Force-start now** (`POST /sessions/{id}/queue/force-start`): the session
   becomes `active` on the incident's first candidate model past its cap,
-  marked force-started with the occupancy and cap at that moment, and its
-  run starts. It ignores the queue expiry, the incident's status and a
+  marked force-started with the occupancy and cap at that moment, with this
+  process recorded as its runner on a single-process install, and its run
+  starts. It ignores the queue expiry, the incident's status and a
   requested model. It writes no audit entry, no Inbox notice and no channel
   post.
 - **Cancel one** (`POST /sessions/{id}/queue/cancel`): `cancelled` with
@@ -759,7 +793,10 @@ Override or a takeover).
 1. **A turn in this process.** Each process runs at most
    `OPSMENDER_INCIDENT_SESSION_CONCURRENCY` session runs at once (default
    1, between 1 and 5). Others wait their turn while their row already says
-   `active` and holds its model slot.
+   `active` and holds its model slot. When its turn comes on a
+   single-process install, the run records this process as the session's
+   runner if the session is `active` or `awaiting_approval` and has none
+   (see Restarts).
 2. **The model:** the session's model config. A session with none and no
    provider uses the workspace default model (even a disabled one), else
    the stand-in that
@@ -1197,8 +1234,10 @@ request.
 **What you should see:** the request shows expired; the session
 `timed_out`. When a run is waiting on the request, channels get "AI session
 failed" when the run reads the expiry, and again when the run ends. The
-sweep itself posts nothing to channels, so a request with no run behind it,
-as after a restart, expires with no channel post.
+sweep itself posts nothing to channels, so a request with no run waiting
+on it (for example one of a crashed process's session not yet released,
+one left from before processes were recorded, or one whose distributed
+worker stopped) expires with no channel post.
 
 **When it is refused or does nothing (Extend):** 404 "Approval request not
 found"; 403 "Only the incident's owner, an operator of the team handling it
@@ -1226,11 +1265,29 @@ cancelled, completed, failed) keeps its status when its request expires.
   run that failed during the wait, or a Tier 0 run whose time limit ran out
   during it): the answer is recorded and audited (not by the CLI), the
   session keeps its status, and nothing runs.
-- **A restart** does not end a session that awaits approval: an answer
-  after a restart makes it `active` with no run behind it (see Restarts).
+- **The session was released** because its process was gone (an orderly
+  shutdown or restart, a crash, a killed CLI run, or a live process judged
+  gone, on a single-process install; see Restarts): the release expired
+  its pending requests and stopped it, so an answer is refused as after a
+  Stop, with 409 "Approval request is already
+  expired" on the web ("Approval request is already expired." in chat,
+  "Approval request is already expired: {id}" from the CLI), and an
+  Override gets 409 "Session is not running (status=stopped)". Until a
+  crashed process's session is released it still shows `awaiting_approval`:
+  an answer then is recorded, the session becomes `active` with no run
+  behind it, and the release later stops it as an `active` session; the
+  approved action never runs.
+- **A waiting session with no process recorded whose run is gone** (one
+  from before processes were recorded, or from the demo seed) is never
+  released while it waits: an answer makes it `active` with no run behind
+  it, and the next start of a single-process app stops it. On a distributed
+  install nothing is released, and a worker's run still waiting on the
+  request acts on the answer.
 
 *In the code:* `backend/approvals/service.py` (`answer_approval`,
-`session_end_reason`, `ApprovalService._ended_resolution`)
+`session_end_reason`, `ApprovalService._ended_resolution`),
+`backend/approvals/decisions.py` (`decide`),
+`backend/services/session_orchestration.py` (`_release`)
 
 ## Override, Stop and cancel
 
@@ -1244,7 +1301,9 @@ Tier 0 session and **Override → Tier 2** on a Tier 0 or Tier 1 session.
 **What happens:**
 1. The session's run in this process is cancelled and its pending requests
    are expired.
-2. The same session row becomes `active` at the chosen tier.
+2. The same session row becomes `active` at the chosen tier, with this
+   process recorded as its runner (on a distributed install, none is
+   recorded).
 3. If the incident has no owner, the person who overrode becomes its owner
    (timeline "Acknowledged the incident (via session)."); an owner keeps it,
    and a different owner is never replaced.
@@ -1267,17 +1326,20 @@ started." on the timeline, new approvals where Tier 1 asks.
 - 400 "Override can only reduce autonomy. Choose a tier less autonomous than
   the current Tier {n}."
 - 422 for a tier other than 1 or 2.
-- On a distributed install the run on the worker is not cancelled, and its
-  tool calls are not refused (only a stopped or cancelled session's are), so
-  it keeps working at the old tier while the new run works in the API
-  process. If that worker's run was waiting on an approval, the Override's
-  expiry of the request ends its wait as an expiry: it writes `timed_out`
-  and `ended_at` over the overridden, now `active`, session, posts "AI
-  session failed" to channels and drains the queue, while the new run goes
-  on.
+- A run in another process than the one that took the Override (on a
+  distributed install the worker's run; with several single-process app
+  processes on one database, a run in another of them) is not cancelled,
+  and its tool calls are not refused (only a stopped or cancelled session's
+  are), so it keeps working at the old tier while the new run works in the
+  process that took the Override. If that run was waiting on an approval,
+  the Override's expiry of the request ends its wait as an expiry: it
+  writes `timed_out` and `ended_at` over the overridden, now `active`,
+  session, posts "AI session failed" to channels and drains the queue,
+  while the new run goes on.
 
 *In the code:* `backend/api/routes/sessions.py` (`override_session`),
-`backend/paging/escalation.py` (`acknowledge`)
+`backend/paging/escalation.py` (`acknowledge`),
+`backend/services/app_processes.py` (`runner_id`)
 
 ### When a person stops a session
 
@@ -1287,8 +1349,9 @@ session**) on the session page, on a session that is `queued`, `active` or
 `awaiting_approval`.
 
 **What happens:**
-1. The session's run in this process is cancelled at once. A tool call
-   already sent may still finish on the target system.
+1. The session's run is cancelled at once if it runs in the process that
+   took the Stop. A tool call already sent may still finish on the target
+   system.
 2. Its pending approval requests are expired.
 3. The session becomes `stopped` (or `cancelled` when it was queued) with
    `ended_at` now. Its summary is not changed.
@@ -1299,9 +1362,11 @@ session**) on the session page, on a session that is `queued`, `active` or
 6. The session page gets the end, "Session stopped by {username}".
 
 What the run does afterwards:
-- **Single process:** nothing; it was cancelled. No `session_end` entry, no
-  "AI session ended." note, no rollback.
-- **Distributed:** the Stop does not reach a run on a worker. That run reads
+- **In the process that took the Stop:** nothing; it was cancelled. No
+  `session_end` entry, no "AI session ended." note, no rollback.
+- **In another process** (a distributed worker, or another single-process
+  app process on the same database): the Stop does not reach it. That run
+  reads
   the session before every tool call and refuses each one from the Stop on:
   the call is recorded as ended with "the session was stopped; the call was
   not sent", and no rollback ever undoes it. It asks no new approval and
@@ -1328,8 +1393,8 @@ flowchart TD
   B -->|"queued"| C["cancelled, notices, drain"]
   B -->|"active or awaiting_approval"| D["Expire requests, stopped"]
   D --> E{"Where is the run?"}
-  E -->|"this process"| F["Run cancelled"]
-  E -->|"a worker"| G["Run goes on, refuses tool calls"]
+  E -->|"the process that took the Stop"| F["Run cancelled"]
+  E -->|"another process"| G["Run goes on, refuses tool calls"]
   G --> H["Writes its own end status over stopped"]
 ```
 
@@ -1350,9 +1415,10 @@ queued ones become `cancelled` (with an Inbox notice carrying the reason,
 for example "Incident resolved by {username}"), running ones `stopped`,
 pending requests expired, the session page told. Deleting an incident
 cancels its sessions' runs in this process before the sessions are deleted
-with it. A run on a distributed worker is not cancelled; it refuses every
-further tool call with "the session no longer exists; the call was not
-sent".
+with it. A run in another process (a distributed worker, or another
+single-process app process on the same database) is not cancelled; it
+refuses every further tool call with "the session no longer exists; the
+call was not sent".
 
 **When it is refused or does nothing:** resolving from a chat card (Slack,
 Discord), a signed action link or Slack's `/resolve` does not stop a
@@ -1526,52 +1592,163 @@ session-control message; 422 "Model is not available for this session".
 
 ## Restarts
 
-### When the app restarts
+A run lives in the app process that runs it, and nothing resumes it once
+that process is gone. So that a slot is not held by a session no process
+runs any more, a single-process app (`OPSMENDER_DEPLOYMENT_MODE`
+`monolith`, the default) records which process runs each session and
+**releases** the sessions whose process is gone.
 
-**Who can do it:** it happens on every start of the app.
+**Which process runs a session.** When a single-process app starts, before
+anything else that touches sessions, it records itself: a row in
+`app_processes` with a new id, kind `server`. If that first write fails,
+the app does not start. It then writes the row's last-seen time, with the
+database's clock, every 15 seconds. Every session it makes `active` (a
+start, an auto-start, a chat start, the queue drain, a force start, a
+takeover, an Override) carries its id as the session's runner, written in
+the same change (a takeover writes only the runner and leaves the status
+as it is), and a run that starts in it records it on a running session
+that has none. Each process that runs the app records itself, so an
+install that runs the app in several processes on one database (several
+instances, or several `uvicorn` worker processes) has one row per process,
+and each session names the one process that runs it. A Tier 1 `opsmender
+run` records its own process (kind `cli`) with its session row, writes it
+every 15 seconds while it runs and deletes it when it ends, on any
+deployment. On a distributed install the app records no process, so the
+sessions it runs carry none; a Tier 1 `opsmender run` still records its
+own, but nothing there ever releases its session.
 
-**What happens on a single-process install** (`OPSMENDER_DEPLOYMENT_MODE`
-`monolith`, the default):
-1. On shutdown, the process cancels its running session runs; their rows
-   keep their status.
-2. On startup, before any scheduler starts, every session in `active` in
-   every workspace is treated as cut off: its pending approval requests are
-   expired, it becomes `stopped` with the summary "Stopped: the app
-   restarted while this session was running." and `ended_at` now, and its
-   incident's timeline gets "The app restarted while an AI session was
-   working on this incident, so the session was stopped. Nothing it was
-   doing was retried.". The log gets "session.startup_release stopped={n}".
-   Nothing is retried or restarted.
-3. `queued` sessions stay queued; the drain starts them as slots allow.
-4. `awaiting_approval` sessions stay as they are with their pending
-   requests, though no run waits on them any more. If nobody answers, the
-   hold sweep expires the request and the session becomes `timed_out`. If
-   someone answers first, the session becomes `active` with no run behind
-   it and keeps its model slot until the next restart stops it.
-5. A Tier 1 CLI run's `active` row is stopped the same way, and that run
-   then ends at its next check. An `active` row that never had a run (a
-   session with no incident) is stopped too.
-6. If the release fails, the log gets "sessions: startup release failed:
-   {error}" and startup continues.
+### When an app process stops or the app restarts
 
-The release writes no audit entry, no Inbox notice and no channel post.
+**Who can do it:** it happens by itself: when a single-process app shuts
+down, when it starts, and on every tick of its queue scheduler.
 
-**What happens on a distributed install:** nothing is released at startup,
-because runs live on workers that may still be up. A session whose worker
-stopped mid-run stays `active` and keeps its slot.
+**What happens:**
+1. **Orderly shutdown.** The process cancels its running session runs
+   (their status is not changed), then stops writing its row and deletes
+   it, giving a write in flight and then the delete at most 5 seconds each.
+   Its sessions now name a process that has no row. If the delete fails or
+   takes longer than 5 seconds (logged as "app_process.delete_failed"), the
+   row stays and its sessions are released as after a crash. A session the
+   queue drain admits during the shutdown, after the row is deleted, names
+   the deleted process too and is released the same way as the others.
+2. **Startup.** Before any scheduler starts, the starting process releases
+   every `active` or `awaiting_approval` session whose recorded process has
+   no row, and every `active` session with no process recorded (one from
+   before processes were recorded, or from a distributed install). It
+   leaves a session whose process still has a row, even a row that is no
+   longer written (a crash), and an `awaiting_approval` session with no
+   process recorded.
+3. **The periodic check.** On every tick of the queue scheduler (every
+   `OPSMENDER_SESSION_QUEUE_SWEEP_SECONDS`, default 30), before the queue
+   drain, every single-process app releases the `active` and
+   `awaiting_approval` sessions of a process whose row is gone. It also
+   releases those of a process whose row was not written for 90 seconds by
+   the database's clock, but only while it may judge that: its own writes
+   have each succeeded within 15 seconds and come within 30 seconds of the
+   one before, on its own clock and the database's, for at least 90
+   seconds, and its own last write is within 30 seconds of the database's
+   time. These conditions are there so that a database outage, a stalled
+   process or a host that slept does not make live processes stop each
+   other's sessions. While it may judge, it first deletes rows not written
+   for a day. The check never touches a session with no process recorded.
+4. **A process never releases its own sessions**, at startup or in the
+   check.
+5. **A release**, one session at a time, each in its own transaction:
+   - its pending approval requests expire;
+   - it becomes `stopped` with the summary "Stopped: the app restarted
+     while this session was running." and `ended_at` now, but only if it is
+     still in the status, and with the recorded process, it was chosen
+     with: a Stop, an answer, a takeover or an Override that came first
+     wins, and the release then changes nothing, its requests included;
+   - its incident's timeline gets "The app restarted while an AI session
+     was working on this incident, so the session was stopped. Nothing it
+     was doing was retried." for an `active` session, or "The app restarted
+     while an AI session on this incident was waiting for an approval, so
+     the session was stopped and its approval request can no longer be
+     answered. The action it asked for was not run." for one awaiting
+     approval.
+
+   Nothing is retried. The log gets "session.startup_release stopped={n}
+   active={n} awaiting_approval={n}" at startup, or
+   "session.gone_process_release ..." from the check. A session whose
+   release fails is logged ("session.release_failed") and left for the
+   next check (one with no process recorded, for the next start); the
+   others go on.
+6. `queued` sessions stay queued; the drain that follows the check starts
+   them as slots allow.
+
+**What you should see:**
+- After an orderly shutdown of a single-process app process, with or
+  without a restart, the sessions it was running or holding for an approval
+  are `stopped` as soon as a new process starts, or at the next tick of
+  another live app process sharing the database, whichever comes first,
+  without waiting the 90 seconds; their slots are then free.
+- After a crash, the old process's row stays, so the new process's start
+  leaves its sessions. They keep their status and their slots until the old
+  row has gone 90 seconds unwritten and a live single-process app has been
+  writing on time for 90 seconds; the first tick of that app's scheduler
+  after both releases them. When the restarted process is the only one,
+  that is, with the defaults, about 90 to 120 seconds after it starts.
+- An answer to the request of a released session is refused as after a
+  Stop: 409 "Approval request is already expired"; an Override gets 409
+  "Session is not running (status=stopped)".
+- A Tier 1 CLI run's session is left by a start and by the check while the
+  CLI keeps writing its row, so a server restart does not stop it. If the
+  CLI process is killed without its cleanup, its row stops being written
+  and a single-process app's check releases the session once the row has
+  gone 90 seconds unwritten. If the CLI's writes stop reaching the
+  database for 90 seconds while it still runs, the session is released the
+  same way, and the run, finding its session stopped, ends at its first
+  check whose read of the session succeeds (a read that fails counts as
+  not stopped).
+- A live server process is judged gone in the same way when its writes do
+  not reach the database for over 90 seconds, or its host slept that long,
+  while another single-process app can judge: that app releases the
+  process's sessions while their runs go on. Those runs then behave as
+  after a Stop taken in another process: they refuse every further tool
+  call and approval, and at their end write their own status over
+  `stopped` (see Stop).
+- On a single-process install, an `awaiting_approval` session with no
+  process recorded (one from before processes were recorded, or from the
+  demo seed) is left waiting. If nobody answers, the hold sweep expires
+  its request and it becomes `timed_out`. If someone answers, it becomes
+  `active` with no run behind it and no process recorded, keeps its slot,
+  and is stopped by the next start of a single-process app.
+
+**When it is refused or does nothing:**
+- If the startup release fails as a whole, the log gets "sessions: startup
+  release failed: {error}" and startup continues. A failing periodic check
+  logs "session release check failed", and the drain and the approval
+  hold sweep still run.
+- A release writes no audit entry, no Inbox notice and no channel post.
+- On a distributed install the app records and releases nothing: a
+  session whose worker stopped mid-run stays `active` and keeps its slot;
+  one in `awaiting_approval` keeps it until the hold sweep (run by the
+  scheduler role) expires its request and it becomes `timed_out`.
 
 ```mermaid
 flowchart TD
-  A["App starts"] --> B{"Deployment mode"}
-  B -->|"distributed"| C["Nothing released"]
-  B -->|"monolith"| D["Each active session"]
-  D --> E["Requests expired, stopped, timeline note"]
-  B -->|"monolith"| F["queued and awaiting_approval left as they are"]
+  A["Session active or awaiting_approval"] --> M{"Deployment mode"}
+  M -->|"distributed"| N["Never released"]
+  M -->|"monolith"| B{"Process recorded?"}
+  B -->|"none"| C{"Status"}
+  C -->|"active"| D["Released at the next start"]
+  C -->|"awaiting_approval"| E["Left waiting"]
+  B -->|"this process"| F["Never released by it"]
+  B -->|"another process"| G{"That process row"}
+  G -->|"deleted"| H["Released at a start or a check"]
+  G -->|"unwritten 90 seconds"| I["Released by a check<br/>whose process may judge"]
+  G -->|"fresh"| J["Left"]
 ```
 
-*In the code:* `backend/services/session_orchestration.py`
-(`release_interrupted_sessions`, `INTERRUPTED_SUMMARY`),
-`backend/api/app.py` (`_lifespan`)
+*In the code:* `backend/services/app_processes.py` (`ProcessHeartbeat`,
+`start_runner`, `stop_runner`, `record_runner`, `HEARTBEAT_SECONDS`,
+`STALE_SECONDS`, `STOP_WAIT_SECONDS`, `FORGET_SECONDS`),
+`backend/services/session_orchestration.py`
+(`release_interrupted_sessions`, `release_sessions_of_gone_processes`,
+`_release`, `INTERRUPTED_SUMMARY`, `INTERRUPTED_NOTES`,
+`SessionQueueScheduler`), `backend/api/app.py` (`_lifespan`),
+`cli/opsmender.py` (`_run_incident`), migration `09b7b422d190`
 
 ## Memory and postmortem drafts
 
@@ -1625,8 +1802,10 @@ goes on without memory. Memory never changes what the tier gate allows.
    `OPSMENDER_MEMORY_MAX_PER_SERVICE` (default 500) are deleted least
    recently used first, pinned ones never.
 
-**When it is refused or does nothing:** a stopped run never reaches this
-stage on a single process; any failure is logged and the session is
+**When it is refused or does nothing:** a run cancelled in its own process
+(by a Stop, an Override, a takeover, a resolve that stops sessions or an
+incident deletion) never reaches this stage, and neither does a run cut off
+by its process stopping; any failure is logged and the session is
 unaffected. Neither writing nor compaction writes an audit entry.
 
 *In the code:* `backend/memory/writeback.py` (`should_remember`,
@@ -1733,7 +1912,7 @@ to the JSONL file at `OPSMENDER_AUDIT_LOG`.
 | `tool_call_end` | After each call | Masked result or omission receipt, duration; `not_sent: true` for a call held back after a Stop |
 | `tool_call_blocked` | The gate refuses a planned action; the executor's own check refuses a call; a rollback skips or fails | Tool, parameters, `block_reason`, the class as the result |
 | `workflow.step.completed`, `workflow.step.blocked`, `workflow.step.failed` | Each Skill workflow step | Step id, description, inputs, output or error, block reason |
-| `session_end` | A run ends normally (not on an error, not after a Stop on a single process) | Session, tier |
+| `session_end` | A run ends normally (not on an error, not when a Stop, an Override, a takeover, a resolve that stops sessions or an incident deletion cancelled it in its own process, not when its process stopped under it) | Session, tier |
 | `approval_decision` | An approval, rejection or redirect from the web or chat (not the CLI) | `tool_name` `approval.decide`, actor, request id, route, status before and after |
 | `tier_override` | An Override | Actor, route, tier before and after |
 | `session_takeover` | A start on an incident whose session is in progress | Actor |
@@ -1741,7 +1920,7 @@ to the JSONL file at `OPSMENDER_AUDIT_LOG`.
 | `action_link` | A signed action link is confirmed or refused | Action, incident, channel, user, result or refusal code (recorded at tier 0) |
 
 Not audited: Stop, queue cancel, purge, reorder and the Force-start button,
-approval extension and expiry, the restart release, a model switch, who
+approval extension and expiry, a release (see Restarts), a model switch, who
 asked for a rollback, CLI approval answers, and memory writes. Chat commands
 and card presses are recorded in the bot action audit instead.
 

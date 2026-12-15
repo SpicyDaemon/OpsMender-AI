@@ -98,17 +98,34 @@ distributed deployment the `api` role runs the start-up writes below and the
 6. Stored secrets written before encryption (older Slack notification
    channel credentials, MCP server tokens and environment values) are
    encrypted with this server's key. A failure is logged and does not stop the start.
-7. In a monolith, AI sessions still marked active are stopped: their pending
-   approvals expire, the session ends with a summary, and the incident gets
-   the timeline note "The app restarted while an AI session was working on
-   this incident, so the session was stopped. Nothing it was doing was
-   retried." A distributed deployment releases nothing here.
+7. In a monolith, the process first records itself as a running app
+   process: a row with its own id, written with the database's clock. If
+   that first write fails, the start fails. From then on it rewrites the
+   row every 15 seconds, and every AI session it makes active carries its
+   id. It then stops the AI sessions no live process runs: `active` or
+   `awaiting_approval` sessions whose recorded process has no row, and
+   `active` sessions with no process recorded (for example from a version
+   before processes were recorded). A session whose process still has a
+   row is left, however long ago that row was written. A stopped session's
+   pending approvals expire and its incident gets a timeline note;
+   the [AI sessions part](product-behavior-ai-sessions.md) has the details. A failure of this
+   release is logged and does not stop the start. A distributed
+   deployment's app processes record and release nothing; a Tier 1
+   `opsmender run` still records its own process.
 8. The schedulers start (monolith or `scheduler` role): the reliability
    check loop (unless `OPSMENDER_SLA_POLLER_ENABLED=false`), the uptime
    downsampler, the escalation scheduler, the Activity archive job, the
-   retention job, the report scheduler and the AI session queue sweep. The
-   same process opens the Socket Mode connections of Slack notification
-   channels that use it. A distributed `worker` role instead subscribes to
+   retention job, the report scheduler and the AI session queue sweep,
+   which runs every `OPSMENDER_SESSION_QUEUE_SWEEP_SECONDS` (default 30).
+   In a monolith each sweep first stops the AI sessions of another process
+   that deleted its row. It also stops those of a process whose row the
+   database's clock says was last written more than 90 seconds ago, but
+   only while it may judge staleness: its own row has been written on time
+   for the last 90 seconds, and its own last write is within 30 seconds of
+   the database's time. While it may judge, it first deletes rows not
+   written for a day. The sweep never stops this process's own sessions or
+   a session with no process recorded. The same process opens the Socket
+   Mode connections of Slack notification channels that use it. A distributed `worker` role instead subscribes to
    new-incident events to start AI sessions.
 9. With `OPSMENDER_MCP_JSON_SYNC` on, the `mcp.json` file is applied to the
    database (see [the mcp.json mirror](#when-the-mcpjson-mirror-writes-or-reads-the-file)).
@@ -132,7 +149,40 @@ that username.
 `backend/people/bootstrap.py` (`bootstrap_admin`),
 `backend/llm/bootstrap.py` (`bootstrap_model_config`,
 `report_invalid_key_settings`),
-`backend/services/session_orchestration.py` (`release_interrupted_sessions`).
+`backend/services/app_processes.py` (`start_runner`, `ProcessHeartbeat`,
+`stop_runner`, `HEARTBEAT_SECONDS`, `STALE_SECONDS`, `FORGET_SECONDS`),
+`backend/services/session_orchestration.py` (`release_interrupted_sessions`,
+`release_sessions_of_gone_processes`, `SessionQueueScheduler`),
+`backend/db/migrations/versions/09b7b422d190_app_processes_and_session_runner.py`.
+
+### When the server shuts down
+
+**Who can do it:** whoever stops the process. This runs on an orderly
+shutdown only; after a crash the process row stays until other processes
+judge it stale (step 8 above).
+
+**What happens:**
+1. A distributed `worker` role stops listening for new-incident events.
+2. Slack Socket Mode connections are closed.
+3. The AI session tasks running in this process are cancelled, and the
+   shutdown waits for them to end.
+4. In a monolith, the heartbeat stops and the process row is deleted; a
+   write in flight and the delete each get at most 5 seconds. Other
+   processes at their next sweep, or the next start, then stop the
+   sessions that still name this process, without waiting the 90 seconds.
+   If the delete fails or takes longer than 5 seconds (logged as
+   `app_process.delete_failed`), the row stays and those sessions are
+   stopped as after a crash. A session the queue drain admits after the
+   delete carries an id that has no row, so it is stopped the same way as
+   the others.
+5. The background tasks are cancelled, connector health writes get up to
+   5 seconds to finish, the schedulers stop, and the database connections
+   close.
+
+*In the code:* `backend/api/app.py` (`_lifespan`),
+`backend/services/app_processes.py` (`stop_runner`, `ProcessHeartbeat.stop`,
+`STOP_WAIT_SECONDS`, `forget_runner`), `backend/integrations/tools.py`
+(`settle_health_writes`).
 
 ### When someone registers without an invite
 
@@ -1227,7 +1277,10 @@ reply, or `ok: false` with the provider's error, or
   value.
 
 "Uses it" means AI sessions with status active or awaiting approval; queued
-sessions do not count.
+sessions do not count. A session whose app process is gone keeps counting
+until a monolith process stops it, at its start or in its periodic check;
+a distributed deployment stops none
+(see the [AI sessions part](product-behavior-ai-sessions.md)).
 
 **When it is refused or does nothing:**
 - `409` `Cannot disable a model config while it has active sessions.`
@@ -1247,7 +1300,7 @@ many sessions using it are active or awaiting approval. When a model is
 picked for an incident session, the order is: the model the alert intake
 chose, the service's models in order, the workspace default, then any other
 enabled configuration; the first with room wins. When none has room, the
-session waits in the queue (see the AI session part). Alert classification
+session waits in the queue (see the [AI sessions part](product-behavior-ai-sessions.md)). Alert classification
 does not use these slots.
 
 *In the code:* `backend/llm/selection.py` (`choose_model_for_incident_service`,
@@ -2121,7 +2174,8 @@ that change what this part describes:
 | `AUDIT_RETENTION_DAYS`, `AUDIT_ARCHIVE_*` | 90, archive off | Activity retention and archive |
 | `OPSMENDER_RETENTION_ENABLED` | true | The six-hourly retention job |
 | `OPSMENDER_SLA_POLLER_ENABLED`, `OPSMENDER_SLA_POLL_INTERVAL_DEFAULT` | true, 300 | The reliability check loop |
-| `OPSMENDER_DEPLOYMENT_MODE`, `OPSMENDER_SERVICE_ROLE` | `monolith`, `api` when distributed | Which process runs start-up writes and schedulers |
+| `OPSMENDER_DEPLOYMENT_MODE`, `OPSMENDER_SERVICE_ROLE` | `monolith`, `api` when distributed | Which process runs start-up writes and schedulers; in a distributed deployment no app process records itself or stops AI sessions whose process is gone (a Tier 1 `opsmender run` still records its own process) |
+| `OPSMENDER_SESSION_QUEUE_SWEEP_SECONDS` | 30 | How often the AI session queue sweep runs, and with it a monolith's check for sessions whose process is gone |
 
 Settings saved in the app:
 

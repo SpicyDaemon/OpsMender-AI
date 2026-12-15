@@ -35,3 +35,6 @@ If you are a developer looking for architecture details or codebase references, 
 * [Reliability](reliability-guide.md): HTTP/HTTPS target checks, uptime/outage views, recent response time, 365-day response-time history, and latency retention behavior.
 * [Reports & Analytics](reports-guide.md): Incident exports, scheduled reports, Noise analytics, Response analytics, CSV exports, and metric definitions.
 * [Troubleshooting](troubleshooting.md): Solutions for common login, connectivity, and configuration issues.
+
+### 4. Reference
+* [Product behavior reference](product-behavior.md): What OpsMender does at each action and event, and what result to expect: who may do it, the steps in order, what you should see, and every refusal with its exact response, with flow charts. Three parts: [alerts, incidents and paging](product-behavior-incidents.md), [AI sessions, approvals and what the AI may do](product-behavior-ai-sessions.md), and [signing in, people and administration](product-behavior-administration.md).
